@@ -9,7 +9,7 @@ import { cutByPresence, storyTimeAt, windowAnchors, cutFuture, claimBranch, uncl
 import { importLegacyPresence } from './presence-import.mjs';
 import { confirmedSync, presentAvatars, historyAnchors as pickHistoryAnchors, writeManual, verifyManual, muteAlignment, groupMuteAlignment, confirmedFloor, confirmFloorCheck, previewRows, confirmPanelModel, confirmLineHtml, writeConfirm, captureConfirm, verifyConfirm, revertConfirm } from './presence-confirm.mjs';
 import { captureManualLeave, captureSegmentOpen, manualLeaveCardMatches, manualLeaveWriter, segmentOpenArrivalFailure, segmentOpenFailure, writeSegmentOpen } from './presence-write.mjs';
-import { undoBoardSegmentEdit, frozenBoardAvatars, readBoardMarks, boardDecision, boardEditFor, boardRecordMatches } from './sync.mjs';
+import { undoBoardSegmentEdit, frozenBoardAvatars, readBoardMarks, boardDecision, boardEditFor, boardRecordMatches, sequenceRevision } from './sync.mjs';
 import { failureView, setStage, stageHtml, cardChoiceHtml } from './lifecycle.mjs';
 
 const MODULE = 'rp_emergence';
@@ -2321,6 +2321,7 @@ async function syncOnce(force = false, light = false) {
             if (state.pendingSyncEpoch === epoch) state.pendingSyncEpoch = null;
             // 记下后台这次认得的序列：生成前用它判断锚点那条是不是已经同步过（anchorCovered）
             state.synced = { chatKey, epoch, seq, hasAnchorProjection: result.hasAnchorProjection };
+            state.boardEditBase = { synced: state.synced, rows: candidate.rows, edits: new Map() };
             // 首次接入或截断后用已提交的场面对齐群静音。
             if (result.added || result.removed || result.edited || result.repaired) changed = true;
             if (claimed) { force = false; continue; }
@@ -4998,6 +4999,31 @@ async function stripDoorMark(id, event = 'read') {
     await c.saveChat();
 }
 
+function followBoardEdit(pos) {
+    const c = ctx(), m = c.chat?.[pos], { synced, boardEditBase: base } = state;
+    const old = base?.edits.get(pos) ?? synced?.seq[pos], people = m?.extra?.rp_board?.people;
+    const journal = c.chatMetadata?.rpeBoardApplied;
+    if (!people || !journal || !old || base?.synced !== synced || base?.rows[pos] !== m || synced.epoch !== state.epoch || synced.chatKey !== state.chatKey
+        || !settings().enabled || !localHead(c) || old.h || m.hidden || m.is_system || !String(m.mes ?? '').trim()) return;
+    const speaker = speakerOf(m, fallbackAvatar(c)), f = fingerprintMessage(m, speaker);
+    const { w, swipes, pending } = sequenceRevision(m, speaker, f, activeGeneration({ readOnly: true }), c.chat.at(-1));
+    if (pending || f === old.f || w !== old.w || w !== (m.swipe_id ?? 0) || old.d !== (m.send_date?.toString() ?? null)
+        || [old.swipes, swipes].some(table => table?.includes(old.f) && table.includes(f))) return;
+    // ST 在 MESSAGE_EDITED 之后保存聊天。原楼纠正和已应用的投影一起换指纹。
+    for (const [avatar, mark] of Object.entries(people)) {
+        const decision = mark?.rpeDecision;
+        const key = `${avatar}:${pos}:${old.f}`, next = `${avatar}:${pos}:${f}`, record = journal[key];
+        if (!decision?.id || decision.fp !== old.f || decision.sw !== w || journal[next]
+            || record?.pos !== pos || record.avatar !== avatar || !boardRecordMatches({ status: mark.status, decision: decision.id }, record)) continue;
+        decision.fp = f;
+        journal[next] = { ...record, fp: f };
+        delete journal[key];
+        for (const entry of Object.values(journal)) if (entry.takesOver?.includes(key))
+            entry.takesOver = entry.takesOver.map(id => id === key ? next : id);
+    }
+    base.edits.set(pos, { f, w, swipes, d: old.d });
+}
+
 const { eventSource, eventTypes } = ctx();
 const on = (name, fn) => { if (eventTypes[name]) eventSource.on(eventTypes[name], fn); };
 document.addEventListener('click', event => {
@@ -5070,6 +5096,7 @@ for (const name of ['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_EDITED', 'MESSA
     });
 }
 on('OAI_PRESET_CHANGED_AFTER', restoreCameraPrompts);
+on('MESSAGE_EDITED', id => followBoardEdit(Number(id)));
 for (const name of ['GENERATION_ENDED', 'GENERATION_STOPPED']) on(name, () => {
     clearPrompts();
     if (state.generation?.epoch === state.epoch || state.pendingSyncEpoch === state.epoch) { state.generation = null; scheduleSync(0); }
