@@ -228,7 +228,7 @@ export const META = [
 // ST 那边的东西，不在后台库里：登记在这里只为让总账 57 行都有去处；state-dump 倒不到它们（量尺在后台这一边）。
 export const EXTERNAL = [
     { key: 'st:chatMetadata.rp_emergence', ledger: 'E1', status: 'YPY', note: '我们的窗口标记、openingMuted；ST 整份复制' },
-    { key: 'st:chatMetadata.contextIsolation', ledger: 'E2', status: 'YNP', note: '第三方隔离扩展的区间；不碰，只在读的一边截' },
+    { key: 'st:chatMetadata.contextIsolation', ledger: 'E2', status: 'YNP', note: '在场区间；分支窗接入时认领一次：先撤纠正账、再按切点折算（规则表见 extension/presence.mjs 的 BRANCH_KEY_RULES，唯一一张）' },
     { key: 'st:chatMetadata.rpeManualMuted', ledger: 'E3', status: 'YNY' },
     { key: 'st:chatMetadata.rpeExecution…', ledger: 'E4', status: 'YNY', note: 'rpeExecution rpeLeaveEvents rpeLeaveRetries rpeBoardApplied rpeCardChoices rpeMuteRecovery rpeDoorNoticed' },
     { key: 'st:chatMetadata.other', ledger: 'E5', status: 'YNY' },

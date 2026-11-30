@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { projectSource, sourceIndex, sourceMessage } from './source-basis.mjs';
 import { sameIdentity, messageIsPerson, resolveIdentity } from './cast.mjs';
 import { assertKnockReader } from './store.mjs';
+import { cutBranchAnchors } from '../extension/presence.mjs';
 const num = v => (Number.isFinite(Number(v)) ? Number(v) : null);
 const scopeOf = (messages, entries) => [...entries.map(e => ({ name: e.who ?? e.name, avatar: e.avatar })),
     ...messages.filter(m => !m.is_user && /\.(png|webp|jpe?g|gif)$/i.test(m.speaker ?? '')).map(m => ({ name: m.name, avatar: m.speaker }))].filter(p => p.avatar && p.name);
@@ -262,30 +263,8 @@ export function liveAnchors(anchors, dates = []) {
     return out;
 }
 
-// T154c：分支只继承切出（共有前缀 k 楼）以前的在场区间（D-403）。ST 开分支时把父窗的元数据整份复制过来，里面带着父窗 k 楼以后的区间；
-// 分支自己后来写的区间要留下。区分办法：起点（fromDate）那一楼的发送时间在分支自己的序列里、而且位置在 k 以后，才算分支自己的。
-// - 起点 from > k：只收起点是分支自己那一楼的；from === k：起点那条是共有的、分辨不出，父窗那边有一模一样的一段就当是父窗带来的丢掉，否则收；
-// - 起点在 k 以前、结尾 to ≥ k：结尾那条是分支自己的就留着，否则截到 k（还开着，和父窗删回 k 楼那时一样）；
-// - 拿不准（没记时间）按父窗带来的算。k 不是整数就原样还回去。parentRaw：父窗存的原样区间（认 from === k 那一种）。
-export function cutBranchAnchors(anchors, { k, dates = [], parentRaw = null } = {}) {
-    if (!anchors || typeof anchors !== 'object' || !Number.isSafeInteger(k) || k < 0) return anchors;
-    const own = (d, from) => !!d && from - 1 >= k && dates[from - 1] === String(d);   // 起点那一楼在分支序列里的同一位置对得上才算；只是别处出现过不算
-    const parentHas = (key, s) => (parentRaw?.[key]?.segments ?? []).some(p => p && p.from === s.from && (p.fromDate ?? '') === (s.fromDate ?? ''));
-    const out = {};
-    for (const [key, rec] of Object.entries(anchors)) {
-        if (!rec || !Array.isArray(rec.segments)) { out[key] = rec; continue; }
-        const segments = [];
-        for (const s of rec.segments) {
-            if (!s || typeof s !== 'object' || !Number.isFinite(s.from)) { segments.push(s); continue; }
-            if (s.from > k ? !own(s.fromDate, s.from) : s.from === k && parentHas(key, s)) continue;
-            // 结尾超过切出点：那是父窗未来才发生的离场，分支不继承（D-403），按还开着算；只有结尾那一楼和分支序列同一位置对得上（分支自己写的离场）才收
-            const ownEnd = s.toDate && s.to - 1 >= k && dates[s.to - 1] === String(s.toDate);
-            segments.push(s.to != null && s.to > k && !ownEnd ? { ...s, to: null, ...('toDate' in s ? { toDate: '' } : {}) } : s);
-        }
-        out[key] = { ...rec, segments };
-    }
-    return out;
-}
+// T158：切点折算是纯函数，前端要共用，实现放在 extension/presence.mjs（后台和扩展读同一份）。
+export { cutBranchAnchors };
 
 // 他在 pos 那条以后自己进了场没有（场记章程 第二节第 3、10 条，试玩 10/10：结算替他写了"要联系"，之后他自己打来电话、人也在戏里，
 // 门上那条还挂着、还被当成"没人接"又结算了两回）。按消息认，删回去就回来：

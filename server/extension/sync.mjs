@@ -678,7 +678,13 @@ export function observeManualLeaveCommand(c, { enabled = () => true, onLeave, sp
 
 
 // 在场账：读现状、分类、写入并核验。
+import { windowAnchors, unclaimedBranch } from './presence.mjs';
+// T158：分支窗还没认领（后台首次同步确认切点之前）时，进离场不落盘：先认领、后写
+const needClaim=c=>{if(typeof unclaimedBranch==='function'&&unclaimedBranch(c))throw Error('分支窗还在接入，稍等一下再试');};
 const object=v=>v&&typeof v==='object'&&!Array.isArray(v);
+// T158：进离场按本窗区间判（分支窗里父窗切点以后的离场、返场不算）；写仍落在原始区间里对得上的那一段
+const windowSegments=(c,avatar)=>windowAnchors(c)?.[avatar]?.segments;
+const rawSegment=(r,s)=>s&&r?.segments?.find(x=>x.from===s.from&&(x.fromDate??'')===(s.fromDate??''));
 function presenceRecord(c,avatar,name,create=false) {
     const meta=c?.chatMetadata;
     if(!object(meta)) throw Error('聊天元数据不可用');
@@ -720,8 +726,9 @@ export function classify({kind,segments=[],at,disabled=false,resident=false,sour
 }
 async function saved(c,avatar,check){await c.saveMetadata();if(!check(presenceRecord(c,avatar)))throw Error('隔离区间保存后核实失败');}
 export async function openSegment(c,{avatar,name,at,resident=false,onOpen}={}){
+    needClaim(c);
     if(!Array.isArray(c?.chat)||!Number.isInteger(at)||at<0||at>c.chat.length)throw Error('进场条号无效');
-    const r=presenceRecord(c,avatar),v=classify({kind:'open',segments:r?.segments??[],at,resident});
+    const r=presenceRecord(c,avatar),v=classify({kind:'open',segments:(r&&windowSegments(c,avatar))||r?.segments||[],at,resident});
     if(v.status==='correction')throw Error(v.reason);
     if(v.status==='achieved')return v;
     const seg={from:at,fromDate:at?String(c.chat[at-1]?.send_date??''):'',to:null,toDate:''};
@@ -732,13 +739,14 @@ export async function openSegment(c,{avatar,name,at,resident=false,onOpen}={}){
     return{status:'applied',segment:seg};
 }
 export async function closeSegment(c,{avatar,name,at,resident=false,disabled=false,onClose}={}){
+    needClaim(c);
     if(!Array.isArray(c?.chat)||!Number.isInteger(at)||at<0||at>=c.chat.length)throw Error('来源条号无效');
-    const r=presenceRecord(c,avatar),v=classify({kind:'close',segments:r?.segments??[],at,resident,disabled});
+    const r=presenceRecord(c,avatar),v=classify({kind:'close',segments:(r&&windowSegments(c,avatar))||r?.segments||[],at,resident,disabled});
     if(v.status==='correction')throw Error(v.reason);
     if(v.status==='superseded')return v;
     if(v.status==='achieved'){await saved(c,avatar,r=>r?.segments?.some(s=>s.from===v.segment.from&&s.to===v.segment.to));return v;}
-    const target=presenceRecord(c,avatar,name,true),seg=v.segment??{from:0,fromDate:'',to:null,toDate:''};
-    if(!v.segment)target.segments.push(seg);
+    const target=presenceRecord(c,avatar,name,true),seg=rawSegment(target,v.segment)??(v.segment?structuredClone(v.segment):{from:0,fromDate:'',to:null,toDate:''});
+    if(!target.segments.includes(seg))target.segments.push(seg);
     const end=at+1,date=String(c.chat[at]?.send_date??'');seg.to=end;seg.toDate=date;
     try { onClose?.(seg, c.chat[at]); }
     catch { /* 附加记录失败不影响旧封段保存。 */ }
@@ -746,8 +754,7 @@ export async function closeSegment(c,{avatar,name,at,resident=false,disabled=fal
     return{status:'applied',segment:seg};
 }
 
-export async function restoreSegment(c,{avatar,after,before,later}={}){
-    const rec=presenceRecord(c,avatar),segs=rec?.segments;
+export function rewindLeaveSegment(segs,{after,before,later}){
     const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
     const i=segs?.findIndex(s=>same(s,after))??-1;
     if(i<0||before?.segments?.some(s=>same(s,after)))return false;
@@ -755,10 +762,17 @@ export async function restoreSegment(c,{avatar,after,before,later}={}){
     if(prior)segs[i]={...structuredClone(prior),...(later?{to:later.to,toDate:later.toDate}:{})};
     else if(later&&!before)segs[i]={from:0,fromDate:'',to:later.to,toDate:later.toDate};
     else segs.splice(i,1);
+    return true;
+}
+export async function restoreSegment(c,{avatar,after,before,later}={}){
+    needClaim(c);
+    const segs=presenceRecord(c,avatar)?.segments;
+    if(!rewindLeaveSegment(segs,{after,before,later}))return false;
     await saved(c,avatar,r=>JSON.stringify(r?.segments)===JSON.stringify(segs));
     return true;
 }
 export async function ensureCameraPresence(c,{avatar,name}){
+    needClaim(c);
     const r=presenceRecord(c,avatar,name,true);
     const first=r.segments[0];
     if(!first){r.segments.push({from:0,fromDate:'',to:null,toDate:''});}
@@ -766,6 +780,7 @@ export async function ensureCameraPresence(c,{avatar,name}){
     await saved(c,avatar,x=>x?.segments?.length===1&&x.segments[0].from===0&&x.segments[0].to==null);
 }
 export async function repairResidentSegment(c,{avatar,name,firstSnapshot=null}){
+    needClaim(c);
     const r=presenceRecord(c,avatar);
     if(!r?.segments?.length||r.segments[0].from===0) return false;
     if(!residentFromStart(c,{avatar,name,firstSnapshot})) throw Error('没有从头在场的证据');
@@ -855,15 +870,13 @@ function boardEvidenceEnd(evidence, from, to, state) {
 
 // T150c：confirm（{ anchors, floor }，本窗确认楼 active 且没开第三方隔离扩展时才给）：
 // 确认楼之前照旧读（rp_board 标记、旧佐证）；确认楼及以后只看 confirm.anchors 里他的区间，标记、旧佐证、自带原句都不再看。不给就和以前逐值一样。
-export function boardDecision(c, state, group, avatar, fallback, { through = c.chat.length - 1, imported, confirm = null } = {}) {
+export function boardDecision(c, state, group, avatar, fallback, { through = c.chat.length - 1, imported, confirm = null, anchors = null } = {}) {
     const floor = confirm?.floor ?? null, early = at => floor == null || at < floor;
-    const rec = (confirm ? confirm.anchors : c.chatMetadata.contextIsolation?.anchors)?.[avatar], journal = c.chatMetadata.rpeBoardApplied ?? {};
+    const rec = (confirm ? confirm.anchors : anchors ?? c.chatMetadata.contextIsolation?.anchors)?.[avatar], journal = c.chatMetadata.rpeBoardApplied ?? {};
     const marks = [...readBoardMarks(c, state, group, fallback).values()].filter(m => m.avatar === avatar && m.pos <= through && early(m.pos));
     const evidence = imported?.byAvatar?.[avatar];
-    const inherited = c.chatMetadata.main_chat && Object.values(journal).some(r => r.avatar === avatar && r.edit && !r.undone && early(r.pos)
-        && !marks.some(m => m.pos === r.pos && m.fp === r.fp && boardRecordMatches(m, r)));
     const segments = rec?.segments ?? [], closed = !!rec?.rpeBoardClosed && !segments.length;
-    if (!marks.length && !inherited && !rec?.rpeBoardClosed) return null;
+    if (!marks.length && !rec?.rpeBoardClosed) return null;
     const ranges = marks.flatMap((mark, i) => {
         const record = journal[[avatar, mark.pos, mark.fp].join(':')];
         if (record?.review && boardRecordMatches(mark, record)) return [];
@@ -879,7 +892,7 @@ export function boardDecision(c, state, group, avatar, fallback, { through = c.c
         if (floor != null && at >= floor) return !segments.some(s => contains(s, at));
         const range = ranges.find(r => contains(r, at));
         if (range?.grant) return false;
-        if (closed || inherited && !evidence?.ranges.some(s => s.state === 'present' && contains(s, at))) return true;
+        if (closed) return true;
         if (range) return range.status !== '在场' && range.channel !== 'phone';
         if (segments.some((s, i) => (segments[i - 1]?.to ?? 0) <= at && at < s.from && ranges.some(r => r.from === s.from))) return true;
         const end = at > through && evidence?.endpoints.find(e => e.verdict === 'proven' && e.effectiveAt === at);

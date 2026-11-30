@@ -761,6 +761,32 @@ export function openStore(file) {
     }
 
     const syncRevision = chatKey => q('select value from meta where key = ?').get(`sync_rev:${chatKey}`)?.value ?? 0;
+    const awayTailCuts = new Map();
+    const awayTailCutRevision = (chatKey, pos) => awayTailCuts.get(chatKey)?.findLast(cut => cut.from <= pos)?.revision ?? 0;
+
+    function cutAwayPlans(chatKey, oldRows, from) {
+        const key = `away_plan:${chatKey}`, plans = fromJson(getRawMeta(key));
+        const owned = (pos, fp) => Number.isInteger(pos) && !!fp && oldRows[pos]?.fp === fp;
+        let changed = false;
+        for (const [avatar, plan] of Object.entries(plans ?? {})) {
+            const manual = plan?.manualAt;
+            if (plan?.manual !== true || plan.seed || !owned(manual?.pos, manual?.fp)) continue;
+            const manualGone = manual.pos >= from;
+            const planPos = Number(plan.at) - 1;
+            const planGone = planPos >= from && owned(planPos, plan.fp);
+            if (manualGone && planGone) delete plans[avatar];
+            else if (manualGone) {
+                delete plan.manualAt;
+                delete plan.manual; // 缺 manualAt 的旧计划会按 at/fp 读取人工来源。
+            } else if (planGone) {
+                // 去向随尾部撤掉，保留楼仍拥有人工离场。
+                plans[avatar] = { who: plan.who, avatar: plan.avatar, at: manual.pos + 1, fp: manual.fp, manual: true, manualAt: manual };
+            } else continue;
+            changed = true;
+        }
+        if (changed) setMeta(key, JSON.stringify(plans));
+    }
+
     // 浏览器报来当前序列（每条的指纹）。缺正文 ⇒ 列出来让它补传；齐了 ⇒ 整体替换该窗口的序列。
     function sync({ chatKey, seq, members = null, anchors = null, confirmFloor = null, force = false }) {
         const chat = requireChat(chatKey);
@@ -768,7 +794,13 @@ export function openStore(file) {
         const known = q('select 1 from messages where story_id = ? and fp = ?');
         const need = [...new Set(seq.map(x => x.f))].filter(fp => !known.get(chat.story_id, fp));
         if (need.length) return { committed: false, need };
-        return measure('sync.tx', () => tx(() => syncKnown(chatKey, chat, seq, members, anchors, force, confirmFloor)));
+        const { tailCutRevision, ...result } = measure('sync.tx', () => tx(() => syncKnown(chatKey, chat, seq, members, anchors, force, confirmFloor)));
+        if (tailCutRevision != null) {
+            // 提交后才通知本进程里等回包的离场。保留较短的旧截点，供较早的请求核对。
+            const cuts = awayTailCuts.get(chatKey)?.filter(cut => cut.from < seq.length) ?? [];
+            awayTailCuts.set(chatKey, [...cuts, { from: seq.length, revision: tailCutRevision }]);
+        }
+        return result;
     }
 
     function syncKnown(chatKey, chat, seq, members, anchors, force, confirmFloor = null) {
@@ -795,7 +827,9 @@ export function openStore(file) {
         const edits = inPlaceEdits(oldRows, seq, swipeAt).filter(e => !blank(e.fp) && !blank(e.old));
         return writeSequence();
         function writeSequence() {
-            let authorizationWrite = seq.length < oldRows.length || !!(members && JSON.stringify(members) !== chat.members);
+            const revision = Number(syncRevision(chatKey)) + 1;
+            let tailCut = seq.length < oldRows.length;
+            let authorizationWrite = tailCut || !!(members && JSON.stringify(members) !== chat.members);
             const repaired = repairSwipes(chatKey, chat, oldRows, seq);
             q('delete from chat_seq where chat_key = ?').run(chatKey);
             const insert = q(`insert into chat_seq(chat_key, pos, fp, hidden, sent_at, mark, sw, swipes, board_mark, vis)
@@ -813,6 +847,7 @@ export function openStore(file) {
                 const sw = Number.isInteger(x.w) && (x.swipes || !old?.swipes || x.w < old.swipes.length) ? x.w : unchanged && old?.sw != null ? old.sw : null;
                 const swipes = x.swipes ?? (unchanged ? old?.swipes : null);
                 const hidden = x.h ? 1 : 0, sent = x.d ?? null, mark = validMark(x.k) ? x.k : null, board = typeof x.b === 'string' ? x.b : null;
+                tailCut &&= unchanged && old.pos === pos && old.sent_at === sent && old.sw === sw;
                 if (sent && incoming?.get(x.f).filter(m => m.d === sent).length > 1) setMeta(`ordinary_collision:${chatKey}:${x.f}:${sent}`, '1');
                 authorizationWrite ||= !!old && (!unchanged || old.hidden !== hidden || old.sent_at !== sent || old.mark !== mark || old.sw !== sw || old.board_mark !== board);
                 const prior = uniqueVisibilityRow(legacyRows?.get(x.f), incoming?.get(x.f), x, pos);
@@ -824,6 +859,7 @@ export function openStore(file) {
                 }
                 insert.run(chatKey, pos, x.f, hidden, sent, mark, sw, swipes ? JSON.stringify(swipes) : null, board, vis);
             });
+            if (tailCut) cutAwayPlans(chatKey, oldRows, seq.length);
             // 这个窗口有了动静（新消息、删了、改了、左滑换了）：记下来；上一次动静隔得久，记一段"没动静"（离开从这里算，10/3 用户）
             if (change.added || change.removed || edits.length) {
                 const before = new Set(oldFps);
@@ -913,12 +949,16 @@ export function openStore(file) {
             alignCastToGroup(setupKeyOf(chatKey), members, chatKey);
             if (change.added || change.removed) log(chatKey, 'sync', { total: newFps.length, ...change, forced: force || undefined });
             if (chat.parent_key && chat.branch_len == null && newFps.length) branchLen(chat, newFps);
+            // T158：只读字段，不改场面来源也不改 branch_cut 的写入。分支窗的共有前缀条数已确认就回给前端（从父窗最后一楼切出的分支没有 branchCut.k，靠它认领）；
+            // 是分支但还没量出（空窗）给 null；不是分支的窗不带这个字段
+            const branchLenOut = chat.parent_key ? (q('select branch_len from chats where key = ?').get(chatKey)?.branch_len ?? null) : undefined;
             // 接入时自动开了记账的（extract_from＝-1）：第一次同步时，带着一大段旧聊天的只从接入以后记（旧的要不要补记，面板上给估价由用户点，D-100）。
             if (chat.extract_from === -1) q('update chats set extract_from = ? where key = ?').run(newFps.length > 3 ? newFps.length : 0, chatKey);
             if (authorizationWrite) bumpAuthorization(chatKey);
-            setMeta(`sync_rev:${chatKey}`, String(Number(syncRevision(chatKey)) + 1));
+            setMeta(`sync_rev:${chatKey}`, String(revision));
             return { committed: true, need: [], total: newFps.length, ...change, hasAnchorProjection: raw != null || chat.anchors != null,
-                ...(edits.length ? { edited: edits.map(e => e.pos) } : {}), ...(repaired ? { repaired } : {}), ...(reportK != null ? { branchCut: { k: reportK } } : {}),
+                tailCutRevision: tailCut ? revision : null,
+                ...(edits.length ? { edited: edits.map(e => e.pos) } : {}), ...(repaired ? { repaired } : {}), ...(reportK != null ? { branchCut: { k: reportK } } : {}), ...(branchLenOut !== undefined ? { branchLen: branchLenOut } : {}),
                 // T154h：后台此前没有这个窗的已同步序列、也不是分支窗＝真·新聊天的第一次同步（旧窗回来、分支都不会是）
                 ...(oldRows.length === 0 && !chat.parent_key && newFps.length ? { firstSync: true } : {}) };
         }
@@ -2221,7 +2261,7 @@ export function openStore(file) {
 
     const sourceContext = chatKey => ({ limits: historyOf(chatKey).limits, dependencies: (basis, options) => memo('arrival_dependencies', JSON.stringify([chatKey, basis, options.rawBasis ?? false, options.through ?? null]), () => arrivalDependencies(chatKey, basis, options)) });
     setSourceContext(db, sourceContext);
-    return { authorizationVersion, authorizationEpoch, externalVersion, changeVersion: () => changesQ.get().n, commitSlot: tx, prepareSlotRollback, declarationsOf: readDeclarations, cachedDeclarations, putDeclarations,
+    return { authorizationVersion, authorizationEpoch, externalVersion, changeVersion: () => changesQ.get().n, commitSlot: tx, prepareSlotRollback, declarationsOf: readDeclarations, cachedDeclarations, putDeclarations, awayTailCutRevision,
         memberNameIndex, recordKnowledgeFor,
         deriveReader, arrivalBasis: (chatKey, input) => arrivalBasis({ currentMessages }, chatKey, input), menuEvidenceRecords, recordEvidenceLive, setConfirmedDayOf, confirmedDayAt: (chatKey, pos) => confirmedDayOf?.(chatKey, pos) ?? null, basisLive, sourceLive, sourceReader, knockLive, knockLiveFor, getRawMeta, setupKeyOf, setupIdMap, progressKeyOf, setAbsenceMode, planAttemptTimings, planNumber, setPlanSource, abandonPlan, savePlanPartial, planAttemptText, planRepairCandidate, intimateProgressOf, putIntimateProgress, logIntimateStop, intimateStopsOf, beginPlanAttempt, activePlanAttempt, ownsPlanAttempt, updatePlanAttempt, finishPlanAttempt, planAttempts, planningState, moveMenu, putSnapshot, snapshotOf, logEvent: log, menuLogMax, settledSince, putGiven, seeLore, loreOf, setLore, db, markFreshened, sameMessage, historyOf, playerNames, putEpisodes, episodesOf, editEpisode, putStateNotes, stateNotesOf, join, open, autoExtract, setEnabled, setOptions, putMessages, sync, syncRevision, alignCastToGroup: (storyId, members, chatKey = null) => tx(() => alignCastToGroup(storyId, members, chatKey)), currentMessages, getSlot, getSlotParts, putSlot, recentSlotIds, putCarry, carryBefore, contactOffers, putContactOffer, getCast, putCast, profileOf, putProfile, putCardText, setInterests, absences, putAbsence, markAbsenceSeen, setAbsenceStory, setAbsenceDays, getMeta, setMeta, lastPlan, lastReadyPlan, readyPlans, planById, setPlanBrief, pendingPlans, requestPlan, failPlan, submitPlan, appendMenu, menuOf, planItems, updateMenu, addHandoff, handoffById, pendingHandoff, pendingHandoffs, closeHandoff, relationsOf, putRelations, setupOf, setupAt, setupDraft, startSetup, finishSetup, markSetupHandoff, failSetup, saveSetupDraft, confirmSetup, updateSetupData, discardSetupDraft, addNote, clearNotes, notesOf, status, requireChat, close: () => db.close() };
 }

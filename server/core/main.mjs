@@ -856,7 +856,7 @@ async function leave({ chatKey, who, avatar = null, anchor = null, how = null, m
         store.setMeta(`away_plan:${chatKey}`, JSON.stringify(plans));
     }
     // 扩展点的"离场"和同步后看区间关上了（slot.advanceWorld ⑦）会前后脚都来：同一条消息上已经记过他的去向、或正在记，就不再问模型
-    const key = `${chatKey}\u0001${avatar}\u0001${last.fp}`;
+    const key = `${chatKey}\u0001${avatar}\u0001${last.fp}\u0001${store.awayTailCutRevision(chatKey, last.pos)}`;
     if (leaving.has(key)) return leaving.get(key);
     try {
         const had = Object.values(JSON.parse(store.getMeta(`away_plan:${chatKey}`) ?? '{}') ?? {}).find(p => matches(p) && p.fp === last.fp && p.at === last.pos + 1);
@@ -882,6 +882,8 @@ async function leaveNow({ chat, chatKey, who, avatar, msgs, last, how = null }) 
     for (const k of Object.keys(plans)) if (matches(plans[k])) delete plans[k];
     const planKey=avatar ?? `name:${who}`;
     const minimal={...(before ?? {who,avatar,at:last.pos+1,fp:last.fp,how}),avatar, ...(manualAt ? { manual: true, manualAt } : {})};
+    const through = Math.max(last.pos, (Number(minimal.at) || 0) - 1, minimal.manualAt?.pos ?? -1);
+    const tailCutRevision = store.awayTailCutRevision(chatKey, through);
     plans[planKey]=minimal;
     store.setMeta(`away_plan:${chatKey}`,JSON.stringify(plans));
     const clean = stripper(getConfig().strip);
@@ -902,7 +904,10 @@ async function leaveNow({ chat, chatKey, who, avatar, msgs, last, how = null }) 
     // 理去向期间原文可能已撤回、角色也可能又离场；迟到的结果不能盖回去。
     try { plans=JSON.parse(store.getMeta(`away_plan:${chatKey}`) ?? '{}') ?? {}; } catch { plans={}; }
     if (!store.currentMessages(chatKey).some(m=>!m.hidden&&m.fp===last.fp&&m.pos===last.pos)
-        || plans[planKey]?.fp!==minimal.fp) return {ok:true,revoked:true};
+        || plans[planKey]?.fp!==minimal.fp || store.awayTailCutRevision(chatKey, through) !== tailCutRevision) {
+        log(`leave ${chatKey} ${who}: 离场来源或去向已变化，忽略迟到回包`);
+        return {ok:true,revoked:true};
+    }
     const enrichment=before && !plan?.errands?.length ? {} : (plan ?? {});
     plans[planKey]={...minimal,...enrichment,at:minimal.at,fp:minimal.fp};
     store.setMeta(`away_plan:${chatKey}`,JSON.stringify(plans));
