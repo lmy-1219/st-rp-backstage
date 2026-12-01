@@ -49,7 +49,7 @@
 //                                          "briefChars": 60000 规划简报至多多少字，超了按远近压（名册关系表 → 这一局到现在 → 之前的节点 → 备料）
 //                                          一个主线节点规划一次（N-88）；"judge": false 关掉每个剧情日的节点检查，"judgeModel" 换检查用的便宜模型
 //   "strip": ["<#[0-9.]+#>", "\\([A-Za-z][A-Za-z ]{0,24}\\)"]   抽取前从正文里剥掉的标记（TTS 停顿、语气词等）
-//   "keys": [{ "name": "…", "baseUrl": "https://…/v1", "apiKey": "…" }]   钥匙簿（D-106）：面板上存的几把钥匙；只放这里，面板只显示末四位
+//   "keys": [{ "name": "…", "baseUrl": "https://…/v1", "apiKey": "…", "active": true }]   钥匙簿：同名可存多把，每名启用一把
 //   "stages": { "<环节>": { "key": "钥匙簿里的名字", "model": "…", "priceInPerM": 3, "priceOutPerM": 15, "effort": "low|medium|high" } }
 //                                          各环节（STAGES）换钥匙、换模型；不写的跟着上面各格原来的配置走。effort 只在测过传得过去时才发
 //   "effortProbe": { "<地址>|<型号>": true }   思考档参数传不传得过去（面板上测一次记下）：true＝按 OpenAI 的写法 reasoning_effort 传；
@@ -256,10 +256,25 @@ export const embedProbeKey = k => `${k.name}|${crypto.createHash('sha256').updat
 export const probeKey = (baseUrl, model) => `${baseUrl}|${model}`;
 
 // 钥匙名不分大小写、不管前后空格（杂务窗 9/30：用户存成 claude、gemini，推荐配置要的是 Claude、Gemini，一把都没认到）
-export const sameKeyName = (a, b) => typeof a === 'string' && typeof b === 'string' && !!a.trim() && a.trim().toLowerCase() === b.trim().toLowerCase();
+export const keyName = name => typeof name === 'string' ? name.trim().toLowerCase() : '';
+export const sameKeyName = (a, b) => !!keyName(a) && keyName(a) === keyName(b);
+
+export function keyGroups(v) {
+    const groups = new Map();
+    for (const k of Array.isArray(v) ? v : []) {
+        const name = keyName(k?.name);
+        if (!name || typeof k.baseUrl !== 'string' || !k.baseUrl || typeof k.apiKey !== 'string' || !k.apiKey) continue;
+        if (!groups.has(name)) groups.set(name, []);
+        groups.get(name).push(k);
+    }
+    return groups;
+}
+
+// 旧档没有 active；同名多条时用最后一条。
+export const activeKey = group => group.findLast(k => k.active === true) ?? group.at(-1);
 
 function keyBook(v) {
-    return (Array.isArray(v) ? v : []).filter(k => k && typeof k.name === 'string' && k.name.trim() && typeof k.baseUrl === 'string' && k.baseUrl && typeof k.apiKey === 'string' && k.apiKey)
+    return [...keyGroups(v).values()].map(activeKey)
         .map(k => ({ name: k.name.trim(), baseUrl: k.baseUrl.replace(/\/+$/, ''), apiKey: k.apiKey }));
 }
 const connOf = x => ({ baseUrl: x.baseUrl ?? null, apiKey: x.apiKey ?? null, model: x.model ?? null, priceInPerM: x.priceInPerM, priceOutPerM: x.priceOutPerM, extraBody: x.extraBody ?? null });

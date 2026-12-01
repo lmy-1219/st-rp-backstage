@@ -812,6 +812,11 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             if (!s) bad('stages_unavailable');
             const view = value => ({ ...value, groups: MODEL_GROUPS, advisorEnabled: settings().tuning?.view().controls?.advisorEnabled ?? false });
             if (b.saveKey) return view(s.saveKey({ name: b.saveKey.name, baseUrl: b.saveKey.baseUrl, apiKey: b.saveKey.apiKey ?? null }));
+            if (b.useKey !== undefined) return view(s.useKey({ name: str(b.useKey?.name, 'name', { max: 40 }), id: str(b.useKey?.id, 'id', { max: 12 }) }));
+            if (b.removeKey && typeof b.removeKey === 'object') {
+                const { name, id } = b.removeKey;
+                return view(s.removeKey({ name: str(name, 'name', { max: 40 }), id: id === undefined ? id : str(id, 'id', { max: 12 }) }));
+            }
             if (b.removeKey !== undefined) return view(s.removeKey(str(b.removeKey, 'removeKey', { max: 40 })));
             if (b.set) return view(s.setStage(str(b.set.id, 'id', { max: 40 }), b.set));
             if (b.reset !== undefined) return view(s.resetStage(str(b.reset, 'reset', { max: 40 })));

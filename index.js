@@ -1739,7 +1739,7 @@ async function openStages() {
     const lists = {};   // 拉到的型号列表：环节 → [型号]
     const hydrate = async () => { await Promise.all(v.stages.map(async s => { lists[s.id] = await api('stage-models', { stage:s.id }); })); };
     await hydrate();
-    let fitted = null;   // 只有一把钥匙时比过的结果：{ models, missing }
+    let fitted = null;   // 只有一个名字时比过的结果：{ models, missing }
     const money = n => `$${Number(n).toFixed(n >= 1 ? 2 : 3)}`;
     const draw = () => {
         const keyOpts = cur => ['<option value="">跟着原配置</option>', ...v.keys.map(k => `<option value="${escapeHtml(k.name)}"${k.name === cur ? ' selected' : ''}>${escapeHtml(k.name)}</option>`)].join('');
@@ -1749,17 +1749,23 @@ async function openStages() {
             <p><small>每个环节用哪把钥匙、哪个型号、按什么单价计费。不选就跟着原来的配置走。改了下一次调用就生效。思考档要先"测一次"（真调一两次极短的，几分钱），传得过去才会发；开了会更慢、更费钱（想的部分按输出算），检索词、检查、去复读这类要快的短活一般别开。</small></p>
             <h4>钥匙簿</h4>
             ${!v.keys.length ? '<p><small>先存一把钥匙。只有一把，各环节就都用它；有一把调 Claude、一把调 Gemini 的，名字照写"Claude""Gemini"，各环节照推荐的分。</small></p>' : ''}
-            ${v.alone ? `<div style="margin:.3em 0"><small>只有一把钥匙「${escapeHtml(v.alone)}」：各环节都用它，型号照推荐的。它要是调不了某些推荐型号（中转只开了一家、或者是别家的钥匙），比一比再一键换。</small>
+            ${v.alone ? `<div style="margin:.3em 0"><small>钥匙簿只有「${escapeHtml(v.alone)}」这条线路：各环节都用它当前的钥匙，型号照推荐的。如果这把钥匙调不了某些推荐型号，可以比一比再一键换。</small>
               <button class="menu_button" style="white-space:nowrap" data-st="fit" type="button" title="核对线路可用型号，建议换线路后查。">看看它调得了推荐的型号吗（不花钱）</button>
               ${fitted ? (fitted.missing.length ? `<div style="margin:.3em 0"><small>这几格的型号它调不了：${fitted.missing.map(x => `${escapeHtml(x.name)}（${escapeHtml(x.model)}）`).join('、')}。</small>
                 <div style="display:flex;gap:.4em;flex-wrap:wrap;align-items:center"><select class="text_pole" data-f="fitmodel" style="flex:1 1 14em">${fitted.models.map(m => `<option>${escapeHtml(m)}</option>`).join('')}</select>
                 <button class="menu_button" style="flex:0 0 auto;white-space:nowrap" data-st="use-model" type="button" title="统一选用此型号，建议确认适合各环节。">调不了的这几格都换成它</button></div></div>` : '<div><small>推荐的型号它都调得了。</small></div>') : ''}</div>` : ''}
-            ${v.keys.map(k => `<div style="display:flex;gap:.5em;align-items:center;margin:.25em 0"><b style="flex:0 0 8em">${escapeHtml(k.name)}</b><small style="flex:1;overflow-wrap:anywhere">${escapeHtml(k.baseUrl)} · ${escapeHtml(k.tail)}</small><button class="menu_button" style="flex:0 0 auto;white-space:nowrap" data-st="remove-key" data-name="${escapeHtml(k.name)}" type="button" title="删除钥匙，建议确认没有环节需要。">删</button></div>`).join('') || '<p><small>还没有。原来配置里的钥匙照样在用（"跟着原配置"）。</small></p>'}
+            ${v.keyGroups.map(({ name, entries }) => `<div style="margin:.4em 0"><b>${escapeHtml(name)}</b>
+              ${entries.map(k => `<div style="display:flex;gap:.5em;align-items:center;margin:.25em 0 .25em 1em">
+                <small style="flex:1;overflow-wrap:anywhere">${escapeHtml(k.baseUrl)} · ${escapeHtml(k.tail)}${k.active ? ' · 在用' : ''}</small>
+                <button class="menu_button" style="width:auto;white-space:nowrap" data-st="use-key" data-name="${escapeHtml(name)}" data-key-id="${k.id}" title="让用这条线路的环节改用这把钥匙。" type="button"${k.active ? ' disabled' : ''}>用这把</button>
+                <button class="menu_button" style="width:auto;white-space:nowrap" data-st="remove-key" data-name="${escapeHtml(name)}" data-key-id="${k.id}" data-tail="${escapeHtml(k.tail)}" title="从钥匙簿删除这把钥匙。" type="button">删</button>
+              </div>`).join('')}</div>`).join('') || '<p><small>还没有。原来配置里的钥匙照样在用（"跟着原配置"）。</small></p>'}
             ${v.wanted?.length ? `<p style="color:var(--warning,orange)"><small>还缺这几把钥匙：${v.wanted.map(n => `「${escapeHtml(n)}」`).join('、')}。照这个名字存进钥匙簿，用到它的环节就通了。</small></p>` : ''}
+            <small>同名再存一把会加进来并设为在用，旧的留着可切回。</small>
             <div style="display:flex;gap:.4em;flex-wrap:wrap;margin:.4em 0">
               <input class="text_pole" data-f="kname" placeholder="名字" style="flex:0 0 7em">
               <input class="text_pole" data-f="kurl" placeholder="地址 https://…/v1" style="flex:1 1 14em">
-              <input class="text_pole" data-f="kkey" type="password" autocomplete="off" placeholder="钥匙（改地址时可空，沿用原来那把）" style="flex:1 1 14em">
+              <input class="text_pole" data-f="kkey" type="password" autocomplete="off" placeholder="钥匙（只改在用钥匙的地址时可空）" style="flex:1 1 14em">
               <button class="menu_button" style="flex:0 0 auto;white-space:nowrap" data-st="save-key" type="button" title="保存这把钥匙，建议核对地址后存。">存</button>
             </div>
             ${stageGroupsHtml(v, lists)}<details><summary>逐项调（进阶）</summary><h4>各环节</h4>
@@ -1820,10 +1826,17 @@ async function openStages() {
         const f = name => (row ?? box).querySelector(`[data-f="${name}"]`)?.value ?? '';
         event.target.disabled = true;
         try {
-            if (act === 'save-key') { v = await api('stages', { saveKey: { name: f('kname'), baseUrl: f('kurl'), apiKey: f('kkey') } }); await hydrate(); globalThis.toastr?.success('钥匙存好了。'); }
-            if (act === 'remove-key') {
-                const ok = await ctx().callGenericPopup(`删掉钥匙"${escapeHtml(event.target.dataset.name)}"？用着它的环节回到跟着原配置。`, ctx().POPUP_TYPE.CONFIRM);
-                if (ok) v = await api('stages', { removeKey: event.target.dataset.name });
+            if (act === 'save-key' || act === 'use-key' || act === 'remove-key') {
+                const { name, keyId, tail } = event.target.dataset;
+                if (act === 'remove-key' && !await ctx().callGenericPopup(`删掉「${escapeHtml(name)}」${escapeHtml(tail)} 这把钥匙？删完同名最后一把后，相关环节会跟着原配置。`, ctx().POPUP_TYPE.CONFIRM)) {
+                    event.target.disabled = false;
+                    return;
+                }
+                if (act === 'save-key') v = await api('stages', { saveKey: { name: f('kname'), baseUrl: f('kurl'), apiKey: f('kkey') } });
+                else v = await api('stages', { [act === 'use-key' ? 'useKey' : 'removeKey']: { name, id: keyId } });
+                fitted = null;
+                await hydrate();
+                if (act === 'save-key') globalThis.toastr?.success('钥匙存好了。');
             }
             if (act === 'fit') {
                 const r = await api('stages-fit', {});

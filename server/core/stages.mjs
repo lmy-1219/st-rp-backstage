@@ -5,10 +5,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import modelData from './models.json' with { type: 'json' };
-import { loadConfig, STAGES, EFFORTS, probeKey, EMBED_MODEL, embedProbeKey, sameKeyName } from './config.mjs';
+import { loadConfig, STAGES, EFFORTS, probeKey, EMBED_MODEL, embedProbeKey, sameKeyName, keyName, keyGroups, activeKey } from './config.mjs';
 import { IDLE_MS } from './model.mjs';
 
-const tail = key => (key ? `…${String(key).slice(-4)}` : '');
+const tail = key => (key ? `…${key.length > 4 ? key.slice(-4) : ''}` : '');
 const cleanUrl = v => (typeof v === 'string' ? v.trim().replace(/\/+$/, '') : '');
 
 export function matchModel(name, list) {
@@ -56,7 +56,8 @@ export function createStagesAdmin({ home, db = null, fetchImpl = fetch, onKeys =
     const inflight = new Map();
     const cacheId = k => crypto.createHash('sha256').update(JSON.stringify([cleanUrl(k.baseUrl), k.name ?? k.key ?? ''])).digest('hex');
     const fingerprint = k => crypto.createHash('sha256').update(k.apiKey).digest('hex');
-    const readRaw = () => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return {}; } };
+    const keyId = k => fingerprint(k).slice(0, 12);
+    const readRaw = () => { try { return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { return {}; } };
     // 先写临时文件再换名：写到一半后台正好读配置，读到的不会是半截
     const patch = mutate => {
         const raw = readRaw();
@@ -65,6 +66,17 @@ export function createStagesAdmin({ home, db = null, fetchImpl = fetch, onKeys =
         fs.renameSync(`${file}.tmp`, file);
     };
     const bad = message => { throw Object.assign(new Error(message), { status: 400 }); };
+    const groupOf = (raw, name) => keyGroups(raw.keys).get(keyName(name)) ?? [];
+    const activate = (group, selected) => { for (const k of group) k.active = k === selected; };
+    const byId = (group, id) => {
+        const hits = group.filter(k => keyId(k) === id);
+        if (hits.length !== 1) bad('找不到唯一对应的钥匙，请刷新钥匙簿');
+        return hits[0];
+    };
+    const refreshKey = name => {
+        onKeys();
+        void models({ key: name, refresh: true });
+    };
 
     function today() {
         const out = Object.fromEntries(STAGES.map(s => [s.id, { calls: 0, usd: 0 }]));
@@ -84,8 +96,13 @@ export function createStagesAdmin({ home, db = null, fetchImpl = fetch, onKeys =
         return {
             batch: config.extractor.batch,
             keys: config.keys.map(k => ({ name: k.name, baseUrl: k.baseUrl, tail: tail(k.apiKey) })),
+            keyGroups: [...keyGroups(raw.keys).values()].map(group => {
+                const selected = activeKey(group);
+                const entries = group.map(k => ({ id: keyId(k), baseUrl: cleanUrl(k.baseUrl), tail: tail(k.apiKey), active: k === selected }));
+                return { name: selected.name.trim(), entries };
+            }),
             // 各环节写着要用、钥匙簿里还没有的钥匙名（推荐配置里写的是名字，钥匙由用户照名字存）
-            // 钥匙簿里只有一把时各环节都用它，不算缺（alone：有环节是借它的）
+            // 钥匙簿里只有一个名字时各环节都用它当前的钥匙，不算缺
             wanted: config.keys.length === 1 ? [] : [...new Set(Object.values(raw.stages ?? {}).map(ov => ov?.key).filter(n => typeof n === 'string' && n && !config.keys.some(k => sameKeyName(k.name, n))))],
             alone: config.keys.length === 1 && Object.values(config.stages).some(s => s.alone) ? config.keys[0].name : null,
             efforts: EFFORTS,
@@ -110,23 +127,47 @@ export function createStagesAdmin({ home, db = null, fetchImpl = fetch, onKeys =
         if (!/^https?:\/\/\S+$/.test(baseUrl) || baseUrl.length > 300) bad('地址要以 http:// 或 https:// 开头');
         if (apiKey != null && (typeof apiKey !== 'string' || apiKey.length > 500)) bad('钥匙不对');
         patch(raw => {
-            const keys = Array.isArray(raw.keys) ? raw.keys : [];
-            const old = keys.find(k => sameKeyName(k?.name, name));
-            const key = typeof apiKey === 'string' && apiKey.trim() ? apiKey.trim() : old?.apiKey;   // 不填钥匙＝沿用这个名字原来那把
-            if (!key) bad('新钥匙要填钥匙本身');
-            raw.keys = [...keys.filter(k => !sameKeyName(k?.name, name)), { name, baseUrl, apiKey: key }];
+            const group = groupOf(raw, name), old = activeKey(group), provided = apiKey?.trim();
+            if (!provided && !old) bad('新钥匙要填钥匙本身');
+            const existing = provided ? group.find(k => k.apiKey === provided) : old;
+            const saved = existing ?? { name: old?.name.trim() ?? name, apiKey: provided };
+            saved.baseUrl = baseUrl;
+            if (!existing) {
+                raw.keys = [...(Array.isArray(raw.keys) ? raw.keys : []), saved];
+                group.push(saved);
+            }
+            activate(group, saved);
         });
-        onKeys();
-        void models({ key: name, refresh: true });
+        refreshKey(name);
         return view();
     }
 
-    // 删一把钥匙：用着它的环节回到"跟着原配置"
-    function removeKey(name) {
+    function useKey({ name, id }) {
         patch(raw => {
-            raw.keys = (Array.isArray(raw.keys) ? raw.keys : []).filter(k => !sameKeyName(k?.name, name));
+            const group = groupOf(raw, name);
+            activate(group, byId(group, id));
+        });
+        refreshKey(name);
+        return view();
+    }
+
+    function removeKey(target) {
+        const { name, id } = typeof target === 'string' ? { name: target } : target;
+        let nextName;
+        patch(raw => {
+            const keys = Array.isArray(raw.keys) ? raw.keys : [];
+            const group = groupOf(raw, name), removed = id === undefined ? null : byId(group, id);
+            const remaining = removed ? group.filter(k => k !== removed) : [];
+            raw.keys = keys.filter(k => remaining.length ? k !== removed : !sameKeyName(k?.name, name));
+            if (remaining.length) {
+                const previous = activeKey(group), next = removed === previous ? remaining.at(-1) : previous;
+                activate(remaining, next);
+                if (removed === previous) nextName = next.name;
+                return;
+            }
             for (const ov of Object.values(raw.stages ?? {})) if (sameKeyName(ov?.key, name)) delete ov.key;
         });
+        if (nextName) refreshKey(nextName);
         return view();
     }
 
@@ -168,9 +209,11 @@ export function createStagesAdmin({ home, db = null, fetchImpl = fetch, onKeys =
         const k = key ? config.keys.find(x => sameKeyName(x.name, key)) : config.stages[stage];
         if (!k?.baseUrl || !k.apiKey) return { models: [], error: '这一环节还没有钥匙' };
         const id = cacheId(k), token = fingerprint(k);
-        if (inflight.has(id)) return inflight.get(id);
+        if (inflight.get(id)?.token === token) return inflight.get(id).request;
         if (!refresh && cache[id]?.token === token) return cache[id].result;
-        const request = (async () => { let result;
+        const pending = { token };
+        inflight.set(id, pending);
+        pending.request = (async () => { let result;
         try {
             const r = await fetchImpl(`${k.baseUrl}/models`, { headers: { authorization: `Bearer ${k.apiKey}`, 'x-api-key': k.apiKey, 'anthropic-version': '2023-06-01' }, signal: AbortSignal.timeout(20000) });
             if (!r.ok) result = { models: [], error: `渠道回 ${r.status}` };
@@ -180,12 +223,12 @@ export function createStagesAdmin({ home, db = null, fetchImpl = fetch, onKeys =
             result = { models: list, ...(list.length ? {} : { error: '渠道没有返回型号列表' }) };
             }
         } catch (error) { result = { models: [], error: error.name === 'TimeoutError' ? '拉型号列表超时' : '连接渠道失败' }; }
+        if (inflight.get(id) !== pending) return result;
         cache[id] = { token, result };
         try { fs.writeFileSync(`${cacheFile}.tmp`, JSON.stringify(cache)); fs.renameSync(`${cacheFile}.tmp`, cacheFile); } catch { /* 缓存写不成不影响手填 */ }
         return result;
         })();
-        inflight.set(id, request);
-        try { return await request; } finally { inflight.delete(id); }
+        try { return await pending.request; } finally { if (inflight.get(id) === pending) inflight.delete(id); }
     }
 
     // 只有一把钥匙时（10/2 用户定为默认）：它调得了各环节推荐的型号吗？拉一次型号列表比一比（不调模型、不花钱）。
@@ -263,5 +306,5 @@ export function createStagesAdmin({ home, db = null, fetchImpl = fetch, onKeys =
         return found;
     }
 
-    return { view, saveKey, removeKey, setStage, resetStage, models, probe, probeEmbeds, fit, useModel };
+    return { view, saveKey, useKey, removeKey, setStage, resetStage, models, probe, probeEmbeds, fit, useModel };
 }
