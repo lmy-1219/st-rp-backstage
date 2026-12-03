@@ -1,7 +1,7 @@
 // 有卡的人在场时，旁白这一轮要不要接一手（场记章程 #7、B4）：纯程序判，不调模型。
 // 没卡的人（路人、店里的人、来搭话的生人）只有旁白能演；有卡的人进了场，旁白也不消失——
 // 玩家冲着没卡的人说话时，有卡的人答完，旁白接着把没卡的人那一下写出来。有卡的人的话、动作仍由他们自己来。
-import { hasCard } from './arrival.mjs';
+import { activeRoster, isCard, strangersOf } from '../extension/sync.mjs';
 import { sameName } from './setup.mjs';
 import { normalizeRelations, personOf } from './relations.mjs';
 
@@ -74,10 +74,11 @@ function eventsIn(text, calls, { known = [] } = {}) {
  * 输入：messages（到玩家这句为止，含这句）、roster、board、stateNotes、userName、rel（normalizeRelations 过的关系表）、cards（有卡的人的叫法）
  * 输出：{ names: [名字…], anon: 布尔, spoke: Set（上一条旁白里开口的名字） }
  */
-export function sceneStrangers({ messages = [], roster = [], board = null, stateNotes = [], userName = null, rel = null } = {}) {
+export function sceneStrangers({ messages = [], roster: all = [], board = null, stateNotes = [], userName = null, rel = null } = {}) {
+    const roster = activeRoster(all);   // 「不用」的卡不存在
     const names = roster.map(e => e?.name).filter(Boolean);
-    const strangers = roster.filter(e => e?.name && e.name !== CAMERA_NAME && e.name !== userName && !hasCard(e));
-    const cardCalls = roster.filter(e => e?.name && e.name !== CAMERA_NAME && hasCard(e)).flatMap(e => callsOf(e.name, { rel, names }));
+    const strangers = strangersOf(roster).filter(e => e.name !== CAMERA_NAME && e.name !== userName);
+    const cardCalls = roster.filter(e => e?.name && e.name !== CAMERA_NAME && isCard(e)).flatMap(e => callsOf(e.name, { rel, names }));
     const known = [...cardCalls, ...strangers.flatMap(e => callsOf(e.name, { rel, names })), ...(userName ? [userName] : [])];
     const recent = messages.slice(-SCENE_SPAN);
     const firstPos = recent[0]?.pos ?? 0;
@@ -116,7 +117,8 @@ export function sceneStrangers({ messages = [], roster = [], board = null, state
  *      present（群里开着口的人，含玩家）、roster（名册）、board（场面表）、stateNotes（此刻的样子）、relations（关系表，可缺）
  * 输出：{ speak, why, who? }
  */
-export function cameraShouldSpeak({ messages = [], recentUser = null, present = [], roster = [], board = null, stateNotes = [], relations = null } = {}) {
+export function cameraShouldSpeak({ messages = [], recentUser = null, present = [], roster: all = [], board = null, stateNotes = [], relations = null } = {}) {
+    const roster = activeRoster(all);
     const userAt = messages.findLastIndex(m => m.is_user);
     if (userAt < 0) return { speak: false, why: '还没有玩家的话' };
     const userName = messages[userAt].name ?? null;
@@ -127,7 +129,7 @@ export function cameraShouldSpeak({ messages = [], recentUser = null, present = 
     // 接了场面表就只认统一结果；没有表的独立调用保留名单兼容。
     const cardsHere = board
         ? (board.people ?? []).filter(p => p.card && ['present', 'remote'].includes(p.status) && p.name !== CAMERA_NAME).map(p => p.name)
-        : present.filter(n => n && n !== userName && n !== CAMERA_NAME && roster.some(e => hasCard(e) && same(e.name, n)));
+        : present.filter(n => n && n !== userName && n !== CAMERA_NAME && roster.some(e => isCard(e) && same(e.name, n)));
     if (!cardsHere.length) return { speak: false, why: '身边没有有卡的人（一个人时照旧由旁白接）' };
     if (messages.slice(userAt + 1).some(isNarrator)) return { speak: false, why: '这一句旁白已经接过了' };
     const upto = messages.slice(0, userAt + 1);

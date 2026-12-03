@@ -53,7 +53,7 @@ import { matchFacts, factLines, planFactLines } from './facts.mjs';
 import { driftItems, longGive, activeLong } from './drift.mjs';
 import { episodeLines, asksPast, EPISODE_CHARS } from './episodes.mjs';
 import { lifeSheet, lifeLines, homeLines, ownHomeLines, seedOf } from './life.mjs';
-import { hasCard, arrivedLines, isRemote, remoteLine, playerThereLines, validAwayPlan, remoteAt, lastLeave, awaySpan } from './arrival.mjs';
+import { arrivedLines, isRemote, remoteLine, playerThereLines, validAwayPlan, remoteAt, lastLeave, awaySpan } from './arrival.mjs';
 import { boardFor, boardLoader, departureSource } from './board.mjs';
 import { pendingFor } from './pending.mjs';
 import { doorFor, doorLines } from './door.mjs';
@@ -74,6 +74,7 @@ import { paceCap } from './tempo.mjs';
 import { withTaste } from './taste.mjs';
 import { datedEvent } from './eventlead.mjs';
 import { setupKeyFor, setupKeyOfChat, progressKeyFor, progressKeyOfChat } from './setup-key.mjs';
+import { activeRoster, inUse, isCard } from '../extension/sync.mjs';
 // 测试里按函数名拆 core 源码运行的宿主，依赖表是把 slot.mjs 的导出整个展开；这两个跟着导出，宿主才拿得到（T154g1）
 export { setupKeyFor, setupKeyOfChat };
 
@@ -184,7 +185,7 @@ export const cameraCardPrompt = () => ({
 // 旁白"别碰这些人"那张单子：这局出现过的有卡的人，加门的名单里的（D-175：不再把十几个从没出场的人都摆上）
 function cameraCards(store, records, { chatKey, storyId, anchor, present, recentUser, contacts, planner }) {
     const SK = setupKeyFor(store, chatKey);
-    const cards = (store.getCast?.(SK) ?? []).filter(e => hasCard(e) && e.name !== CAMERA_NAME);
+    const cards = (store.getCast?.(SK) ?? []).filter(e => isCard(e) && e.name !== CAMERA_NAME);
     let seen = null, door = [];
     try { seen = boardFor(store, records, chatKey, { anchor, present }).people; } catch {}
     try { door = doorFor(store, records, chatKey, { anchor, present, recentUser, contacts, planner }).items.map(i => i.who); } catch {}
@@ -421,7 +422,7 @@ registerPromptDefaults({ 'pocket.intimate': POCKET_INTIMATE });
 const pocketIntimateFor = (store, chatKey) => promptText('pocket.intimate', promptOptionsFor(store, chatKey));
 export function intimateSetup(store, chatKey) {
     const storyId = store.requireChat(chatKey).story_id; const SK = setupKeyFor(store, chatKey);
-    const roster = (store.getCast?.(SK) ?? []).filter(x => x.role !== '不用').map(x => x.name);
+    const roster = activeRoster((store.getCast?.(SK) ?? [])).map(x => x.name);
     const data = store.setupOf?.(SK)?.data ?? null;
     if (promptOptionsFor(store, chatKey).tier === 'SFW') return data ? { ...data, 档位: 'SFW', 亲密线: [] } : data;
     return checkIntimate(data, { names: [...roster, ...(store.playerNames?.(storyId, chatKey) ?? [])] });
@@ -435,7 +436,7 @@ export function intimatePlanOptions(store, chatKey, base) {
         const hits = (base.names ?? []).filter(n => n === exact || (rel?.人 ?? []).some(p => p.名 === n && [p.名, ...(p.又名 ?? [])].includes(exact)));
         return hits.length === 1 ? hits[0] : null;
     };
-    return { ...base, resolvePerson, intimate, intimateProgress: currentIntimateProgress(store, chatKey, intimate), carded: n => roster.some(e => hasCard(e) && e.name === n), pace: paceFor(store, chatKey) };
+    return { ...base, resolvePerson, intimate, intimateProgress: currentIntimateProgress(store, chatKey, intimate), carded: n => roster.some(e => isCard(e) && e.name === n), pace: paceFor(store, chatKey) };
 }
 export function currentIntimateProgress(store, chatKey, lines = activeIntimate(intimateSetup(store, chatKey))) {
     const saved = store.intimateProgressOf?.(chatKey) ?? [];
@@ -1013,7 +1014,7 @@ function cameraFaces({ roster, board, rel = null, statuses = ['present'] }) {
     const names = roster.map(e => e.name);
     const person = n => rel ? personOf(rel, n, names) : null;
     const same = (a, b) => !!a && !!b && (sameName(a, b, names) || (!!person(a) && person(a) === person(b)));
-    return roster.filter(e => String(e.avatar).startsWith('face:') && e.role !== '不用' && e.name !== CAMERA_NAME
+    return roster.filter(e => String(e.avatar).startsWith('face:') && inUse(e) && e.name !== CAMERA_NAME
         && board?.people?.some(p => statuses.includes(p.status) && (p.avatar ? p.avatar === e.avatar : same(p.name, e.name))))
         .sort((a, b) => (b.bond ?? BOND_DEFAULT[b.role] ?? 1) - (a.bond ?? BOND_DEFAULT[a.role] ?? 1)).slice(0, 8);
 }
@@ -1044,7 +1045,7 @@ export function cameraKnowledgeLines({ roster, board, visible = [], rel = null, 
     const call = strangerCall(roster, messages);
     const present = cameraFaces({ roster, board, rel }), remote = cameraFaces({ roster, board, rel, statuses: ['remote'] });
     const selected = new Set([...present, ...remote].map(e => e.avatar));
-    const mentioned = roster.filter(e => String(e.avatar).startsWith('face:') && e.role !== '不用' && e.name !== CAMERA_NAME && !selected.has(e.avatar)
+    const mentioned = roster.filter(e => String(e.avatar).startsWith('face:') && inUse(e) && e.name !== CAMERA_NAME && !selected.has(e.avatar)
         && messages.slice(-2).some(m => mentionedIn(m.text)(e.name)))
         .sort((a, b) => (b.bond ?? BOND_DEFAULT[b.role] ?? 1) - (a.bond ?? BOND_DEFAULT[a.role] ?? 1));
     const entries = [...present.map(e => ({ e, scope: 'present' })), ...remote.map(e => ({ e, scope: 'remote' })), ...mentioned.map(e => ({ e, scope: 'mentioned' }))].slice(0, 8);
@@ -1248,7 +1249,7 @@ export function arrivalAtPos(arrivals, messages, pos, who, rosterNames, knockLiv
 // 场记的参与口径只从当前锚点的同一身份投影取得；旧进场不能替未知场面补成在场。
 export function slotScene(store, records, { chatKey, speaker, speakerName, anchor = null, present = [], recentUser = '', timeline = null }) {
     const chat = store.requireChat(chatKey);
-    const roster = (store.getCast?.(setupKeyOfChat(store, chat)) ?? []).filter(p => p.role !== '不用');
+    const roster = activeRoster((store.getCast?.(setupKeyOfChat(store, chat)) ?? []));
     const person = resolveIdentity(roster, { name: speakerName, ...(speaker && !speaker.startsWith('name:') && speaker !== CAMERA ? { avatar: speaker } : {}) }).person;
     const messages = uptoAnchor(store.currentMessages(chatKey), anchor);
     let board = null, entries = [], meta = null, anchors = null;
@@ -1315,13 +1316,13 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
     const fed = visible.filter(guard.keep);
     const storyId = store.requireChat(chatKey).story_id; const SK = setupKeyFor(store, chatKey);
     const roster = store.getCast?.(SK) ?? [];
-    const rosterNames = roster.map(e => e.name);
-    const activeRoster = roster.filter(e => e.role !== '不用');
-    const scenePerson = who => !camera && who === name ? scene.person : resolveIdentity(activeRoster, who).person;
+    const active = activeRoster(roster);
+    const rosterNames = active.map(e => e.name);
+    const scenePerson = who => !camera && who === name ? scene.person : resolveIdentity(active, who).person;
     const boardPerson = who => {
         if (!camera && who === name) return scene.row;
         const person = scenePerson(who);
-        return person ? scene.people.find(p => sameIdentity(p, person, activeRoster)) ?? null : null;
+        return person ? scene.people.find(p => sameIdentity(p, person, active)) ?? null : null;
     };
     const rawRel = store.relationsOf?.(SK);
     const rel = rawRel ? normalizeRelations(rawRel) : null;
@@ -1514,7 +1515,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
     if (setup?.开场状态?.length) {
         const gone = who => {
             const bp = boardPerson(who);
-            if (!bp && resolveIdentity(activeRoster, who).status === 'ambiguous') return true;
+            if (!bp && resolveIdentity(active, who).status === 'ambiguous') return true;
             if (!bp) return lastPos >= OPEN_SCENE;
             if (bp.status === 'away') return !bp.plan?.seed;
             if (bp.status === 'present' || bp.status === 'remote') return (bp.since ?? 0) > 1 || lastPos >= OPEN_SCENE;
@@ -1620,7 +1621,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
 
     // 有卡的人谁能来、什么时候来：不再由这一格挑（D-175）——门的名单（door.mjs）列人选，旁白看时机留记号，玩家点了才进场。
     // 这里只认"不在场的有卡的人"：他牵头的口袋、来联系挑中的他，镜头都不替他演
-    const cardOf = who => (e => e && hasCard(e) && e.name !== CAMERA_NAME ? e : null)(scenePerson(who));
+    const cardOf = who => (e => e && isCard(e) && e.name !== CAMERA_NAME ? e : null)(scenePerson(who));
     const absentCard = who => {
         if (!cardOf(who)) return false;
         const bp = boardPerson(who);
@@ -1768,7 +1769,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
     const pendingHold = pendingPocketRelated.size ? { related: m => pendingPocketRelated.has(`pocket:${m.id}`), label: m => (x => (x && [...(x.who ?? []), ...(x.with ?? [])].some(w => sameName(w, holdWho, rosterNames)) ? x.text : ''))(pendingLedger.items.find(x => x.kind === '约定' && OPEN_PROMISE.has(x.status) && (x.with ?? []).includes(`pocket:${m.id}`))).slice(0, 40) } : null;
     const scenePlace = board?.camera?.place || confirmedScenePlace(messages, store.stateNotesOf?.(chatKey) ?? [], lastPos, userName);
     const menuLines = drama && store.menuOf ? menuFor(store, chatKey, { records, isCarded: who => !!cardOf(who), speaker: camera ? CAMERA_NAME : name, camera, present, recentUser, userName, today, dayOf, firm: { today, dayOf }, at: lastPos, passive: passiveUser(messages), record: planner?.record !== false, carry, followers: who => (rel ? followersOf(rel, who, rosterNames) : []), face: who => roleOf(roster, who)?.role === '新面孔', stranger: strangerCall(roster, messages),
-        faceCard: who => (e => !!e && String(e.avatar).startsWith('face:') && e.role !== '不用')(roleOf(roster, who)),
+        faceCard: who => (e => !!e && String(e.avatar).startsWith('face:') && inUse(e))(roleOf(roster, who)),
         giver: who => (p => (givesWork(p) ? giverLine(p, priceOf) : null))(rel ? personOf(rel, who, rosterNames) : null),
         player: [userName, ...(rel && userName ? (p => (p ? [p.名, ...p.又名] : []))(personOf(rel, userName, rosterNames)) : [])].filter(Boolean), hold: promised?.hold ? { related: m => promised.hold.related(m) || !!pendingHold?.related(m), label: m => (promised.hold.party?.(m, holdWho) ? promised.hold.label(m) : '') || pendingHold?.label(m) || '', today: m => !!promised.hold.strong?.(m) && !!promised.hold.party?.(m, holdWho) } : null, keep: m => !!(pendingHold?.related(m) || promised?.keeps?.(m)),
         // 口袋怎么进场（质量窗 10/5 方案）：到现场的看眼下在哪，镜头外的看时间过没过
@@ -2017,7 +2018,7 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
         let plans = null;
         try { plans = JSON.parse(store.getMeta?.(`away_plan:${chatKey}`) ?? '{}') ?? {}; } catch {}
         const next = {};
-        for (const card of roster.filter(e => e.avatar && hasCard(e) && e.name !== CAMERA_NAME)) {
+        for (const card of roster.filter(e => e.avatar && isCard(e) && e.name !== CAMERA_NAME)) {
             const now = segs(card.avatar), old = seen?.[card.avatar] ?? [];
             next[card.avatar] = now;
             if (!seen || !plans) continue;
@@ -2149,7 +2150,7 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
             };
             // 那条时隔着电话、消息的人（场面表 remote）：不算当面碰上（场记章程第 2 条）
             const remoteHere = pos => (boardAtPos(pos)?.people ?? []).filter(p => p.status === 'remote').map(p => p.name);
-            const cardOf = who => roster.find(e => hasCard(e) && e.name !== CAMERA_NAME && sameName(e.name, who, rosterNames)) ?? null;
+            const cardOf = who => roster.find(e => isCard(e) && e.name !== CAMERA_NAME && sameName(e.name, who, rosterNames)) ?? null;
             const player = [userName, ...(rel && userName ? (p => (p ? [p.名, ...p.又名] : []))(personOf(rel, userName, rosterNames)) : [])].filter(Boolean);
             const placeAt = pos => { const m = messages.find(x => x.pos === pos); try { return boardFor(store, records, chatKey, { anchor: m ? `${pos + 1}:${m.fp}` : null, present: [], recentUser: '', timeline: tl }).camera?.place ?? null; } catch { return null; } };
             // 选中的进场连同完整来源一起给来意；独立人工区间没有来源依据，仍按原消息契约。
@@ -2169,7 +2170,7 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
         let anchors = {};
         try { anchors = JSON.parse(store.requireChat(chatKey).anchors ?? 'null') ?? {}; } catch {}
         const same = (a, b) => sameName(a, b, rosterNames);
-        for (const card of roster.filter(e => hasCard(e) && e.name !== CAMERA_NAME)) {
+        for (const card of roster.filter(e => isCard(e) && e.name !== CAMERA_NAME)) {
             try { closeLed({ records, chatKey, storyId, who: card.name, fp: last.fp, same, wide: false }); } catch {}
             if (here.some(n => same(n, card.name))) continue;
             // 零长度的封段（拉进来判不在场当场封上，T070）不算进过场、不算离场（用户 10/15）
@@ -2224,7 +2225,7 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
                 }
             }
             // 回话给过了：他在回话写下之后又开过口，就不再带
-            for (const e of roster.filter(e => hasCard(e) && e.name !== CAMERA_NAME)) {
+            for (const e of roster.filter(e => isCard(e) && e.name !== CAMERA_NAME)) {
                 let rp = null;
                 try { rp = JSON.parse(store.getMeta?.(`offstage_reply:${chatKey}:${e.name}`) ?? 'null'); } catch {}
                 if (rp && !rp.used && messages.some(m => m.pos > (rp.at ?? rp.pos) && !m.is_user && m.name === e.name)) store.setMeta?.(`offstage_reply:${chatKey}:${e.name}`, JSON.stringify({ ...rp, used: true }));
@@ -2637,7 +2638,7 @@ export function situationMaterial(store, records, sit, chatKey, { day, net = nul
     ].slice(-10);
     if ((!fresh.length && !heard.length && !errands.length && !results.length && !loudIds.length && !skip) || !anchor) return null;
     const rel = (r => (r ? normalizeRelations(r) : null))(store.relationsOf?.(setupKeyOfChat(store, s.chat)));
-    const people = [...new Map([...s.roster.filter(e => e.role !== '不用').map(e => [e.name, { name: e.name, role: e.role }]), ...(rel?.人 ?? []).map(p => [p.名, { name: p.名, role: '' }])]).values()]
+    const people = [...new Map([...activeRoster(s.roster).map(e => [e.name, { name: e.name, role: e.role }]), ...(rel?.人 ?? []).map(p => [p.名, { name: p.名, role: '' }])]).values()]
         .filter(p => p.name !== principal);
     const factions = [...new Set([...(net?.nodes ?? []).map(n => n.name), ...ledger.deals.flatMap(d => d.parties), ...ledger.stances.flatMap(x => [x.a, x.b]), ...ledger.allegiances.flatMap(a => [a.public, a.real])])]
         .filter(n => n && n.length >= 2 && !people.some(p => p.name === n) && n !== principal);
@@ -3516,7 +3517,7 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
     const s = storyContext(store, records, chatKey, { present });
     let planningBoard = null;
     try { planningBoard = boardFor(store, records, chatKey, { present: s.present, timeline: timelineFor(store, records, chatKey, s.messages) }); } catch {}
-    const personState = name => planningBoard?.people?.find(p => sameName(p.name, name, s.roster.map(e => e.name))) ?? null;
+    const personState = name => planningBoard?.people?.find(p => sameName(p.name, name, activeRoster(s.roster).map(e => e.name))) ?? null;
     const replaced = new Set(), ready = store.readyPlans?.(chatKey) ?? [];
     let previous = rerollOf ?? (reason === 'reroll' ? store.lastReadyPlan?.(chatKey)?.id : null);
     while (previous && !replaced.has(Number(previous)) && ready.some(p => p.id === Number(previous))) {
@@ -3548,7 +3549,7 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
     const recentRows = ready.filter(p => !replaced.has(p.id)).slice(-LOOKBACK_PLANS).reverse();
     const planned = store.planItems?.(chatKey, recentRows.map(p => p.id)) ?? menu;
     const recentPlans = recentRows.map((p, i) => ({ node: effectivePlanNode(store, chatKey, p, { messages: s.messages }), items: planned.filter(m => m.plan_id === p.id) }));
-    const castNames = s.roster.map(e => e.name).filter(Boolean);
+    const castNames = activeRoster(s.roster).map(e => e.name).filter(Boolean);
     // 关系的最新变化（规划写的、记账记下的）：简报的关系表那一段和【主角团】里团里两两的关系都用
     const current = relationsNow(store, chatKey, rel, s.visible, castNames);
     // 主角团（章程 K1）：开局单写的，没写用上一份规划里的＋玩家；每人的底子、上一份写的打算、团里两两眼下的关系
@@ -3562,7 +3563,7 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
         if (isPlayer(n) || (p && players.some(u => who(u) === p))) return s.userName ?? n;
         return castNames.find(c => sameName(c, n, castNames) || (p && who(c) === p)) ?? n;
     }))];
-    const cast = s.roster.filter(e => e.role !== '不用').map(e => ({ ...e, level: s.closenessOf(e.name, e).level,
+    const cast = activeRoster(s.roster).map(e => ({ ...e, level: s.closenessOf(e.name, e).level,
         status: personState(e.name)?.status ?? 'never', place: personState(e.name)?.place ?? null, way: personState(e.name)?.way ?? null }));
     // 还没下文的口子（章程 K1）：收期按节奏表（K2 加的 close；没有就按档），续过几次看 meta matter_cont:<窗口>:<编号>
     const pace = paceOf(setup, s.ts);
@@ -3739,7 +3740,7 @@ export function prepMaterial(store, records, chatKey, { library = [], through = 
     const s = storyContext(store, records, chatKey);
     const order = { 主要: 0, 常联系: 1, 新面孔: 2, 可能登场: 3, 路过: 4 };
     const seen = new Set();
-    const cards = s.roster.filter(e => e.role !== '不用' && !seen.has(e.name) && seen.add(e.name)).sort((a, b) => (order[a.role] ?? 9) - (order[b.role] ?? 9))
+    const cards = s.roster.filter(e => inUse(e) && !seen.has(e.name) && seen.add(e.name)).sort((a, b) => (order[a.role] ?? 9) - (order[b.role] ?? 9))
         .map(e => {
             const card = store.profileOf?.(e.avatar)?.card_text ?? '';
             const text = [card.slice(0, 6000), e.hook && `是谁：${e.hook}`, e.interests && `兴趣和习惯：\n${e.interests}`].filter(Boolean).join('\n');
@@ -3799,7 +3800,7 @@ export function advanceImpulse(store, records, chatKey, id, at, { expected = nul
         if (JSON.stringify(s.present) !== JSON.stringify(expected.present)) return null;
     }
     const menu = menuDays(store, store.menuOf(chatKey), s.firm.dayOf), item = menu.find(m => m.id === id);
-    const { node } = latestNode(store, chatKey), names = s.roster.map(p => p.name);
+    const { node } = latestNode(store, chatKey), names = activeRoster(s.roster).map(p => p.name);
     const players = [s.userName, ...(store.playerNames?.(s.chat.story_id, chatKey) ?? [])].filter(Boolean);
     if (!earlyEligible(item, menu, { node, players, names })) return null;
     const rel = store.relationsOf?.(setupKeyOfChat(store, s.chat));
@@ -3823,7 +3824,7 @@ export function driveMaterial(store, records, chatKey, { seeds = [], prices = nu
     else node = effectiveNode(node, staleMindReasons(store, plan?.id), { ...nodeContext(store, chatKey), messages: s.messages });
     const meta = (key, fallback) => { try { return JSON.parse(store.getMeta?.(key) ?? 'null') ?? fallback; } catch { return fallback; } };
     const menu = menuDays(store, store.menuOf(chatKey), s.dayOf);
-    const names = s.roster.map(p => p.name), rows = [];
+    const names = activeRoster(s.roster).map(p => p.name), rows = [];
     const add = (from, ref, who, text, extra = {}) => { if (text) rows.push({ from, ref, who: [...new Set(who.filter(Boolean))], text, kind: '事实', ...extra }); };
     const linksOf = r => [r?.matter?.menu != null ? `menu:${r.matter.menu}` : null].filter(Boolean);
     const owner = r => [r.holder_name ?? s.roster.find(p => p.avatar === r.holder)?.name].filter(Boolean);
@@ -3948,7 +3949,7 @@ export function awayMaterial(store, records, chatKey, absence) {
         .flatMap(d => [`${s.ts.nth(d.day + 1)}（${d.when}）`, ...d.items.map(r => `· ${r.holder_name ?? r.holder}：${r.text}`)]);
     return {
         userName: s.userName ?? '玩家', days: absence.days, hours: absence.hours, present: s.present,
-        cast: s.roster.filter(e => e.role !== '不用').map(e => ({ ...e, c: s.closenessOf(e.name, e) })).sort((x, y) => (y.c.score ?? 0) - (x.c.score ?? 0)).map(({ c, ...e }) => ({ ...e, level: c.level })),
+        cast: activeRoster(s.roster).map(e => ({ ...e, c: s.closenessOf(e.name, e) })).sort((x, y) => (y.c.score ?? 0) - (x.c.score ?? 0)).map(({ c, ...e }) => ({ ...e, level: c.level })),
         relations: [...rows, ...(now.size ? ['关系的最新变化：', ...[...now].map(([k, v]) => `· ${k.split('\u0001').join(' 与 ')}：${v.text}`)] : [])],
         digest, lastScene: s.messages.slice(-6).map(m => `[${m.name ?? m.speaker}] ${String(m.text).replace(/<#[0-9.]+#>/g, '').slice(0, 700)}`),
         open: s.visible.filter(r => r.type === '想法' && s.openIdeaIds.has(r.id)).map(r => `· ${r.holder_name ?? r.holder}：${r.text}`),

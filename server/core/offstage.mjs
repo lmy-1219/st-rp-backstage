@@ -8,10 +8,11 @@ import { personWord, renderPronouns } from './pronoun.mjs';
 // ③ 在场的人隔着消息、电话问不在场的人（"给某某发了条消息问……"）：后台替那个人照他知道的回一句，问和答两边都知道
 //    （"我跟他撒了谎，扭曲了某人的原话，那么他其实可以自己和某人求证，并双方都对此求证过程知情"）。
 // 题材无关：人名都来自名册和聊天。
-import { hasCard, contactChannelHint } from './arrival.mjs';
+import { contactChannelHint } from './arrival.mjs';
 import { sameName } from './setup.mjs';
 import { personOf } from './relations.mjs';
 import { rankByOverlap } from './recall.mjs';
+import { isCard } from '../extension/sync.mjs';
 
 const CAMERA_NAME = '旁白';
 export const TOLD_LINK = '交代';   // 替他记的那条接着原来那条：原来那条删了、改了，看得见的链接跟着没了
@@ -20,7 +21,7 @@ const clip = (s, n) => String(s ?? '').trim().slice(0, n);
 const tidy = t => String(t ?? '').trim().replace(/[。．.；;，,]+$/, '');
 
 // 名册里有卡的人（镜头那张卡不算）
-export const cardedOf = (roster = []) => roster.filter(e => hasCard(e) && e.name !== CAMERA_NAME);
+export const cardedOf = (roster = []) => roster.filter(e => isCard(e) && e.name !== CAMERA_NAME);
 
 // "关于谁"写的是一方、一伙（不是人名）：关系表里"现在""跟着""地盘"写着它的人就是它的人
 export function membersOf(rel, about, roster = []) {

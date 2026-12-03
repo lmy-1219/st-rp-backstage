@@ -14,10 +14,11 @@ import { createHash } from 'node:crypto';
 import { resolveIdentity, sameIdentity } from './cast.mjs';
 import { amountsIn } from './money.mjs';
 import { dueOf } from './promises.mjs';
-import { hasCard } from './arrival.mjs';
+
 import { emptySegment } from './landing.mjs';
 import { sameName, knowsRow } from './setup.mjs';
 import { setupKeyFor, setupKeyOfChat } from './setup-key.mjs';
+import { activeRoster, isCard } from '../extension/sync.mjs';
 
 export const SEED = 'setup:开场:';
 const CAMERA_NAME = '旁白';   // 镜头那张卡（slot.mjs 也是这个）
@@ -120,7 +121,7 @@ export function ensureOpening(store, records, chatKey) {
     const cast = store.getCast?.(setupKeyOfChat(store, chat)) ?? [];
     const names = uniq([...cast.map(e => e.name), userName]);
     const same = (a, b) => sameName(a, b, names);
-    const want = openingRecords(setup?.data, { userName, names, same, avatarOf: n => resolveIdentity(cast.filter(hasCard), n).person?.avatar ?? null });
+    const want = openingRecords(setup?.data, { userName, names, same, avatarOf: n => resolveIdentity(cast.filter(isCard), n).person?.avatar ?? null });
     const wanted = new Set(want.map(seedKey));
     const kept = new Set();
     let added = 0, voided = 0;
@@ -142,7 +143,7 @@ export function seedPlans(data, { roster = [], first = null, same = (a, b) => a 
     const out = {};
     for (const e of roster) {
         if (!e?.name || e.name === CAMERA_NAME || (userName && same(e.name, userName))) continue;
-        const mine = rowsOf(data).filter(x => resolveIdentity(roster.filter(p => p.role !== '不用'), x.谁).person?.avatar === e.avatar && (x.类 === '在哪' || x.类 === '手头的事'));
+        const mine = rowsOf(data).filter(x => resolveIdentity(activeRoster(roster), x.谁).person?.avatar === e.avatar && (x.类 === '在哪' || x.类 === '手头的事'));
         if (!mine.length) continue;
         const where = mine.find(x => x.类 === '在哪')?.是 ?? '';
         out[e.avatar ?? `name:${e.name}`] = { who: e.name, avatar: e.avatar ?? null, at: first.pos, fp: first.fp, seed: true, absent: /不在(?:场|此处|这里)|已经离开|尚未到场/.test(where),

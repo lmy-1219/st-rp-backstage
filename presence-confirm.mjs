@@ -2,7 +2,7 @@
 // 记录写在确认楼那条消息上（extra.rpeConfirm 窗级标记 + extra.rpePresence 里每人一条 manual 事件），
 // 跟着消息走：分支切在确认楼之后带着它，切在之前就没有。退回标记写在聊天元数据（rpeConfirmReverted）。
 import { derivePresence, eventId, rowsFromChat } from './presence-events.mjs';
-import { isCamera, speakerOf } from './sync.mjs';
+import { isCamera, speakerOf, inUse } from './sync.mjs';
 
 const object = value => value != null && typeof value === 'object' && !Array.isArray(value);
 const nonempty = value => typeof value === 'string' && value.trim() !== '';
@@ -331,7 +331,7 @@ export function previewRows(board, cast, { camera = isCamera } = {}) {
     const people = Array.isArray(board?.people) ? board.people : [];
     const seen = new Set(), rows = [];
     for (const card of Array.isArray(cast) ? cast : []) {
-        if (!object(card) || !nonempty(card.avatar) || card.avatar.startsWith('face:') || card.role === '不用' || camera(card) || seen.has(card.avatar)) continue;
+        if (!object(card) || !nonempty(card.avatar) || card.avatar.startsWith('face:') || !inUse(card) || camera(card) || seen.has(card.avatar)) continue;
         seen.add(card.avatar);
         const status = people.find(p => p?.avatar === card.avatar)?.status;
         rows.push({ avatar: card.avatar, name: card.name ?? card.avatar, state: status === 'present' ? 'present' : status === 'remote' ? 'remote' : 'absent' });

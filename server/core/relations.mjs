@@ -8,6 +8,7 @@ import { personWord } from './pronoun.mjs';
 import { sameName, crewOf } from './setup.mjs';
 import { scaleOf } from './timescale.mjs';
 import { paceOf } from './tempo.mjs';
+import { activeRoster } from '../extension/sync.mjs';
 
 // 本事：他能给到什么、给得多准多细（中间人的情报和后勤分三六九等，用户 9/30）；身价：卖家眼里他是哪一档（对上价表的身价，见 pricing.standingOf）
 const TEXT_FIELDS = ['现在', '地盘', '本事', '身价', '跟着', '何时来', '外人眼里', '能用', '出处'];
@@ -322,7 +323,7 @@ export function planRoster(store, storyId, { chatKey = null } = {}) {
     const rel = store.relationsOf?.(SK);
     const data = rel ? normalizeRelations(rel) : null;
     const fromTable = data ? data.人.filter(p => usable(p) && !/待定/.test(p.能用)).map(p => p.名) : [];
-    const names = [...new Set([...cast.filter(e => e.role !== '不用').map(e => e.name), ...fromTable])];
+    const names = [...new Set([...activeRoster(cast).map(e => e.name), ...fromTable])];
     // 这一局用不上的人（名册里"不用"、又不是哪个用得上的人的别的版本）：事件里写到他们就丢掉那件（T-22 实测：别的故事的人名混进了规划）。
     const head = n => String(n).split(/[（(]/)[0].trim();
     const foreign = [...new Set(cast.filter(e => e.role === '不用').map(e => e.name))]

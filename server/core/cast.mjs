@@ -5,7 +5,7 @@
 //   新面孔   ——没有卡、这一局里新长出来的人（规划者列出来要用的，或者记账里反复出现的）：能牵头、会来联系、有亲疏；前台把他写出来（D-107）
 //   可能登场 ——还没在这个故事里出场的卡；给了"钩子"（什么情况下会找上门）才会被递出去
 //   不用     ——不属于这个故事、或是迭代留下的旧版本
-import { resolveIdentity } from '../extension/sync.mjs';
+import { resolveIdentity, activeRoster, inUse } from '../extension/sync.mjs';
 export { resolveIdentity };
 export const ROLES = ['主要', '常联系', '新面孔', '路过', '可能登场', '不用'];
 export const ROLE_WEIGHT = { 主要: 4, 常联系: 3, 新面孔: 2, 可能登场: 1, 路过: 0, 不用: 0 };
@@ -44,7 +44,8 @@ export function autoRoster({ cards = [], members = [], speakers = new Set(), men
 export const FACE = 'face:';
 export function addFaces(store, storyId, faces = []) {
     const cast = store.getCast(storyId);
-    const fresh = faces.filter(f => f?.name && !cast.some(e => e.name === f.name));
+    const live = activeRoster(cast);   // 「不用」的同名旧卡不挡新面孔入册（与 roleOf 同口径）
+    const fresh = faces.filter(f => f?.name && !live.some(e => e.name === f.name));
     if (fresh.length) store.putCast(storyId, fresh.map(f => ({ avatar: `${FACE}${f.name}`, name: f.name, role: '新面孔', hook: f.who || null, call: f.call || null, stranger: f.known === undefined ? undefined : !f.known, ...(f.群体 === true ? { 群体: true } : {}) })));
     return fresh.map(f => f.name);
 }
@@ -61,7 +62,7 @@ export function facesFromRecords(records, { roster = [], userName = null, min = 
 }
 
 export function promotionCandidates({ roster, records, leaves = [], menu = [], player, same = (a, b) => a === b, recordThreshold, weightThreshold }) {
-    return roster.filter(e => String(e.avatar).startsWith(FACE) && e.role !== '不用' && !e.群体).filter(e => {
+    return roster.filter(e => String(e.avatar).startsWith(FACE) && inUse(e) && !e.群体).filter(e => {
         const count = records.filter(r => (r.holder_name && same(r.holder_name, e.name)) || (r.audience ?? []).some(n => same(n, e.name))).length;
         if (count < recordThreshold) return false;
         const tie = player && leaves.some(x => Number(x.分量) >= weightThreshold && ((same(x.谁, e.name) && same(x.对谁, player)) || (same(x.谁, player) && same(x.对谁, e.name))));
@@ -80,15 +81,12 @@ export function mentionedIn(text) {
 
 // 联系判定认身份用的名册：去掉"不用"的旧版本卡——本局明确选了的（card_choices）除外；新面孔（face:）照留。
 // cardChoices 是 { 名字: 头像 | { avatar } }，由联系判定读取后传入。
-export function identityRoster(cast, { cardChoices = {} } = {}) {
-    const chosen = new Set(Object.values(cardChoices ?? {}).map(c => typeof c === 'object' ? c?.avatar : c).filter(Boolean));
-    return (cast ?? []).filter(p => p.role !== '不用' || chosen.has(p.avatar));
-}
+export const identityRoster = (cast, { cardChoices = {} } = {}) => activeRoster(cast, { choices: cardChoices });
 
 // 按唯一的精确身份找档，不按包含关系或档位猜人。
-export function roleOf(roster, name) {
+export function roleOf(roster, name, { cardChoices = {} } = {}) {
     if (!name || !roster?.length) return null;
-    return resolveIdentity(roster.filter(e => e.role !== '不用'), name).person;
+    return resolveIdentity(activeRoster(roster, { choices: cardChoices }), name).person;
 }
 
 // ---------- 亲疏 ----------

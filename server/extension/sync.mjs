@@ -52,6 +52,21 @@ export const validDayMark = k => typeof k === 'string' && k !== '' && /^(?:day|s
 // 镜头（N-276）：系统建的"旁白"卡只是让酒馆能生成的载体，它写的消息和 /sys 旁白一样记 narrator——后台不把它当人。
 export const CAMERA_FLAG = 'rp_emergence_camera';
 export const isCamera = ch => !!ch?.data?.extensions?.[CAMERA_FLAG];
+// ---- 认人主件（T163）：「哪几行是名册里在用的」「有没有卡」「是不是路人」只在这里答，别处不自己过滤「不用」 ----
+// 在用＝没标「不用」。标了「不用」的卡在任何判断里都不存在。
+export const inUse = e => !!e && e.role !== '不用';
+// 在用的名册：滤掉「不用」；本局明确选过的卡（cardChoices：{ 名字: 头像 | { avatar } }）照留；face: 新面孔照留。
+export function activeRoster(roster, { choices = {} } = {}) {
+    const chosen = new Set(Object.values(choices ?? {}).map(c => typeof c === 'object' ? c?.avatar : c).filter(Boolean));
+    return (roster ?? []).filter(e => inUse(e) || chosen.has(e?.avatar));
+}
+// 有卡＝在用、头像是图片。「不用」的卡和 face: 新面孔都不是「有卡」，但只有后者是路人（见 strangersOf）。
+export const isCard = e => inUse(e) && /\.(png|webp|jpe?g|gif)$/i.test(String(e.avatar ?? ''));
+// 路人＝在用名册（activeRoster 的结果）里没卡的行，而且这个名字没有被在用的卡占着。
+export const strangersOf = active => {
+    const held = new Set((active ?? []).filter(isCard).map(e => e.name));
+    return (active ?? []).filter(e => e?.name && !isCard(e) && !held.has(e.name));
+};
 // 前后台共用的身份裁决。未给成员范围时只做严格唯一匹配（历史事实等读口）。
 // 给了范围则依次认精确文件、本局选择、群内唯一；明确文件失配不能换同名卡。
 export function resolveIdentity(roster = [], ref, { missingAvatarFallback = false, members = null, identityChoices = {} } = {}) {
@@ -72,7 +87,7 @@ export function resolveIdentity(roster = [], ref, { missingAvatarFallback = fals
     }
     const inside = members == null ? null : new Set(members.map(m => typeof m === 'string' ? m : m?.avatar));
     const matches = unique(roster.filter(e => name && e.name === name
-        && (!inside || inside.has(e.avatar) && e.role !== '不用')));
+        && (!inside || inside.has(e.avatar) && inUse(e))));
     return matches.length === 1 ? { status: 'unique', person: matches[0] } : failed(matches);
 }
 export function cardNamedInGroup(characters, groupAvatars, who, avatar = null, identityChoices = {}) {
@@ -337,7 +352,7 @@ export function doorHandoffs(chat, fallbackAvatar = null, roster = []) {
         const fp = fingerprintMessage(message, speaker), swipe = message.swipe_id ?? 0;
         const draft = message.extra?.rp_door?.[swipe];
         const live = draft?.fp === fp ? draft : null;
-        const person = live ? resolveIdentity(roster.filter(p => p.role !== '不用'), live.who).person : null;
+        const person = live ? resolveIdentity(activeRoster(roster), live.who).person : null;
         return [{ pos, fp, revision: live?.revision ?? `${swipe}:none`, who: live?.who ?? null, way: live?.way ?? '', avatar: person?.avatar ?? null }];
     });
 }
@@ -833,7 +848,7 @@ const liveBoardDecision = (value, message, fp) => !value?.rpeDecision
 
 export function readBoardMarks(c, { boardCast, chatKey }, group, fallback, positions = c.chat.keys()) {
     const wanted = new Map();
-    const scope = (boardCast?.length ? boardCast : c.characters ?? []).filter(p => p.role !== '不用' && !isCamera(p));
+    const scope = (boardCast?.length ? boardCast : c.characters ?? []).filter(p => inUse(p) && !isCamera(p));
     for (const pos of positions) {
         const m = c.chat[pos];
         if (!m || m.is_system || m.hidden) continue;

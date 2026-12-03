@@ -1,6 +1,7 @@
 import { personWord } from './pronoun.mjs';
 import { setupKeyFor, progressKeyFor, correctionCount } from './setup-key.mjs';
 import { MENU_EVIDENCE_PROTOCOL, menuEvidenceVersion, menuBoundaryEvidence, citedMenuProof } from './menu-evidence.mjs';
+import { activeRoster } from '../extension/sync.mjs';
 // 心里压着的事（用户 10/16，小说转卡那边做开局单时的发现："不止是误会，主要是认知错位和角色性格以及剧情条件的关系，这是剧情节奏和拉扯的来源……
 // 同样的还影响'报喜不报忧'这种事——角色心里有事/遇到了事，什么情况会说，不说的时候是什么表现，说的时候会挑在什么场景/时间"）。
 // 他知道一件事、心里压着一件事（误会、秘密、坏消息、心意、打算），不等于他会说。每件旁边带一个处置：说不说、不说时往哪漏、什么条件才说、挑什么场合。
@@ -227,7 +228,7 @@ export function withSecretLeaks(data, leaks = []) {
 }
 export function secretCandidates(store, chatKey, records = null) {
     const story = store.requireChat(chatKey).story_id, SK = setupKeyFor(store, chatKey), setup = store.setupOf(SK)?.data;
-    const people = [...new Set([...store.getCast(SK).filter(p => p.role !== '不用').map(p => p.name), ...(store.playerNames?.(story, chatKey) ?? []), ...(setup?.主角团 ?? [])].filter(Boolean))];
+    const people = [...new Set([...activeRoster(store.getCast(SK)).map(p => p.name), ...(store.playerNames?.(story, chatKey) ?? []), ...(setup?.主角团 ?? [])].filter(Boolean))];
     const leaked = activeLeaks(store, records, chatKey), rows = [];
     for (const x of setup?.前史 ?? []) {
         if (x.过时 || !x.不让谁知道?.length || !x.谁知道?.length) continue;

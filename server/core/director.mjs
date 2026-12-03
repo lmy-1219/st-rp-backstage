@@ -7,7 +7,7 @@
 // "这句对谁说"程序先认（addresseeOf：点名、称呼、上一条是谁、问句），认不出返回 null——当场问一次便宜模型是主窗 1b 的事，这里只给钩子。
 // 接线（扩展按单子 /trigger、ST 群改手动策略）在 1b、1c。同一个模块以后就是 APK 的轮话逻辑。题材无关。
 import { cameraShouldSpeak, callsOf, LEAVE } from './camera-turn.mjs';
-import { hasCard } from './arrival.mjs';
+import { activeRoster, isCard } from '../extension/sync.mjs';
 import { resolveIdentity } from './cast.mjs';
 import { sameName } from './setup.mjs';
 import { normalizeRelations, personOf } from './relations.mjs';
@@ -87,7 +87,7 @@ function addressee(text, candidates, lastSpeaker, { rel = null, names = [], user
  */
 export function addresseeOf(text, names = [], lastSpeaker = null, opts = {}) {
     const rel = opts.relations ? normalizeRelations(opts.relations) : opts.rel ?? null;
-    const all = [...new Set([...(opts.roster ?? []).map(e => (typeof e === 'string' ? e : e?.name)), ...names].filter(Boolean))];
+    const all = [...new Set([...activeRoster((opts.roster ?? []).map(e => (typeof e === 'string' ? { name: e } : e))).map(e => e?.name), ...names].filter(Boolean))];
     return addressee(text, names, lastSpeaker, { rel, names: all, userName: opts.userName ?? null }).who;
 }
 
@@ -122,12 +122,12 @@ function decideTurn(input = {}) {
     if (userAt < 0) return { queue: [], why: '还没有玩家的话' };
     const userName = input.userName ?? messages[userAt].name ?? null;
     const line = String(text ?? messages[userAt].text ?? '');
-    const names = roster.map(e => (typeof e === 'string' ? e : e?.name)).filter(Boolean);
+    const names = activeRoster(roster.map(e => (typeof e === 'string' ? { name: e } : e))).map(e => e?.name).filter(Boolean);
     const rel = relations ? normalizeRelations(relations) : null;
     const same = (a, b) => !!a && !!b && (a === b || sameName(a, b, names) || (!!rel && !!personOf(rel, a, names) && personOf(rel, a, names) === personOf(rel, b, names)));
     const board = input.board ?? (input.people ? { people: input.people } : null);
     const folks = (board?.people ?? []).filter(p => p?.name && p.name !== CAMERA_NAME && !same(p.name, userName)
-        && (p.card ?? roster.some(e => hasCard(e) && same(e.name, p.name))));
+        && (p.card ?? activeRoster(roster).some(e => isCard(e) && same(e.name, p.name))));
     const here = folks.filter(p => p.status === 'present').map(p => p.name);
     const phone = folks.filter(p => p.status === 'remote' && /电话/.test(p.way ?? '')).map(p => p.name);
     const texting = folks.filter(p => p.status === 'remote' && !/电话/.test(p.way ?? '')).map(p => p.name);

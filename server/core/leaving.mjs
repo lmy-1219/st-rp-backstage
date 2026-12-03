@@ -6,12 +6,13 @@
 // 后来的消息重新提供证据：明确回来算还在，新的含糊叙述保留没判。题材无关。
 import { resolveIdentity, messageIsPerson } from './cast.mjs';
 import { LEAVE, callsOf } from './camera-turn.mjs';
-import { hasCard } from './arrival.mjs';
+
 import { movement } from './board.mjs';
 import { narrationOf } from './timeline.mjs';
 import { addresseeOf } from './director.mjs';
 import { normalizeRelations } from './relations.mjs';
 import { isPrivate } from './visibility.mjs';
+import { isCard } from '../extension/sync.mjs';
 
 const CAMERA = 'narrator', CAMERA_NAME = '旁白';
 const QUOTE = /“[^“”]{1,600}”|「[^「」]{1,600}」|『[^『』]{1,600}』|"[^"\n]{1,600}"/g;
@@ -122,7 +123,7 @@ export function leftAt(messages = [], who, { aliases = [], avatar = null, userNa
     const user = userName ?? [...messages].reverse().find(m => m?.is_user)?.name ?? null;
     const otherNames = names.filter(x => x !== who && x !== user && x !== CAMERA_NAME && !calls.includes(x));
     const otherCalls = otherNames.flatMap(x => callsOf(x, { rel, names })).filter(x => !calls.includes(x));
-    const cardNames = new Set(roster.filter(e => typeof e === 'string' ? others.includes(e) : hasCard(e)).map(e => typeof e === 'string' ? e : e.name));
+    const cardNames = new Set(roster.filter(e => typeof e === 'string' ? others.includes(e) : isCard(e)).map(e => typeof e === 'string' ? e : e.name));
     const otherCards = otherNames.filter(name => cardNames.has(name)).map(name => ({ name, calls: callsOf(name, { rel, names }) }));
     const needsReview = text => clausesOf(text).some(clause => {
         if (COLLECTIVE.test(clause)) return true;
@@ -232,7 +233,7 @@ export function completedDeparture(messages, who, { quote = null, at, ...options
     const text = String(evidence.text ?? '');
     if(!text.includes(quote))return false;
     const own = messageIsPerson(evidence, {name:who,avatar:options.avatar}, options.roster ?? []);
-    if (!own && (options.roster ?? []).filter(p=>p.name===who&&hasCard(p)).length > 1) return false;
+    if (!own && (options.roster ?? []).filter(p=>p.name===who&&isCard(p)).length > 1) return false;
     const remote=options.status==='remote';
     const body=remote?text.replace(QUOTE,q=>' '+q.slice(1,-1)+' '):text;
     const sentences=evidenceSentences(body),calls=[who,...(options.aliases??[])].filter(Boolean);

@@ -23,12 +23,13 @@ import { pendingFor } from './pending.mjs';
 import { timelineFor, paceFor, playModeOf, intimateSetup, intimateStopped } from './slot.mjs';
 import { isOpenMatter, INTENT, closeIntents } from './matters.mjs';
 import { sameName, activeIntimate } from './setup.mjs';
-import { hasCard } from './arrival.mjs';
+
 import { narrationOf } from './timeline.mjs';
 import { confirmedContacts } from './contact-verdict.mjs';
 import { resolveIdentity, sameIdentity, messageIsPerson } from './cast.mjs';
 import { isPrivate } from './visibility.mjs';
 import { setupKeyFor, setupKeyOfChat } from './setup-key.mjs';
+import { activeRoster, isCard } from '../extension/sync.mjs';
 
 export const KNOCKS = chatKey => `knocks:${chatKey}`;
 export const PENDING = chatKey => `knock_pending:${chatKey}`;
@@ -122,7 +123,7 @@ function retiredSuccessor(all, retired, kind, avatar, through, messages) {
 export function executionFor(store, chatKey, item, kind = 'speak', retryOf = null) {
     if (!store.db.isTransaction) return store.commitSlot(() => executionFor(store,chatKey,item,kind,retryOf));
     store.externalVersion?.();
-    if (item.who !== '旁白' && !hasCard(item)) throw Error(`${item.who}的卡身份未对上，请认卡确认后重新排队`);
+    if (item.who !== '旁白' && !isCard(item)) throw Error(`${item.who}的卡身份未对上，请认卡确认后重新排队`);
     const messages = store.currentMessages(chatKey), through = messages.at(-1)?.pos ?? -1;
     const version = sourceVersion(store, chatKey, through);
     const source = executionSource(messages, through);
@@ -447,7 +448,7 @@ function context(store, records, chatKey, { present = [], recentUser = '', timel
     const tl = timeline ?? timelineFor(store, records, chatKey, messages);
     const roster = store.getCast?.(setupKeyOfChat(store, chat)) ?? [];
     const relations = store.relationsOf?.(setupKeyOfChat(store, chat)) ?? null;
-    const names = roster.map(e => e.name);
+    const names = activeRoster(roster).map(e => e.name);   // 名字表只取在用的
     let members = [];
     try { const parsed = JSON.parse(chat.members ?? '[]'); if (Array.isArray(parsed)) members = parsed; } catch {}
     return { chat, messages, tl, rowAt: rowsOf(tl), roster, relations, names, members, identityChoices: read(store,`card_choices:${chatKey}`,{}), userName: userOf(messages), present, recentUser,
@@ -457,16 +458,16 @@ function context(store, records, chatKey, { present = [], recentUser = '', timel
 export function avatarFor(ctx, who, fallback = null) {
     return resolveIdentity(ctx.roster, { name: who, avatar: fallback }, { members: ctx.members, identityChoices: ctx.identityChoices }).person?.avatar ?? null;
 }
-const sameFor = (store, chatKey, a, b) => sameIdentity(a, b, store.getCast(setupKeyFor(store, chatKey)).filter(e => e.role !== '不用'));
+const sameFor = (store, chatKey, a, b) => sameIdentity(a, b, activeRoster(store.getCast(setupKeyFor(store, chatKey))));
 const candidates = list => list.map((d,i) => ({ ...d, candidateId: `候选${i+1}` }));
 function intimateContacts(store, records, chatKey, ctx) {
     if (intimateStopped(store, records, chatKey, { present: ctx.present })) return new Set();
-    const scope = ctx.roster.filter(p => hasCard(p) && p.name !== '旁白' && p.name !== ctx.userName);
+    const scope = ctx.roster.filter(p => isCard(p) && p.name !== '旁白' && p.name !== ctx.userName);
     return new Set(activeIntimate(intimateSetup(store, chatKey)).flatMap(line => [...line.谁, ...line.可加入])
         .map(name => resolveIdentity(scope, { name }, { members: ctx.members, identityChoices: ctx.identityChoices }).person?.avatar).filter(Boolean));
 }
 function verdictFor(store, chatKey, doubts, d, verdicts) {
-    const scope = store.getCast(setupKeyFor(store, chatKey)).filter(e => e.role !== '不用');
+    const scope = activeRoster(store.getCast(setupKeyFor(store, chatKey)));
     const key = [d.candidateId, d.avatar].find(k => k && Object.hasOwn(verdicts ?? {}, k));
     const legacy = resolveIdentity(scope, d.who).person?.avatar === d.avatar && doubts.filter(x => x.who === d.who).length === 1;
     const value = key ? verdicts[key] : legacy ? verdicts?.[d.who] : undefined;
@@ -490,7 +491,7 @@ export function knockCandidate(store, records, chatKey, { present = [], timeline
     const lit = read(store, `door_lit:${chatKey}`, null);
     const handoff = narratorHandoff(store, chatKey);
     const litOk = lit && num(lit.pos) != null && last.pos - num(lit.pos) <= 4 && messages.find(m => m.pos === num(lit.pos))?.fp === lit.fp;
-    const scope = ctx.roster.filter(p => p.role !== '不用');
+    const scope = activeRoster(ctx.roster);
     const litPerson = handoff ? resolveIdentity(scope, handoff).person : litOk && lit.by === 'named' ? resolveIdentity(scope, lit).person : null;
     const reject = why => {
         const result = { who: null, why, handoff };
@@ -597,7 +598,7 @@ export function beginKnock(store, chatKey, k) {
 // 快捷按钮（方案第二节第 3 条）：接／让他进来＝进场，不理＝作废；写在他这次叩门上，状态机先看它
 export function answerKnock(store, chatKey, { who, avatar = null, answer }) {
     const knocks = knocksOf(store, chatKey);
-    const scope = store.getCast(setupKeyFor(store, chatKey)).filter(e => e.role !== '不用');
+    const scope = activeRoster(store.getCast(setupKeyFor(store, chatKey)));
     const person = resolveIdentity(scope, { name: who, avatar }).person;
     const k = person && [...knocks].reverse().find(x => sameIdentity(x, person, scope) && !x.entered && !x.lapsed);
     if (!k) return { ok: false, why: '他没有候着的叩门' };
@@ -610,9 +611,11 @@ export function answerKnock(store, chatKey, { who, avatar = null, answer }) {
 }
 
 // 去向用完（和 main.dropAway 一样：人到场了不删，记下是哪一次进场用掉的）
-function dropAwayPlan(store, chatKey, who, by) {
+export function dropAwayPlan(store, chatKey, who, by, avatar = null) {   // 导出只为测试直接锁它
     const plans = read(store, `away_plan:${chatKey}`, {});
-    for (const key of Object.keys(plans)) if (plans[key]?.who === who) plans[key] = { ...plans[key], dropped: by };
+    const named = activeRoster(store.getCast?.(setupKeyFor(store, chatKey)) ?? []).filter(p => p.name === who);
+    const unique = named.length === 1 && (!avatar || named[0].avatar === avatar);   // 名字只在在用名册里找，唯一才算
+    for (const key of Object.keys(plans)) if (plans[key]?.avatar ? plans[key].avatar === (avatar ?? named[0]?.avatar) : unique && plans[key]?.who === who) plans[key] = { ...plans[key], dropped: by };
     write(store, `away_plan:${chatKey}`, plans);
 }
 
@@ -689,7 +692,7 @@ export async function knockAdvance(store, records, chatKey, { arrive = null, jud
         }
         if (s.state === '进场') {
             k.entered = { pos: s.decided?.pos ?? null, fp: s.decided?.fp ?? null, why: s.why };
-            if (k.way === '上门') dropAwayPlan(store, chatKey, k.who, { at: k.at, fp: k.fp, who: k.who, avatar: k.avatar });
+            if (k.way === '上门') dropAwayPlan(store, chatKey, k.who, { at: k.at, fp: k.fp, who: k.who, avatar: k.avatar }, k.avatar ?? null);
             out.entered.push(k);
         } else if (s.state === '作废') {
             k.lapsed = { pos: s.decided?.pos ?? null, fp: s.decided?.fp ?? null, why: s.why };
@@ -719,10 +722,12 @@ export function wantsFor(store, records, chatKey, { messages = null, timeline = 
     const rows = messages ?? live(store.currentMessages(chatKey));
     const lastPos = rows.at(-1)?.pos ?? 0;
     const out = [];
-    for (const r of records?.visible?.(chatKey) ?? []) if (isOpenMatter(r) && r.matter?.kind === INTENT && r.holder_name) out.push({ who: r.holder_name, avatar: hasCard({avatar:r.holder}) ? r.holder : null, kind: '来意', text: r.matter.title ?? '' });
+    const active = activeRoster(store.getCast?.(setupKeyFor(store, chatKey)) ?? []);
+    const cardAvatar = avatar => isCard(active.find(e => e.avatar === avatar)) ? avatar : null;   // 「不用」卡的 avatar 不在在用名册里，不算有卡
+    for (const r of records?.visible?.(chatKey) ?? []) if (isOpenMatter(r) && r.matter?.kind === INTENT && r.holder_name) out.push({ who: r.holder_name, avatar: cardAvatar(r.holder), kind: '来意', text: r.matter.title ?? '' });
     for (const m of store.menuOf?.(chatKey) ?? []) if (m.status === 'pocket' && m.who) out.push({ who: m.who, kind: '口袋', text: m.title ?? '' });
     try { for (const p of pendingFor(store, records, chatKey, { present, timeline }).items) if (p.kind === '等回音' && p.status === '有回音' && p.owner) out.push({ who: p.owner, kind: '等回音', text: p.text ?? '' }); } catch {}
-    for (const r of records?.openIdeas?.(chatKey) ?? []) if (r.type === '想法' && r.holder_name && lastPos - (r.pos ?? 0) <= 30) out.push({ who: r.holder_name, avatar: hasCard({avatar:r.holder}) ? r.holder : null, kind: '兴头', text: r.text ?? '' });
+    for (const r of records?.openIdeas?.(chatKey) ?? []) if (r.type === '想法' && r.holder_name && lastPos - (r.pos ?? 0) <= 30) out.push({ who: r.holder_name, avatar: cardAvatar(r.holder), kind: '兴头', text: r.text ?? '' });
     return out;
 }
 
@@ -748,7 +753,7 @@ export function turnFor(store, records, chatKey, { present = [], recentUser = ''
     const queue = d.queue.map(q => ({ who: q.who, avatar: q.who === '旁白' ? null : avatarFor(ctx, q.who, q.avatar), role: q.role, why: q.why, noRepeat: !!q.noRepeat,
         ...(board?.people.find(p => p.avatar === q.avatar)?.enter ? { enter: board.people.find(p => p.avatar === q.avatar).enter } : {}),
         ...(q.back === true ? { back: true } : {}) }));
-    const unresolved = queue.find(q => q.who !== '旁白' && !hasCard(q));
+    const unresolved = queue.find(q => q.who !== '旁白' && !isCard(q));
     if (unresolved) return { queue: [], complete:false, why: `${unresolved.who}的卡身份未对上，请认卡确认后重新排队` };
     const pausedAvatar = d.conflictAvatar;
     return { queue, why: d.why, complete: !d.paused && !d.pendingContact, ...(d.pendingContact ? { pendingContact: d.pendingContact } : {}),
@@ -827,7 +832,7 @@ function cameEvidence(evidence, doubt, quote, person, roster) {
         for (const clause of sentence.split(/[，,：:（）()]/)) {
             const lead = clause.trim().replace(/^[*\s]+/, '');
             const subject = (doubt.aliases ?? [doubt.who]).find(n => lead.startsWith(n));
-            if (subject && !own && roster.filter(p => p.card && p.name === doubt.who).length !== 1) continue;
+            if (subject && !own && roster.filter(p => p.card && p.name === doubt.who).length !== 1) continue;   // roster 是 board.people，行上本来就有 card（isCard 的结果）
             if(!subject&&own&&roster.some(p=>p.avatar!==doubt.avatar&&p.name&&lead.includes(p.name)))continue;
             const predicate = subject ? lead.slice(subject.length).trim() : own ? lead.replace(/^我/, '') : null;
             if (predicate != null && (CAME_ENTER.test(predicate) || CAME_MOTION.test(predicate) || !recentlyAway && CAME_ACT.test(predicate))
@@ -852,8 +857,7 @@ export function cameDoubts(store, records, chatKey, { present = [], config = nul
     const arrived = activeCame(store, chatKey, messages);
     const rel = relations ? normalizeRelations(relations) : null;
     const out = [];
-    for (const entry of roster.filter(hasCard)) {
-        if (entry.role === '不用') continue;
+    for (const entry of roster.filter(isCard)) {
         const p = board.people.find(p => p.avatar === entry.avatar);
         if (p && ['present', 'remote'].includes(p.status)) continue;
         if (p?.manualAway) continue;
@@ -924,7 +928,7 @@ function reviewsOf(store, chatKey, messages) {
 }
 function leaveChecks(store, records, chatKey, options) {
     const ctx=context(store,records,chatKey,options), {messages,roster,names,relations,userName}=ctx;
-    const people=ctx.board().people.filter(p=>['present','remote'].includes(p.status) && roster.some(e=>hasCard(e)&&e.avatar===p.avatar));
+    const people=ctx.board().people.filter(p=>['present','remote'].includes(p.status) && roster.some(e=>isCard(e)&&e.avatar===p.avatar));
     const asked=reviewsOf(store,chatKey,messages);
     const done=read(store,LEFT(chatKey),[]).filter(d=>messages.some(m=>m.pos===d.at&&m.fp===d.fp));
     return people.map(p=>{

@@ -4,7 +4,7 @@
 // ③ 设置面板里的开关与状态。后台连不上时什么都不做，ST 照常。
 import { visibleTo, filterVisible, knockHtml, autoDoorHtml, guideHtml, guideStaleOn, guideClosed, freshDoorNotices, soloDoorToast, createArrivalBatcher, sealArrival, sealedHolds, unsealArrival, sortArrivals, arrivalToastLines, unmutedMembers, autoTurnEnabled, playerTyping, automodeHintDue, applyLeaveEvent, classify, openSegment, closeSegment, residentFromStart, ensureCameraPresence, repairResidentSegment, restoreSegment, runLeaveAttempt, leaveRetryView } from './sync.mjs';   // 自动进离场与调度（1c）：谁看得见、候着那一行
 import { removedMembers, speakerOf, fingerprintMessage, buildSequence, batches, keepRecentRounds, olderReplies, filterLore, planPlacement, SLOT_MACROS, CAMERA_FLAG, cameraPromptPlan, cameraBookPlan, cardNamedInGroup, isCamera, setCamera, loreHash, narratorSaysI, namedIn, doorMark, captureDoorHandoff, doorHandoffs, doorHtml, cameraJoinPoint, addedMembers, arriveOpts, personaPayload, createPersonaWatch } from './sync.mjs';
-import { observeManualLeaveCommand, visibilityTag } from './sync.mjs';
+import { observeManualLeaveCommand, visibilityTag, inUse, activeRoster } from './sync.mjs';
 import { cutByPresence, storyTimeAt, windowAnchors, cutFuture, claimBranch, unclaimedBranch } from './presence.mjs';
 import { importLegacyPresence } from './presence-import.mjs';
 import { confirmedSync, presentAvatars, historyAnchors as pickHistoryAnchors, writeManual, verifyManual, muteAlignment, groupMuteAlignment, confirmedFloor, confirmFloorCheck, previewRows, confirmPanelModel, confirmLineHtml, writeConfirm, captureConfirm, verifyConfirm, revertConfirm } from './presence-confirm.mjs';
@@ -822,7 +822,7 @@ async function relationCardsFor(chatKey) {
     const { cast } = await api('cast', { chatKey });
     const chars = new Map((ctx().characters ?? []).map(c => [c.avatar, c]));
     let room = 120000;
-    return [...cast].filter(c => c.role !== '不用' && !String(c.avatar).startsWith('face:')).sort((a,b) => Number(b.role === '主要')-Number(a.role === '主要')).flatMap(person => {
+    return activeRoster(cast).filter(c => !String(c.avatar).startsWith('face:')).sort((a,b) => Number(b.role === '主要')-Number(a.role === '主要')).flatMap(person => {
         const c = chars.get(person.avatar); if (!c) return [];
         const raw = [c.description, c.personality, c.scenario].filter(x => typeof x === 'string' && x.trim()).join('\n');
         const cap = Math.min(3000, room), marker = '（后面略）';
@@ -1032,7 +1032,7 @@ async function openSetupForm(s) {
     const intimate = setupIntimateRows(s.intimate ?? d.亲密线, crew, (c.characters ?? []).filter(ch => !isCamera(ch)).map(ch => ch.name), setupPersona);
     const intimateNames = [...new Set([setupPersona, ...castChoices(c), ...(s.names ?? []), ...intimate.flatMap(r => r.谁)].filter(Boolean))];
     const tier = s.content?.tier ?? state.content?.tier ?? 'SFW';
-    const backstoryNames = [...new Set([setupPersona, ...members(c).map(m => m.name), ...crew, ...mustCast, ...storyCast.filter(p => p.role !== '不用' && (String(p.avatar).startsWith('face:') || !(c.characters ?? []).some(ch => ch.avatar === p.avatar))).map(p => p.name)].filter(Boolean))];
+    const backstoryNames = [...new Set([setupPersona, ...members(c).map(m => m.name), ...crew, ...mustCast, ...activeRoster(storyCast).filter(p => (String(p.avatar).startsWith('face:') || !(c.characters ?? []).some(ch => ch.avatar === p.avatar))).map(p => p.name)].filter(Boolean))];
     const storyList = (label, key, items) => `<label>${label}</label><div data-story="${key}">${items.map(row => setupStoryRowHtml(row)).join('')}</div><button type="button" class="menu_button" style="display:inline-block;width:auto;min-width:8em;white-space:nowrap" data-story-add="${key}" title="增加一条，确认表单后生效。">加一条${label}</button>`;
     const html = `<h3>开局单 · 填写表单</h3>${setupPersonaHtml(setupPersona)}<p><small>带 * 的必填，其余都能空着。表上列的是现有的，在这儿改、删、加都算数；没在表上的去“编辑全文”。</small></p>
       <div style="text-align:left">
@@ -3146,7 +3146,8 @@ export function sceneCardHtml(board, roster = [], date = null, stale = false) {
     if (!board) return '<p>场面尚未读取，请查看接入与读取状态。</p>';
     const time = [date?.full || date?.label || (board.time?.day != null ? `第 ${board.time.day + 1} 天` : ''), board.time?.part].filter(Boolean).join(' · ');
     const people = (board.people ?? []).filter(p => ['present', 'remote'].includes(p.status)).map(p => {
-        const entry = p.avatar ? roster.find(e => e.avatar === p.avatar && e.role !== '不用') : roster.filter(e=>e.name===p.name && e.role!=='不用').length===1 ? roster.find(e=>e.name===p.name && e.role!=='不用') : null;
+        const live = activeRoster(roster);
+        const entry = p.avatar ? live.find(e => e.avatar === p.avatar) : live.filter(e=>e.name===p.name).length===1 ? live.find(e=>e.name===p.name) : null;
         const tag = entry?.群体 ? '（一群人）' : String(entry?.avatar ?? '').startsWith('face:') ? '（没卡）' : '';
         return `<span class="rpe-person rpe-${p.status}">${escapeHtml(p.name)}${tag}${p.status === 'remote' ? ' · 远程' : ''}</span>`;
     }).join('');
@@ -3166,8 +3167,9 @@ export function boardPeopleAfterEdit(previous = {}, selected = {}, clear = false
     return people;
 }
 export function rosterGroups(cast) {
-    return { cards: cast.filter(e => e.role !== '不用' && !String(e.avatar).startsWith('face:')),
-        faces: cast.filter(e => e.role !== '不用' && String(e.avatar).startsWith('face:')), other: cast.filter(e => e.role === '不用') };
+    const live = activeRoster(cast);
+    return { cards: live.filter(e => !String(e.avatar).startsWith('face:')),
+        faces: live.filter(e => String(e.avatar).startsWith('face:')), other: cast.filter(e => !inUse(e)) };
 }
 export function handoffLabel(h) {
     return h.kind === 'extract' ? '每条总结（从一小段对话里记下事实）' : h.title;
@@ -5447,7 +5449,7 @@ function doorOpenOperation(who, requested, bucket, mode, counts) {
                 if (reason) return;
                 const publicationFailure = () => {
                     const [match, duplicate] = roster.filter(ch => ch.avatar === avatar || !requested && ch.name === who);
-                    if (!match || duplicate || match.avatar !== avatar || match.name !== name || match.role === '不用'
+                    if (!match || duplicate || match.avatar !== avatar || match.name !== name || !inUse(match)
                         || !roster.every(ch => validAvatar(ch.avatar) && Object.hasOwn(ROLE_NOTES, ch.role))) return 'eligibility-unconfirmed';
                     return cardFailure() ?? (active(group) ? null : 'card-disabled');
                 };
@@ -5867,7 +5869,7 @@ async function publishPanelArrivals(shadows) {
         if (!roster?.every(ch => validAvatar(ch.avatar) && Object.hasOwn(ROLE_NOTES, ch.role))) return;
         for (const { s, capture } of ready) try {
             const [match, duplicate] = roster.filter(ch => ch.avatar === s.avatar || s.named && ch.name === s.name);
-            if (!match || duplicate || match.avatar !== s.avatar || match.name !== s.name || match.role === '不用' || !atTip(s)) continue;
+            if (!match || duplicate || match.avatar !== s.avatar || match.name !== s.name || !inUse(match) || !atTip(s)) continue;
             const generating = activeGeneration({ readOnly: true });
             writeSegmentOpen(capture, { result: s.result, roster, generating, publicationFailure: () => atTip(s) ? null : 'card-ineligible' });
         } catch { /* 单卡异常只影响该卡的影子。 */ }
@@ -6304,7 +6306,7 @@ function drawBoards() {
 // （{ place, people: { 名字: 在场|远程|外头|不在 } }），跟着聊天文件走，同步时交给后台，排在所有来源前面；之后的移动、进场离场再接管。
 const BOARD_STATES = [['在场', '在场'], ['远程', '远程'], ['不在', '不在']];
 function boardRosterNames(cast, characters = []) {
-    return [...new Set(cast.filter(e => e?.name && e.role !== '不用' && e.name !== '旁白' && e.avatar !== 'narrator' && !characters.some(ch => ch.avatar === e.avatar && isCamera(ch))).map(e => e.name))];
+    return [...new Set(activeRoster(cast).filter(e => e?.name && e.name !== '旁白' && e.avatar !== 'narrator' && !characters.some(ch => ch.avatar === e.avatar && isCamera(ch))).map(e => e.name))];
 }
 async function pickBoard(id) {
     const c = ctx(), m = c.chat?.[id];
@@ -6317,7 +6319,7 @@ async function pickBoard(id) {
     const { cast } = await api('cast', { chatKey });
     if (state.chatKey !== chatKey || ctx().chat?.[id] !== m) return;
     const names = boardRosterNames(cast, c.characters ?? []);
-    const cards = cast.filter(e => names.includes(e.name) && e.role !== '不用');
+    const cards = activeRoster(cast).filter(e => names.includes(e.name));
     const ambiguous = Object.keys(current.people ?? {}).filter(name => cards.filter(p=>p.name===name).length>1);
     if (ambiguous.length) globalThis.toastr?.warning(`旧场面纠正有同名身份待确认：${ambiguous.join('、')}。请按卡文件选择。`);
     const now = avatar => l?.people?.find(p => p.avatar === avatar)?.status ?? null;

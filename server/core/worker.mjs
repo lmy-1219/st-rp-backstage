@@ -9,6 +9,7 @@ import { remoteWayAt } from './arrival.mjs';
 import { boardLoader } from './board.mjs';
 import { shownMenuProofLive } from './menu-evidence.mjs';
 import { setupKeyFor, setupKeyOfChat } from './setup-key.mjs';
+import { inUse } from '../extension/sync.mjs';
 
 const MAX_FAILURES = 3;
 const TRANSIENT_RETRY_MS = 10 * 60 * 1000;
@@ -61,7 +62,7 @@ export function createWorker({ store, records, getConfig, clientFactory = create
     };
     const facePresentOf = chat => {
         try {
-            const allowed = new Set((store.getCast?.(setupKeyOfChat(store, chat)) ?? []).filter(e => e.role !== '不用' && String(e.avatar).startsWith('face:')).map(e => e.avatar));
+            const allowed = new Set((store.getCast?.(setupKeyOfChat(store, chat)) ?? []).filter(e => inUse(e) && String(e.avatar).startsWith('face:')).map(e => e.avatar));
             const board = boardLoader(store, records, chat.key);
             return pos => { try { return board.atPos(pos).people.filter(p => p.status === 'present' && allowed.has(p.avatar)).map(p => p.name); } catch { return []; } };
         } catch { return () => []; }

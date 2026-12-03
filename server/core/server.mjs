@@ -9,7 +9,7 @@ import path from 'node:path';
 import { playModeOf, playStop, planPersonaOf, awaitingPlanPersona, confirmPlanPersona, buildSlot, prefetchDraft, composeSlot, closenessTable, storyContext, requestPlanNow, relationsNow, noteAbsence, firstToSpeak, absenceModeOf, timelineFor, timeStateFor, menuDays, scaleFor, renderEntry, clockFor, cameraCardPrompt, uptoAnchor, advance, intimatePlanOptions, stopIntimate, intimateStopped } from './slot.mjs';
 import { labelsOf, sinceWord, dateIn, dayNumber, timelineLabel } from './timeline.mjs';
 import { validMark, validSwipeEvidence, planFailure } from './store.mjs';
-import { visibilityTag } from '../extension/sync.mjs';
+import { visibilityTag, activeRoster, inUse } from '../extension/sync.mjs';
 import { contactTroubleOf } from './contact-verdict.mjs';
 import { digests } from './digest.mjs';
 import { parsePlan, nearPlace, verifiedPlanSourceIds } from './planner.mjs';
@@ -133,7 +133,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
     const setupNames = setupKey => {
         const storyId = store.db.prepare('select story_id from chats where key = ?').get(setupKey)?.story_id ?? setupKey;
         const chatKey = setupKey !== storyId && store.getRawMeta?.(`setup_split:${setupKey}`) ? setupKey : null;
-        return [...store.getCast(setupKey).filter(e => e.role !== '不用').map(e => e.name), ...(store.playerNames?.(storyId, chatKey) ?? [])];
+        return [...activeRoster(store.getCast(setupKey)).map(e => e.name), ...(store.playerNames?.(storyId, chatKey) ?? [])];
     };
     const withPack = chatKey => { const base = settings?.() ?? {}; const p = base.packOf?.(chatKey) ?? null; return { ...base, economy: { table: p?.table ?? null }, world: { seeds: p?.seeds ?? null, anchors: p?.anchors ?? null, facts: p?.facts ?? null }, factions: { net: p?.factions ?? null } }; };
     const timeListeners = new Map();
@@ -160,7 +160,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
         retry: async meta => {
             if (!setupMaker) throw new Error('setup_no_model');
             const d = store.setupDraft(metaSetupKey(meta));
-            const names = store.getCast(metaSetupKey(meta)).filter(e => e.role !== '不用').map(e => e.name);
+            const names = activeRoster(store.getCast(metaSetupKey(meta))).map(e => e.name);
             store.finishSetup(d.id, await setupMaker({ source: d.source, names }));
             return 'done';
         },
@@ -224,7 +224,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
     const startDraft = (chat, source) => {
         const storyId = setupKeyOfChat(store, chat);
         const id = store.startSetup({ storyId, source });
-        const names = store.getCast(storyId).filter(e => e.role !== '不用').map(e => e.name);
+        const names = activeRoster(store.getCast(storyId)).map(e => e.name);
         setupMaker({ source, names, chatKey: chat.key }).then(r => store.finishSetup(id, r), e => {
             if (handoffs && isTransient(e)) setupPacket({ storyId, id, source, names, chatKey: chat.key, why: `调模型分格没响应（${e.message}）` });
             else store.failSetup(id, e.message);
@@ -435,7 +435,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             if (by === 'narrator') return receiveDoorHandoff(store, records, chatKey, { who, way });
             const messages = store.currentMessages(chatKey), last = messages.at(-1);
             const items = doorFor(store, records, chatKey, { present: [], recentUser: '', timeline: timelineFor(store, records, chatKey, messages) }).items;
-            if (!items.some(i => i.who === who) && !(store.getCast?.(setupKeyFor(store, chatKey)) ?? []).some(e => e.name === who)) bad('who invalid');
+            if (!items.some(i => i.who === who) && !activeRoster(store.getCast?.(setupKeyFor(store, chatKey)) ?? []).some(e => e.name === who)) bad('who invalid');
             store.setMeta(`door_lit:${chatKey}`, JSON.stringify({ who, way, by, pos: last?.pos ?? 0, fp: last?.fp ?? null }));
             return { ok: true };
         },
@@ -527,7 +527,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
                 if (fill && (!choices || typeof choices !== 'object' || Array.isArray(choices))) return { ok: false, reason: 'choice-invalid' };
                 const current = fill && Object.hasOwn(choices, name) ? choices[name] : undefined;
                 if (current !== undefined && current !== '' && current !== avatar) return { ok: false, reason: 'choice-changed' };
-                if (!store.getCast(setupKeyFor(store, chatKey)).some(p => p.avatar === avatar && p.role !== '不用')) return { ok: false, why: '所选卡不在本局名册，请先核对名册' };
+                if (!store.getCast(setupKeyFor(store, chatKey)).some(p => p.avatar === avatar && inUse(p))) return { ok: false, why: '所选卡不在本局名册，请先核对名册' };
                 if (current === avatar) return { ok: true };
                 Object.defineProperty(choices, name, { value: avatar, enumerable: true, configurable: true, writable: true });
                 store.setMeta(key, JSON.stringify(choices));
@@ -605,7 +605,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
                     || store.db.prepare('select set_by from relations where story_id = ?').get(SK)?.set_by === 'preset';
                 store.putCast(SK, autoRoster({ cards, members, speakers, mentioned: mentionedIn(known), listed }));
                 // 这一局用得上的人里，卡还没读过、或者卡改过了的：请扩展把正文交来（D-109）
-                const used = new Set(store.getCast(setupKeyOfChat(store, chat)).filter(e => e.role !== '不用').map(e => e.avatar));
+                const used = new Set(activeRoster(store.getCast(setupKeyOfChat(store, chat))).map(e => e.avatar));
                 need = cards.filter(c => c.hash && used.has(c.avatar) && store.profileOf(c.avatar)?.card_hash !== c.hash).map(c => c.avatar);
             }
             if (Array.isArray(b.texts)) {
@@ -1155,7 +1155,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             const cfg = settings().fresh;
             if (!cfg?.dir) bad('fresh_unavailable');
             const lib = voiceLibrary(cfg.dir);
-            const cast = b.chatKey ? store.getCast(setupKeyFor(store, str(b.chatKey, 'chatKey'))).filter(e => e.role !== '不用' && e.avatar && !e.avatar.startsWith('face:')) : [];
+            const cast = b.chatKey ? store.getCast(setupKeyFor(store, str(b.chatKey, 'chatKey'))).filter(e => inUse(e) && e.avatar && !e.avatar.startsWith('face:')) : [];
             let warning = '';
             if (b.action) {
                 const actor = cast.find(e => e.avatar === b.avatar);

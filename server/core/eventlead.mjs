@@ -14,10 +14,11 @@
 // 题材无关：地方、日子、谁、题都来自规划。
 import { entryOf, WORLD, ifSunkOf, afterBlocked, triggerTimeReady } from './planner.mjs';
 import { scaleOf, DAY } from './timescale.mjs';
-import { hasCard } from './arrival.mjs';
+
 import { sameName } from './setup.mjs';
 import { visOf, wayOf } from './visibility.mjs';
 import { arrivalLive, confirmFloorOf } from './landing.mjs';
+import { isCard } from '../extension/sync.mjs';
 
 const DONE = new Set(['shown', 'used']);
 const LIVE = new Set(['waiting', 'pocket']);
@@ -155,7 +156,7 @@ export function applyMoves(menu = [], moves = []) {
     return menu.map(m => { const mv = moves.filter(x => x.id === m.id).at(-1); return mv ? { ...m, ready_day: mv.to, moved: mv } : m; });
 }
 const liveMap = (obj, messages, store, chatKey) => Object.fromEntries(Object.entries(obj && typeof obj === 'object' ? obj : {}).filter(([, e]) => e && liveAt(e.at, messages, store, chatKey, e.basisDay)));
-const holderOf = (roster, who) => roster.find(e => hasCard(e) && sameName(e.name, who, roster.map(x => x.name)))?.avatar ?? `name:${who}`;
+const holderOf = (roster, who) => roster.find(e => isCard(e) && sameName(e.name, who, roster.map(x => x.name)))?.avatar ?? `name:${who}`;
 
 // 他在镜头外照常办了：他那一条经历＋一件回音；活动本身收掉（过期），别再进口袋
 export function echoEvent(store, records, chatKey, m, { at, day, roster = [], userName = null, player = [], storyId = null, why = '' } = {}) {
@@ -193,7 +194,7 @@ export function eventStep(store, records, chatKey, { menu = [], messages = [], t
     const moves = movesOf(store, chatKey, messages);
     const done = liveMap(read(store, LEADS_KEY(chatKey), {}), messages, store, chatKey);
     const canDoor = lead => entryOf(lead) === '找上门' && !!tidy(lead.who) && lead.who !== WORLD && !herName(lead.who, player)
-        && roster.some(e => hasCard(e) && same(e.name, lead.who)) && !here.some(n => same(n, lead.who));
+        && roster.some(e => isCard(e) && same(e.name, lead.who)) && !here.some(n => same(n, lead.who));
     const steps = leadSteps(menu, { today: firmToday, part, node, done, moves, canDoor, visible: records.visible(chatKey), messages });
     for (const s of steps) {
         if (s.how === 'door' && s.lead.status !== 'pocket') store.updateMenu(chatKey, s.lead.id, { status: 'pocket', pocket_day: firmToday, by: '引子', why: '有日子的活动快到了，引子还没送到：挂到门上', at });

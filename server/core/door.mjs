@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { assertKnockReader } from './store.mjs';
 import { sameIdentity, resolveIdentity, closeness } from './cast.mjs';
-import { hasCard, wayOf, partsBetween } from './arrival.mjs';
+import { wayOf, partsBetween } from './arrival.mjs';
 import { confirmedContacts } from './contact-verdict.mjs';
 import { boardFor } from './board.mjs';
 import { pendingFor } from './pending.mjs';
@@ -19,6 +19,7 @@ import { leadReady } from './eventlead.mjs';
 import { PER_PART } from './knock.mjs';
 import { paceName, MID } from './tempo.mjs';
 import { setupKeyFor, setupKeyOfChat } from './setup-key.mjs';
+import { activeRoster, isCard } from '../extension/sync.mjs';
 
 // 被"引子"挂上门的那几件（活动快到了替它放进口袋，eventlead.eventStep）：按套过日子的菜单（和 eventStep 同一套）判引子自己到点没，
 // 没到点标 early——门上不算到时候了。别的进口袋路径（stepPocket、改期、局势当下）一概不动（T073）
@@ -62,7 +63,7 @@ export function narratorHandoff(store, chatKey) {
     if (!source || (messages.at(-1)?.pos ?? 0) - lit.pos > 4) return null;
     const drafts = read(store, `door_handoffs:${chatKey}`);
     if (drafts && !drafts.some(d => d.pos === lit.pos && d.fp === lit.fp && d.revision === lit.revision && d.who === lit.who && d.way === lit.way && (!d.avatar || d.avatar === lit.avatar))) return null;
-    const roster = (store.getCast(setupKeyFor(store, chatKey)) ?? []).filter(p => p.role !== '不用');
+    const roster = activeRoster((store.getCast(setupKeyFor(store, chatKey)) ?? []));
     const person = resolveIdentity(roster, lit).person;
     return { ...lit, avatar: person?.avatar ?? null, reason: lit.reason || (!person ? '旁白点名的卡身份不唯一或已失效' : null) };
 }
@@ -79,7 +80,7 @@ export function receiveDoorHandoff(store, records, chatKey, input) {
     if (!messages.some(m => !m.hidden && m.pos === pos && m.fp === fp)) return { ok: false, why: '原旁白来源已失效' };
     const drafts = read(store, `door_handoffs:${chatKey}`);
     if (drafts && !drafts.some(d => d.pos === pos && d.fp === fp && d.revision === input.revision && d.who === input.who && d.way === (input.way ?? '') && (d.avatar ?? null) === (input.avatar ?? null))) return { ok: false, why: '原旁白稿本已撤回或换稿' };
-    const roster = (store.getCast(setupKeyFor(store, chatKey)) ?? []).filter(p => p.role !== '不用');
+    const roster = activeRoster((store.getCast(setupKeyFor(store, chatKey)) ?? []));
     const identity = resolveIdentity(roster, input), person = identity.person;
     const items = doorFor(store, records, chatKey).items;
     const reason = !person || (input.avatar && person.name !== input.who) ? '旁白点名的卡身份不唯一、不在活跃名册或与姓名不符' : !items.some(i => sameIdentity(i, person, roster) && i.ready) ? '旁白点名的人不在门名单、没有合法请求或还没到时候' : null;
@@ -141,7 +142,7 @@ export function doorAt(input = {}) {
     assertKnockReader(input.knockLive, doorAt);
     const { board = {}, pending = {}, roster = [], userName = '玩家', recentUser = '', timeline = {}, messages = [], reach = null, request = null } = input;
     const memory = input.playMode === 'memory';
-    const names = roster.map(e => e.name);
+    const names = activeRoster(roster).map(e => e.name);
     const rel = input.relations ? normalizeRelations(input.relations) : null;
     const same = (a, b) => !!a && !!b && (sameName(a, b, names) || (!!rel && !!personOf(rel, a, names) && personOf(rel, a, names) === personOf(rel, b, names)));
     const menu = awaitingPockets(input.menu ?? [], { messages, isDone: input.isDone, record: input.record !== false, same });
@@ -153,10 +154,10 @@ export function doorAt(input = {}) {
         return !!fit && (parts.indexOf(now.part) < 0 || (now.day === m.ready_day && parts.indexOf(fit) > parts.indexOf(now.part)));
     };
     const items = [];
-    for (const card of roster.filter(e => hasCard(e) && e.name !== '旁白')) {
+    for (const card of roster.filter(e => isCard(e) && e.name !== '旁白')) {
         const who = card.name;
-        const uniqueName = name => resolveIdentity(roster.filter(hasCard), name).person?.avatar === card.avatar;
-        const ownIdentity = ref => sameIdentity(ref,card,roster.filter(hasCard));
+        const uniqueName = name => resolveIdentity(roster.filter(isCard), name).person?.avatar === card.avatar;
+        const ownIdentity = ref => sameIdentity(ref,card,roster.filter(isCard));
         const person = list(board.people).find(p => sameIdentity(p, card, roster)) ?? { status: 'never' };
         if (['present', 'remote'].includes(person.status)) continue;
         if ((input.holds ?? []).some(h => same(h.who, who) && h.at <= last && partsBetween(rowAt(h.at), rowAt(last), timeline.parts ?? PARTS) <= 0)) continue;
@@ -272,8 +273,7 @@ export function capFresh(store, records, chatKey, { present = [], recentUser = '
     timeline ??= timelineFor(store, records, chatKey, messages);
     const { items, allReady = items } = doorFor(store, records, chatKey, { present, recentUser, timeline, automatic });
     const chat = store.requireChat(chatKey), roster = store.getCast?.(setupKeyOfChat(store, chat)) ?? [];
-    const names = roster.map(c => c.name), relations = store.relationsOf?.(setupKeyOfChat(store, chat));
-    const scope = roster.filter(p => p.role !== '不用');
+    const scope = activeRoster(roster), names = scope.map(c => c.name), relations = store.relationsOf?.(setupKeyOfChat(store, chat));
     const litIdentity = litPerson ?? resolveIdentity(scope, litWho).person;
     const rel = relations ? normalizeRelations(relations) : null;
     const same = (a, b) => !!a && !!b && (sameName(a, b, names) || (!!rel && !!personOf(rel, a, names) && personOf(rel, a, names) === personOf(rel, b, names)));
@@ -313,7 +313,7 @@ export function doorFor(store, records, chatKey, { present = [], recentUser = ''
     const pending = pendingFor(store, records, chatKey, options);
     const roster = store.getCast?.(setupKeyOfChat(store, chat)) ?? [];
     const relations = store.relationsOf?.(setupKeyOfChat(store, chat)) ?? null;
-    const names = roster.map(e => e.name);
+    const names = activeRoster(roster).map(e => e.name);
     const rel = relations ? normalizeRelations(relations) : null;
     const sameWho = (a, b) => sameName(a, b, names) || (!!rel && !!personOf(rel, a, names) && personOf(rel, a, names) === personOf(rel, b, names));
     const isDone = typeof records?.isDone === 'function' ? fp => records.isDone(chat.story_id, fp) : null;
@@ -371,13 +371,13 @@ export function doorLines(items) {
 // 同分：离开得近的先（since 大），再按名册顺序。只挑有卡、离开过的（场面表 away／absent）；跟着别人出现的、在冷却里的（cooling(人)）不挑。
 // 认人照 doorAt：名册卡按 avatar（sameIdentity）；记账、规划里写的名字按 resolveIdentity 唯一认到这张卡才算。
 export function mostTied({ roster = [], board = {}, relations = null, userName = '玩家', pending = {}, hearts = [], intimate = [], closenessOf = null, cooling = () => false } = {}) {
-    const names = roster.map(e => e.name);
+    const names = activeRoster(roster).map(e => e.name);
     const rel = relations ? normalizeRelations(relations) : null;
     const same = (a, b) => !!a && !!b && (sameName(a, b, names) || (!!rel && !!personOf(rel, a, names) && personOf(rel, a, names) === personOf(rel, b, names)));
-    const cards = roster.filter(e => hasCard(e) && e.name !== '旁白' && !same(e.name, userName) && e.role !== '路过');
+    const cards = roster.filter(e => isCard(e) && e.name !== '旁白' && !same(e.name, userName) && e.role !== '路过');
     const out = [];
     for (const [order, card] of cards.entries()) {
-        const uniqueName = name => resolveIdentity(roster.filter(hasCard), name).person?.avatar === card.avatar;
+        const uniqueName = name => resolveIdentity(roster.filter(isCard), name).person?.avatar === card.avatar;
         const person = list(board.people).find(p => sameIdentity(p, card, roster));
         if (!person || !['away', 'absent'].includes(person.status)) continue;
         if (rel && leaderOf(rel, card.name, names)) continue;

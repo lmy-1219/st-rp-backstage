@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { fromText as relationsFromText } from './relations.mjs';
 import { cleanAnswer, isTransient } from './handoff.mjs';
 import { setupKeyFor, setupKeyOfChat, metaSetupKey } from './setup-key.mjs';
+import { inUse } from '../extension/sync.mjs';
 
 export const KINDS = ['开局单', '关系表', '参考资料'];
 const EXT = /\.(txt|md|markdown|json|csv)$/i;
@@ -52,7 +53,7 @@ export const RELATIONS_SYSTEM = [
 // 卡只取介绍三项，按名册身份认，主要在前；总输入（含标记）不超过十二万字。
 export function relationsDraftInput({ cast = [], cards = [], setup = {}, net = '' } = {}) {
     const byAvatar = new Map(cards.filter(c => c && typeof c.avatar === 'string').map(c => [c.avatar, c]));
-    const ordered = cast.filter(c => c.role !== '不用' && !String(c.avatar).startsWith('face:')).sort((a,b) => Number(b.role === '主要') - Number(a.role === '主要'));
+    const ordered = cast.filter(c => inUse(c) && !String(c.avatar).startsWith('face:')).sort((a,b) => Number(b.role === '主要') - Number(a.role === '主要'));
     let truncatedChars = 0, truncatedCards = 0;
     const marker = '（后面略）';
     const blocks = ordered.flatMap(person => {

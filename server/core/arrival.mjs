@@ -8,9 +8,13 @@ import { arrivalLive, emptySegment } from './landing.mjs';
 import { assertKnockReader } from './store.mjs';
 import { scaleOf, DAY } from './timescale.mjs';
 import { resolveIdentity } from './cast.mjs';
+import { isCard, activeRoster } from '../extension/sync.mjs';
 
 // 名册里有卡的人（头像是图片文件；"face:"开头的是没卡的新面孔；镜头那张卡不算）
-export const hasCard = entry => !!entry && /\.(png|webp|jpe?g|gif)$/i.test(String(entry.avatar ?? '')) && entry.role !== '不用';
+// 转出主件的读口（同一个函数，不是第二份）：tools/door-replay.mjs 把 main.mjs 的函数拆出来运行，依赖表由各模块的导出拼成，认得到这几个名字
+export { inUse } from '../extension/sync.mjs';
+export const hasCard = isCard;   // 只留给测试里按历史提交加载的旧源码（它们 import { hasCard }）；现行代码一律直接用 extension/sync.mjs 的 isCard
+export { activeRoster };
 
 // 镜头那一格里的一句：接下来他要露面（试玩 10/6：原来写"这一段让他来"，旁白读成"这一段归他写"，用他的口吻写了他出门、下楼、买东西）
 // way：口袋里写明了怎么来的（发来消息、打来电话）
@@ -229,7 +233,7 @@ export function remoteWayAt(pos, { arrivals = [], anchors = null, members = [], 
         let remote = false, since = null, way = '消息';
         if (seg) {
             since = Number(seg.from);
-            const mine = entries.filter(e => (member.avatar && e.avatar === member.avatar) || e.who === member.name);
+            const mine = entries.filter(e => e.avatar && member.avatar ? e.avatar === member.avatar : e.who === member.name);
             const sealed = confirmFloor != null && since >= Number(confirmFloor);
             const openers = mine.filter(e => Number(e.at) === since && isRemote(e.how) && fpOk(e, sealed ? null : confirmFloor));
             // 新区间自己带了方式的（segment.way）以新区间为准，没带才看进场记录
@@ -243,9 +247,7 @@ export function remoteWayAt(pos, { arrivals = [], anchors = null, members = [], 
         const markValue = ({ people }) => {
             if (member.avatar && Object.hasOwn(people, member.avatar)) return people[member.avatar];
             if (!Object.hasOwn(people, member.name)) return null;
-            const named = members.filter(p => p?.name === member.name);
-            const active = named.filter(p => p.role !== '不用');
-            const person = resolveIdentity(active.length ? active : named, member.name).person;
+            const person = resolveIdentity(activeRoster(members), member.name).person;
             return person && person.avatar === member.avatar ? people[member.name] : null;
         };
         const mark = marks.findLast(k => markValue(k) != null);

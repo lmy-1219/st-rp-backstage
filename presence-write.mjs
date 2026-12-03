@@ -1,5 +1,5 @@
 import { eventId, inspect, rowsFromChat } from './presence-events.mjs';
-import { isCamera, speakerOf } from './sync.mjs';
+import { isCamera, speakerOf, inUse } from './sync.mjs';
 
 const object = value => value != null && typeof value === 'object' && !Array.isArray(value);
 const stamp = value => JSON.stringify(value, (_, v) => object(v)
@@ -20,7 +20,7 @@ export function manualLeaveCardMatches({ characters, members, roster, card, who,
     const matches = Array.isArray(roster) ? roster.filter(candidate => candidate?.avatar === avatar) : [];
     return named.length === 1 && named[0] === card && cards.filter(candidate => candidate.avatar === avatar).length === 1
         && members.filter(id => id === avatar).length === 1 && matches.length === 1 && matches[0].name === who
-        && typeof matches[0].role === 'string' && matches[0].role !== '不用';
+        && typeof matches[0].role === 'string' && inUse(matches[0]);
 }
 
 function idsOf(chat, field) {

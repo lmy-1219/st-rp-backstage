@@ -77,6 +77,7 @@ import { createModelClient, modelTally } from './model.mjs';
 import { createServer, VERSION } from './server.mjs';
 import { wantedProxy, proxyActive, proxyEnv } from './proxy.mjs';
 import { setupKeyFor, setupKeyOfChat, progressKeyOfChat } from './setup-key.mjs';
+import { activeRoster, inUse } from '../extension/sync.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const arg = name => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
@@ -842,7 +843,7 @@ const leaving = new Map();
 async function leave({ chatKey, who, avatar = null, anchor = null, how = null, manual = false }) {
     manual = manual === true;
     const chat = store.requireChat(chatKey);
-    const roster = store.getCast(setupKeyOfChat(store, chat)) ?? [], named = roster.filter(p=>p.name===who);
+    const roster = store.getCast(setupKeyOfChat(store, chat)) ?? [], named = activeRoster(roster).filter(p=>p.name===who);
     avatar ??= named.length===1 ? named[0].avatar : null;
     if (!avatar || !roster.some(p=>p.avatar===avatar)) return {ok:false,why:'离场身份未能唯一匹配，请确认卡文件'};
     const matches = p => p?.avatar ? p.avatar===avatar : named.length===1 && named[0].avatar===avatar && p?.who===who;
@@ -867,7 +868,7 @@ async function leave({ chatKey, who, avatar = null, anchor = null, how = null, m
     try { return await work; } finally { leaving.delete(key); }
 }
 async function leaveNow({ chat, chatKey, who, avatar, msgs, last, how = null }) {
-    const scope = store.getCast(setupKeyOfChat(store, chat)) ?? [], named = scope.filter(p=>p.name===who);
+    const scope = store.getCast(setupKeyOfChat(store, chat)) ?? [], named = activeRoster(scope).filter(p=>p.name===who);
     const matches = p => p?.avatar ? p.avatar===avatar : named.length===1 && named[0].avatar===avatar && p?.who===who;
     const userName = [...msgs].reverse().find(m => m.is_user)?.name ?? '玩家';
     // 发消息、打电话来的人挂了：进场那一份用完了；他人一直在外头，离开从上一回出门算、去向接着用（这回说了新的就换成新的）
@@ -931,7 +932,7 @@ async function settleAway({ chatKey, who, avatar = null, reason = '换时段', u
         const castRows = store.getCast?.(setupKeyOfChat(store, chat)) ?? [], names = castRows.map(c => c.name);
         let rel = null; try { const raw = store.relationsOf?.(setupKeyOfChat(store, chat)); rel = raw ? normalizeRelations(raw) : null; } catch {}
         // 同一个人在名册里有两条（全名、旧卡名的短名）：认用户建的那条
-        const hit = (list => (l => l.find(x => x.set_by === 'user') ?? l.find(x => Number.isFinite(x.bond)) ?? l[0] ?? list[0])(list.filter(x => x.role !== '不用')))(castRows.filter(c => c.name === who || sameName(c.name, who, names) || (!!rel && !!personOf(rel, who, names) && personOf(rel, who, names) === personOf(rel, c.name, names))));
+        const hit = (list => (l => l.find(x => x.set_by === 'user') ?? l.find(x => Number.isFinite(x.bond)) ?? l[0] ?? list[0])(activeRoster(list)))(castRows.filter(c => c.name === who || sameName(c.name, who, names) || (!!rel && !!personOf(rel, who, names) && personOf(rel, who, names) === personOf(rel, c.name, names))));
         if (hit) { who = hit.name; avatar = avatar ?? hit.avatar ?? null; }
     }
     // 没人接的那一回：从等的那条起他自己进了场（landing.enteredSince），这回就不算了（waiting 已经拦过，排队期间进场的再拦一道）
@@ -1185,7 +1186,7 @@ function rejoined(chat, { avatar, who, len }) {
 // anchor（叩门，auto.mjs）：他那条已经落在 anchor.at 上了，进场挂在它前一条（fp）上、他从那条起在场；knock＝候着（上门的去向先不清，玩家回应了再清）
 async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'come', way = '', anchor = null, knock = false, handoff = null }) {
     const chat = store.requireChat(chatKey);
-    const identities = store.getCast(setupKeyOfChat(store, chat)).filter(e => e.role !== '不用');
+    const identities = activeRoster(store.getCast(setupKeyOfChat(store, chat)));
     const matches = identities.filter(e => avatar ? e.avatar === avatar : e.name === who);
     if (matches.length !== 1) return { ok: false, why: `${who}的卡身份未能唯一匹配，请确认：${matches.map(e=>e.avatar).join('、') || avatar || who}` };
     avatar = matches[0].avatar; who = matches[0].name;
@@ -1555,7 +1556,7 @@ async function runLore({ chatKey }) {
             for (const r of giveUp) { store.setLore(setupKeyOfChat(store, chat), r.key, GIVE_UP_VERDICT, 'model'); log(`lore ${chat.story_id}: gave up on ${r.key} after ${tries[r.key]?.n ?? 0} tries`); }
             if (!todo.length || records.spentToday() >= cfg.extractor.dailyBudgetUsd) return;
             const started = Date.now();
-            const roster = store.getCast(setupKeyOfChat(store, chat)).filter(e => e.role !== '不用');
+            const roster = activeRoster(store.getCast(setupKeyOfChat(store, chat)));
             const userName = [...store.currentMessages(chatKey)].reverse().find(m => m.is_user)?.name ?? null;
             try {
                 const r = await createModelClient({ ...s, maxOutputTokens: 6000, timeoutMs: 180000, stream: true }).complete({ system: LORE_SYSTEM, user: lorePrompt({ entries: todo, roster, userName, bounds }) });
@@ -1790,7 +1791,7 @@ function hasBoundVoice({ chatKey, speaker }) {
     const cfg = getConfig();
     if (!cfg.fresh.enabled) return false;
     const chat = store.requireChat(chatKey);
-    const actor = store.getCast(setupKeyOfChat(store, chat)).find(e => e.avatar === speaker && e.role !== '不用' && !String(e.avatar).startsWith('face:'));
+    const actor = store.getCast(setupKeyOfChat(store, chat)).find(e => e.avatar === speaker && inUse(e) && !String(e.avatar).startsWith('face:'));
     return !!actor && !!voiceOf(path.join(home, '口吻'), [actor.name, speaker]);
 }
 async function freshMessage({ chatKey, speaker, text, before = null, lore = null }) {
@@ -1803,7 +1804,7 @@ async function freshMessage({ chatKey, speaker, text, before = null, lore = null
     const messages = cut >= 0 ? all.slice(0, cut + 1) : all;
     const echo = [...messages].reverse().find(m => m.is_user)?.text ?? '';
     const chat = store.requireChat(chatKey);
-    const actor = store.getCast(setupKeyOfChat(store, chat)).find(e => e.avatar === speaker && e.role !== '不用' && !String(e.avatar).startsWith('face:'));
+    const actor = store.getCast(setupKeyOfChat(store, chat)).find(e => e.avatar === speaker && inUse(e) && !String(e.avatar).startsWith('face:'));
     const name = actor?.name ?? messages.filter(m => m.speaker === speaker).at(-1)?.name ?? speaker;
     const voice = cfg.fresh.enabled && actor ? voiceOf(path.join(home, '口吻'), [name, speaker]) : '';
     // 台词段首拿对方的话反问一句（"借钱？"）、"至于……"拎对方话头的：程序直接去掉，不花钱；模型换上来的句子再过一遍

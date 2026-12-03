@@ -2,13 +2,14 @@
 // 调用方的 present 只供诊断，不能改变事实；住处与时间沿用现有读口。
 import { createHash } from 'node:crypto';
 import { confirmedContacts } from './contact-verdict.mjs';
-import { hasCard, validAwayPlan, lastLeave, awayStage, isRemote, metInPerson } from './arrival.mjs';
+import { validAwayPlan, lastLeave, awayStage, isRemote, metInPerson } from './arrival.mjs';
 import { narrationOf, dateOf, calendarOf, weatherOn, PARTS } from './timeline.mjs';
 import { lifeSheet } from './life.mjs';
 import { awayPlansOf } from './opening.mjs';
 import { arrivalLive, emptySegment } from './landing.mjs';
 import { foldState } from './state.mjs';
 import { sameIdentity, resolveIdentity } from './cast.mjs';
+import { activeRoster, isCard } from '../extension/sync.mjs';
 import { knockState } from './knock.mjs';
 import { assertKnockReader } from './store.mjs';
 import { setupKeyFor, setupKeyOfChat, correctionTag } from './setup-key.mjs';
@@ -34,8 +35,9 @@ function personMarkValue(mark, person, roster, identityChoices = {}) {
         if (chosen === avatar && Object.hasOwn(mark.people ?? {}, key)) return mark.people[key];
     }
     if (identityChoices[name] && identityChoices[name] !== avatar) return null;
-    const active = roster.filter(p => p.role !== '不用' && p.name === name);
-    if (resolveIdentity(active.length ? active : roster, name).person?.avatar !== avatar) return null;
+    // 旧标记按名字写：只在在用名册里认，找到唯一一张在用的才算；只剩「不用」的卡就认不到（总规则集第 2 条）
+    const active = activeRoster(roster, { choices: identityChoices });
+    if (resolveIdentity(active, name).person?.avatar !== avatar) return null;
     return mark.people?.[name] ?? null;
 }
 
@@ -157,7 +159,7 @@ export function boardAt(input = {}) {
         ? input.solo : null;
     const roster = (input.roster ?? []).map(rosterEntry).filter(person => person?.name && person.name !== CAMERA_NAME)
         .filter(person => !solo || person.name !== solo.name || person.avatar === solo.avatar);
-    const scope = roster.filter(p => p.role !== '不用');
+    const scope = activeRoster(roster, { choices: input.identityChoices });   // 在用名册：「不用」的卡不存在，不出行
     const matches = (a, b) => sameIdentity(a, b, scope);
     const basisLive = e => messages.some(m => !m.hidden && m.pos === e.at && m.fp === e.fp)
         && (e.throughFp == null || messages.some(m => !m.hidden && m.pos === e.through && m.fp === e.throughFp))
@@ -202,7 +204,7 @@ export function boardAt(input = {}) {
     // 他自己最近一条"位置"（此刻的样子里记的），从 from 这条起、到此刻；没有就 null
     const ownSpot = (name, from) => foldState((input.stateNotes ?? []).filter(n => n?.who === name && number(n.pos) != null && n.pos >= from && n.pos <= pos))
         .filter(n => n.aspect === '位置' && String(n.text ?? '').trim()).at(-1)?.text?.trim() ?? null;
-    const people = roster.map(person => {
+    const people = scope.map(person => {
         const avatar = person.avatar;
         // 他的区间只留还算数的（作废的那次进场开的区间不算在场，也不算"上次离开"）
         // 同一个起点有好几段的只认最后那段（前面的是删回去重来留下的）；结束比开始还早的不认；
@@ -254,7 +256,7 @@ export function boardAt(input = {}) {
             status = 'present';
             place = cameraPlace;
         }
-        const firstSpoke = (input.group ?? !input.solo) && person.role !== '不用' && opening.find(m => m.speaker === avatar);
+        const firstSpoke = (input.group ?? !input.solo) && opening.find(m => m.speaker === avatar);
         if (firstSpoke && !remote && (since == null || firstSpoke.pos >= Number(since))
             && !entries.some(e => matches(e, person) && (isRemote(e.how) || e.knock))) {
             status = 'present'; since = firstSpoke.pos; place = cameraPlace;
@@ -309,7 +311,7 @@ export function boardAt(input = {}) {
         return {
             name: person.name,
             avatar: avatar ?? null,
-            card: hasCard(person),
+            card: isCard(person),
             status,
             way,
             since,

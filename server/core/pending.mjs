@@ -19,6 +19,7 @@ import { scaleOf } from './timescale.mjs';
 // timeline.scale：这一局的时间尺度（章程 G2）；"第几天""已等几天"、过期按它（没有就是天）
 import { normalizeRelations, personOf } from './relations.mjs';
 import { setupKeyFor, setupKeyOfChat } from './setup-key.mjs';
+import { activeRoster } from '../extension/sync.mjs';
 
 const arr = value => Array.isArray(value) ? value : value && typeof value === 'object' ? Object.values(value) : [];
 const num = value => Number.isFinite(Number(value)) ? Number(value) : null;
@@ -274,7 +275,7 @@ export function pendingFor(store, records, chatKey, { anchor = null, present = [
     for (const r of rows) {
         const name = r.key.slice(prefix.length);
         // 同一个人在名册里有两条（用户建的全名一条、程序早先按旧卡名自动加的短名一条，试玩 10/12）：认用户建的那条
-        const c = (list => (l => l.find(x => x.set_by === 'user') ?? l.find(x => Number.isFinite(x.bond)) ?? l[0] ?? list[0])(list.filter(x => x.role !== '不用')))(cast.filter(x => x.name === name || same(x.name, name)));
+        const c = (list => (l => l.find(x => x.set_by === 'user') ?? l.find(x => Number.isFinite(x.bond)) ?? l[0] ?? list[0])(activeRoster(list)))(cast.filter(x => x.name === name || same(x.name, name)));
         if (!c) continue;
         try { const v = JSON.parse(r.value ?? 'null'); if (v && store.basisLive?.(chatKey, v.at, v.basisDay) !== false && !(keyed.get(c.name)?.at > v.at)) keyed.set(c.name, { ...v, who: c.name, avatar: c.avatar ?? null }); } catch {}
     }
