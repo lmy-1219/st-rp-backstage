@@ -899,8 +899,10 @@ export function boardDecision(c, state, group, avatar, fallback, { through = c.c
         const span = end || evidence?.ranges.find(r => contains(r, Math.min(at, through)));
         return (span?.state === 'absent' || span?.channel === 'message') && ranges.some(r => r.to <= at);
     };
+    // 临时-1（批 2 删）：在场还没有一处作答，保护裁剪自己在判在场；这里只把逐片核验收窄到缺席、远程和私信电话（T162，见 _dev/架构/总规则集.md 临时补丁登记）。
     const fragmentDeductions = imported?.unresolved.filter(r => r.reason === 'fragment-unverified' && (r.avatar === avatar || r.avatar == null)
-        && (blocks(r.at) || ranges.some(span => contains(span, r.at)) || c.chat[r.at]?.extra?.rp_vis)) ?? [];
+        && (blocks(r.at) || c.chat[r.at]?.extra?.rp_vis
+            || ranges.some(span => contains(span, r.at) && (span.status !== '在场' || span.channel)))) ?? [];
     return { ranges, closed, blocks, fragmentDeductions, ownFragments: (evidence?.ownFragments ?? []).filter(p => early(p.at)), version: imported?.window.version };
 }
 

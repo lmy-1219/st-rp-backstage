@@ -2869,8 +2869,6 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
             });
         }
         if (!other && state.chatKey && INJECT_TYPES.has(type ?? 'normal')) keepRecentRounds(ceiling, Number(settings().historyRounds) || 0);
-        if (state.chatKey && settings().digestOld && INJECT_TYPES.has(type ?? 'normal'))
-            for (const at of olderReplies(ceiling, Number(settings().digestKeep) || 8)) ceiling.splice(at, 1);
         protectedCut(_chat, ceiling);
         const conflict = decision.ownFragments.find(p => !c.chat[p.at]?.extra?.rp_vis && decision.ranges.some(r => r.channel && r.from <= p.at && p.at < r.to));
         if (conflict) globalThis.toastr?.warning(character.name + '（' + character.avatar + '）第 ' + conflict.at + ' 楼：本人当面原句与远程标记冲突，保留已核原句。');
@@ -2922,6 +2920,13 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     const recent = (decision ? eligible.filter(m => recentBase.includes(source(m))) : recentBase).map(m => String(m.mes ?? ''));
     const recentUser = String((decision ? eligible.find(m => user && source(m) === user) : user)?.mes ?? '');
     const present = [c.name1, ...members(c).filter(m => !m.disabled).map(m => m.name)].filter(Boolean);
+    // 保护裁剪已经核过整楼原文；节选和待第三方裁剪的历史照裁剪结果发送。
+    if (decision && !other && settings().digestOld) {
+        const materials = state.presenceMaterials;
+        await digestOld(_chat, p, history, () => stillHere() && state.presenceMaterials === materials,
+            () => '', row => source(row)?.mes === row.mes).catch(() => {});
+        if (stop() || !stillHere()) { recut(); return; }
+    }
     // 开了叙事组装时后台要先调一次模型（它自己 40 秒超时就退回纯程序那一格），这里多等一会儿。
     let slot, usable;
     // 这一次能发多长（ST 给的：上下文减回复长度）、上一次实际发了多长（N-288）：后台照这个放宽或收窄"想起的"
@@ -2960,8 +2965,8 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
 
 // 早些的回复换成大意（N-231）：前台照着上文的样子写，上文里攒的原文越多越像。最近几条角色回复照原文，
 // 更早的换成后台记账记下的那几件事（事还在，句子和节奏不在了）。只改这一次发出去的那份，不动聊天记录；后台没回就原样发。
-async function digestOld(rows, p, history, stillHere, original) {
-    const c = ctx(), idx = olderReplies(rows, Number(settings().digestKeep) || 8);
+async function digestOld(rows, p, history, stillHere, original, eligible = () => true) {
+    const c = ctx(), idx = olderReplies(rows, Number(settings().digestKeep) || 8).filter(i => eligible(rows[i]));
     if (!idx.length || !state.chatKey) return;
     const byFp = Map.groupBy(JSON.parse(p.packet).seq, row => row.f);
     const fps = idx.map(i => fingerprintMessage(rows[i], speakerOf(rows[i], fallbackAvatar(c))));
