@@ -450,7 +450,7 @@ const clashes = r => (Array.isArray(r?.known) ? r.known : []).filter(k => k?.cla
 export const withClash = r => (clashes(r).length ? { ...r, text: `${String(r.text).replace(/[。．.]+$/, '')}（这是当时的说法，和「${clashes(r).map(k => k.title).join('」「')}」对不上，以那条为准）` } : r);
 
 export function selectMaterial({ name, present = [], messages, records: given, openIdeaIds, recent = [], recentUser = '', queryKeys = [],
-    queryWide = [], sense = null, recalled = new Map(), timeMarks = [], timeRecs = null, anchors = null, avatar = null, pool: wantPool = false,
+    queryWide = [], sense = null, recalled = new Map(), timeMarks = [], timeRecs = null, anchors = null, sawAt = null, avatar = null, pool: wantPool = false,
     skipOpen = null, more = false, scale = 1, timeScale = DAY, tag = null, boardAt = null, timeStart = null, dayOf = null, knowsRecord }) {
     if (!Array.isArray(recent)) recent = recent ? [String(recent)] : [];
     // scale：跟着 ST 的上下文大小（slot.roomFit，N-288）：旧事给几条照它放宽、收窄，至少一条
@@ -467,10 +467,10 @@ export function selectMaterial({ name, present = [], messages, records: given, o
     const mine = records.filter(r => knows(r, name) || r.holder === avatar && knowsRecord?.(r));
     // 最近几条里记的不当"旧事"想（聊天里看得见）；后台替他补记的（镜头外自己碰上的、这段时间干了什么、听说的）不在正文里，最近的也算
     // （试玩 10/7：中介那件交给他、他那条没提，下一条被问起时它还在"最近"里，就没想起来）
-    // 最近的也只算他看得见的：他的隔离区间只给他在场的那几段，没在场（刚进场前、远程）的那部分他看不见，哪怕在最近几条里也算旧事（章程 #9）。
-    // 没记区间的人、旁白（看得见全部）照旧
+    // 最近的也只算他看得见的：那一楼他在不在问主件（sawAt，T166 第 3 组，口径 B：没区间的只认开场开口、单聊那位，空段＝没进过场），没在场（刚进场前、远程）的那部分他看不见，哪怕在最近几条里也算旧事（章程 #9）。
+    // 旁白看得见全部；没给 sawAt（系统不管的窗，N-40）照老样子：没记区间＝看得见
     const mySegs = name === '旁白' ? null : anchors?.[avatar]?.segments;
-    const inSight = r => !Array.isArray(mySegs) || !mySegs.length || mySegs.some(s => r.pos >= s.from && (s.to == null || r.pos < s.to));
+    const inSight = r => name === '旁白' || (sawAt ? sawAt(r.pos) : !Array.isArray(mySegs) || !mySegs.length || mySegs.some(s => r.pos >= s.from && (s.to == null || r.pos < s.to)));
     const old = mine.filter(r => r.pos < recentFrom || !inSight(r) || (r.job_id == null && !['了结', '时间'].includes(r.type)));
     const used = new Set();
     // 说这话/做这事的是名字相近的另一个人：写明不是他，免得前台把对方的话当成自己说过的。
@@ -478,7 +478,8 @@ export function selectMaterial({ name, present = [], messages, records: given, o
 
     // 刚进场：他不在场时的事他不知道。
     let entry = null;
-    const segs = avatar && anchors?.[avatar]?.segments;
+    // 空段（拉进来又移出、一句没说，to ≤ from）＝没进过场，不算「上次在场」（T166 第 3 组顺手认空段）
+    const segs = avatar && anchors?.[avatar]?.segments?.filter(s => !(s?.to != null && s.to <= s.from));
     const current = segs?.find(s => s.to == null);
     const entryInfo = checkEntry(mine, segs, current, lastPos, { boardAt, name, avatar, messages });
     if (entryInfo.show) {

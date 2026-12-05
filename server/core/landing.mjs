@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { projectSource, sourceIndex, sourceMessage } from './source-basis.mjs';
 import { sameIdentity, messageIsPerson, resolveIdentity } from './cast.mjs';
 import { assertKnockReader } from './store.mjs';
-import { cutBranchAnchors } from '../extension/presence.mjs';
+import { cutBranchAnchors, presenceAt } from '../extension/presence.mjs';
 const num = v => (Number.isFinite(Number(v)) ? Number(v) : null);
 const scopeOf = (messages, entries) => [...entries.map(e => ({ name: e.who ?? e.name, avatar: e.avatar })),
     ...messages.filter(m => !m.is_user && /\.(png|webp|jpe?g|gif)$/i.test(m.speaker ?? '')).map(m => ({ name: m.name, avatar: m.speaker }))].filter(p => p.avatar && p.name);
@@ -34,15 +34,24 @@ const leftSilent = (e, anchors) => { const segs = (e?.avatar ? anchors?.[e.avata
 // T150c：confirmFloor（确认楼）给了，at ≥ 确认楼的进场一律不算数（同 boardAt 口径）；不给就和以前一样
 export function arrivalLive(e, messages, entries = [], anchors = null, sourceLive = null, phase = 'prepare', confirmFloor = null) {
     assertKnockReader(sourceLive, arrivalLive);
-    if (confirmFloor != null && num(e?.at) != null && num(e.at) >= num(confirmFloor)) return false;
+    return arrivalState(e, messages, entries, anchors, sourceLive, phase, confirmFloor) === 'live';
+}
+// 这次进场还算不算数，唯一一处实现（ASK-004）：'live' 有效、'dead' 作废、'unknown' 查不清（凭据缺失或对不上，不等于消息没了）。
+// sourceLive 可以是布尔读口（假一律读成 dead，arrivalLive 的老口径）或三态读口（store.sourceStateFor，只给场面表用）。
+export function arrivalState(e, messages, entries = [], anchors = null, sourceLive = null, phase = 'prepare', confirmFloor = null) {
+    assertKnockReader(sourceLive, arrivalState);
+    if (confirmFloor != null && num(e?.at) != null && num(e.at) >= num(confirmFloor)) return 'dead';
     // 明确的进场产物必须拿到当前窗口的完整结论；缺上下文不能自造无限分支，
     // unknown 也不能落回“后来本人说过话”。独立人工区间保留原契约。
-    if (e?.source_basis || e?.recs?.length || e?.menus?.length)
-        return sourceLive?.(e, { through: messages.at(-1)?.pos ?? -1, phase }) === true && !leftSilent(e, anchors);
+    if (e?.source_basis || e?.recs?.length || e?.menus?.length) {
+        const s = sourceLive?.(e, { through: messages.at(-1)?.pos ?? -1, phase });
+        const state = s === true || s === 'live' ? 'live' : s === 'unknown' ? 'unknown' : 'dead';
+        return state !== 'dead' && leftSilent(e, anchors) ? 'dead' : state;
+    }
     const at = num(e?.at);
-    if (at == null || messages[at - 1]?.fp !== e.fp) return false;
-    if (replyOf(e, messages, entries)) return true;
-    return messages.length <= at && !leftSilent(e, anchors);
+    if (at == null || messages[at - 1]?.fp !== e.fp) return 'dead';
+    if (replyOf(e, messages, entries)) return 'live';
+    return messages.length <= at && !leftSilent(e, anchors) ? 'live' : 'dead';
 }
 
 const json = (v, fallback = null) => { try { return JSON.parse(v ?? 'null') ?? fallback; } catch { return fallback; } };
@@ -265,6 +274,25 @@ export function liveAnchors(anchors, dates = []) {
 
 // T158：切点折算是纯函数，前端要共用，实现放在 extension/presence.mjs（后台和扩展读同一份）。
 export { cutBranchAnchors };
+
+// T166 第 3 组：后台各作答点问主件（extension/presence.mjs presenceAt，口径 B，D-415）时的参数，和场面表 boardAt 同一口径：
+// opening＝群里开场前（第一句玩家话之前）当面开过口的人，远程或叩门进来的不算；solo＝单聊那一位。
+// messages 是后台的当前消息（pos、speaker、is_user、hidden、extra.rp_vis）；arrivals 是进场记录。
+// members 给了而且是单聊（group 为假）：唯一一个没静音的成员就是单聊那一位（同场面表 soloMember 的意思）
+export function presenceOpts(messages = [], { arrivals = [], group = true, solo = null, members = null } = {}) {
+    if (!group && solo == null && Array.isArray(members)) { const live = members.filter(m => m?.name && m.disabled !== true); if (live.length === 1) solo = live[0].avatar; }
+    const opening = new Map();
+    if (group) for (const m of [...messages].sort((a, b) => (a.pos ?? 0) - (b.pos ?? 0))) {
+        if (m.is_user) break;
+        if (m.hidden || m.extra?.rp_vis || !m.speaker || m.speaker === 'narrator' || opening.has(m.speaker)) continue;
+        opening.set(m.speaker, Number(m.pos));
+    }
+    for (const e of Array.isArray(arrivals) ? arrivals : Object.values(arrivals ?? {}))
+        if (e?.avatar && (/电话|消息|来电|短讯|短信/.test(e.how ?? '') || e.knock)) opening.delete(e.avatar);
+    return { opening, solo };
+}
+// 那一楼他在不在（当面或远程都算在）；anchors 为 null＝这个窗从没送过区间、系统不管，由调用方照老样子（N-40）
+export const presentIn = (anchors, avatar, pos, opts = {}) => ['present', 'remote'].includes(presenceAt(anchors, avatar, pos, opts).status);
 
 // 他在 pos 那条以后自己进了场没有（场记章程 第二节第 3、10 条，试玩 10/10：结算替他写了"要联系"，之后他自己打来电话、人也在戏里，
 // 门上那条还挂着、还被当成"没人接"又结算了两回）。按消息认，删回去就回来：

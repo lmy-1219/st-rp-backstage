@@ -11,6 +11,7 @@ import { decideRecordKnowledge, recordAudienceFor, legacyMenuCopies } from './re
 import { visibilityTag, visOf, visibleTo, wayOf } from './visibility.mjs';
 import { measure } from './request-timing.mjs';
 import { weekOf } from './drift.mjs';
+import { messageBasis } from './source-basis.mjs';
 
 // 按函数对象登记，不导出；只有正式绑定和统一派生 API 能创建合法的来源读口。
 const KNOCK_READERS = new WeakSet();
@@ -1430,6 +1431,23 @@ export function openStore(file) {
         const key = `${chatKey}|${entry.who ?? ''}|${entry.at ?? ''}|${entry.fp ?? ''}|${entry.basisDay ?? ''}|${s ? `${s.kind}:${s.id}:${s.pos}:${s.fp}:${s.day}:${s.step ?? ''}` : ''}`;
         return memo('knock_live', key, () => readKnockLive(chatKey, entry));
     }
+    // ASK-004 三态读口，只给场面表（board.mjs）用：'live' / 'dead' / 'unknown'。
+    // 不许把三态混进布尔读口（knockLive / sourceReader / sourceLive）：'unknown' 是 truthy，会把作废静默翻成有效。
+    function sourceStateFor(chatKey, { through = Infinity } = {}) {
+        return registerReader(function boundSourceState(entry, options = {}) {
+            requirePhase(options, boundSourceState);
+            if (!entry) return 'dead';
+            if (!(entry.source_basis || entry.recs?.length || entry.menus?.length))
+                return knockLive(chatKey, entry, { ...options, through: Math.min(through, options.through ?? Infinity) }) ? 'live' : 'dead';
+            const { through: t = Infinity, phase = 'prepare', ...context } = options;
+            const projection = sourceProjection(db, chatKey), cut = Math.min(through, t);
+            const state = projection.arrival(entry, { ...context, phase, through: cut }).state;
+            if (state !== 'unknown') return state === 'live' ? 'live' : 'dead';
+            // 凭据查不清，但挂的那条消息（触发楼、保存回复）确实不在了：仍是作废（投影对缺凭据的旧记录先答 unknown，不再看消息）
+            const basis = projection.arrivalBasis(entry);
+            return [basis?.trigger, basis?.delivery].some(ref => ref && messageBasis(ref, projection.index, cut).state === 'not-live') ? 'dead' : 'unknown';
+        });
+    }
     function readKnockLive(chatKey, entry) {
         if (!basisLive(chatKey, Number(entry.at) - 1, entry.basisDay)) return false;
         const source = entry.sourceStep;
@@ -1630,6 +1648,7 @@ export function openStore(file) {
         };
         return { last, lastFp: seq[last] ?? null, keys: [...limits.keys()], limits, sees };
     }
+    // 不许把三态混进布尔读口，'unknown' 是 truthy（ASK-004；三态只走 sourceStateFor）
     function sourceReader(chatKey) {
         const history = historyOf(chatKey), currentFps = currentMessages(chatKey).map(m => m.fp), days = new Map();
         let confirmed;
@@ -2263,5 +2282,5 @@ export function openStore(file) {
     setSourceContext(db, sourceContext);
     return { authorizationVersion, authorizationEpoch, externalVersion, changeVersion: () => changesQ.get().n, commitSlot: tx, prepareSlotRollback, declarationsOf: readDeclarations, cachedDeclarations, putDeclarations, awayTailCutRevision,
         memberNameIndex, recordKnowledgeFor,
-        deriveReader, arrivalBasis: (chatKey, input) => arrivalBasis({ currentMessages }, chatKey, input), menuEvidenceRecords, recordEvidenceLive, setConfirmedDayOf, confirmedDayAt: (chatKey, pos) => confirmedDayOf?.(chatKey, pos) ?? null, basisLive, sourceLive, sourceReader, knockLive, knockLiveFor, getRawMeta, setupKeyOf, setupIdMap, progressKeyOf, setAbsenceMode, planAttemptTimings, planNumber, setPlanSource, abandonPlan, savePlanPartial, planAttemptText, planRepairCandidate, intimateProgressOf, putIntimateProgress, logIntimateStop, intimateStopsOf, beginPlanAttempt, activePlanAttempt, ownsPlanAttempt, updatePlanAttempt, finishPlanAttempt, planAttempts, planningState, moveMenu, putSnapshot, snapshotOf, logEvent: log, menuLogMax, settledSince, putGiven, seeLore, loreOf, setLore, db, markFreshened, sameMessage, historyOf, playerNames, putEpisodes, episodesOf, editEpisode, putStateNotes, stateNotesOf, join, open, autoExtract, setEnabled, setOptions, putMessages, sync, syncRevision, alignCastToGroup: (storyId, members, chatKey = null) => tx(() => alignCastToGroup(storyId, members, chatKey)), currentMessages, getSlot, getSlotParts, putSlot, recentSlotIds, putCarry, carryBefore, contactOffers, putContactOffer, getCast, putCast, profileOf, putProfile, putCardText, setInterests, absences, putAbsence, markAbsenceSeen, setAbsenceStory, setAbsenceDays, getMeta, setMeta, lastPlan, lastReadyPlan, readyPlans, planById, setPlanBrief, pendingPlans, requestPlan, failPlan, submitPlan, appendMenu, menuOf, planItems, updateMenu, addHandoff, handoffById, pendingHandoff, pendingHandoffs, closeHandoff, relationsOf, putRelations, setupOf, setupAt, setupDraft, startSetup, finishSetup, markSetupHandoff, failSetup, saveSetupDraft, confirmSetup, updateSetupData, discardSetupDraft, addNote, clearNotes, notesOf, status, requireChat, close: () => db.close() };
+        deriveReader, arrivalBasis: (chatKey, input) => arrivalBasis({ currentMessages }, chatKey, input), menuEvidenceRecords, recordEvidenceLive, setConfirmedDayOf, confirmedDayAt: (chatKey, pos) => confirmedDayOf?.(chatKey, pos) ?? null, basisLive, sourceLive, sourceReader, knockLive, knockLiveFor, sourceStateFor, getRawMeta, setupKeyOf, setupIdMap, progressKeyOf, setAbsenceMode, planAttemptTimings, planNumber, setPlanSource, abandonPlan, savePlanPartial, planAttemptText, planRepairCandidate, intimateProgressOf, putIntimateProgress, logIntimateStop, intimateStopsOf, beginPlanAttempt, activePlanAttempt, ownsPlanAttempt, updatePlanAttempt, finishPlanAttempt, planAttempts, planningState, moveMenu, putSnapshot, snapshotOf, logEvent: log, menuLogMax, settledSince, putGiven, seeLore, loreOf, setLore, db, markFreshened, sameMessage, historyOf, playerNames, putEpisodes, episodesOf, editEpisode, putStateNotes, stateNotesOf, join, open, autoExtract, setEnabled, setOptions, putMessages, sync, syncRevision, alignCastToGroup: (storyId, members, chatKey = null) => tx(() => alignCastToGroup(storyId, members, chatKey)), currentMessages, getSlot, getSlotParts, putSlot, recentSlotIds, putCarry, carryBefore, contactOffers, putContactOffer, getCast, putCast, profileOf, putProfile, putCardText, setInterests, absences, putAbsence, markAbsenceSeen, setAbsenceStory, setAbsenceDays, getMeta, setMeta, lastPlan, lastReadyPlan, readyPlans, planById, setPlanBrief, pendingPlans, requestPlan, failPlan, submitPlan, appendMenu, menuOf, planItems, updateMenu, addHandoff, handoffById, pendingHandoff, pendingHandoffs, closeHandoff, relationsOf, putRelations, setupOf, setupAt, setupDraft, startSetup, finishSetup, markSetupHandoff, failSetup, saveSetupDraft, confirmSetup, updateSetupData, discardSetupDraft, addNote, clearNotes, notesOf, status, requireChat, close: () => db.close() };
 }

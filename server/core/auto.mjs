@@ -745,7 +745,7 @@ export function turnFor(store, records, chatKey, { present = [], recentUser = ''
     const waiting = waitingKnock(store, records, chatKey);
     // 他刚叩的门就是最后一条：停下等玩家，别让屋里的人替玩家接他的话
     if (waiting && waiting.at === messages.at(-1)?.pos) return { queue: [], complete:true, why: `${waiting.who}刚来联系，等玩家回他` };
-    present = (board?.people ?? []).filter(p => ['present','remote'].includes(p.status)).map(p => p.name);
+    present = (board?.people ?? []).filter(p => p.pending ? p.pending.kind !== 'leave' : ['present','remote'].includes(p.status)).map(p => p.name);   // 带「正在进场／在门口」的照旧可叫，「正在离开」的不叫（调度资格≠在场，ASK-004）
     const d = turnDetail({ text: recentUser || null, messages, board, roster, relations, members:ctx.members, identityChoices:ctx.identityChoices, wants: wantsFor(store, records, chatKey, { messages, timeline: tl, present }), pace: paceFor(store, chatKey), userName, present,
         contactRequests: contactRequests(store, chatKey, messages),
         stateNotes: store.stateNotesOf?.(chatKey) ?? [], cap: Number(auto.cap) > 0 ? Number(auto.cap) : null, chain: auto.chain ?? null });   // 没填（null）按节奏档，别算成 0；chain 没填按默认

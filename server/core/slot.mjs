@@ -58,7 +58,7 @@ import { boardFor, boardLoader, departureSource } from './board.mjs';
 import { pendingFor } from './pending.mjs';
 import { doorFor, doorLines } from './door.mjs';
 import { stepWaits, dropTry } from './waiting.mjs';
-import { enteredSince, emptySegment, confirmFloorOf } from './landing.mjs';
+import { enteredSince, emptySegment, confirmFloorOf, presenceOpts, presentIn } from './landing.mjs';
 import { arrivalLive, sourceProjection } from './landing.mjs';
 import { settleMatters, mattersFor, sharedMatter, matterLines, matterBrief, PURSUE, closeLed, closeIntents, handOf, stageLines, LEAD, INTENT, closeDue, lapseMatters, gapSteps } from './matters.mjs';
 import { optionsFor } from './options.mjs';
@@ -382,6 +382,26 @@ export function lazyBoardAt(store, records, chatKey) {
         try { loader ??= boardLoader(store, records, chatKey, { present: [], recentUser: '', timeline: null }); return loader.atPos(pos); } catch { return null; }
     };
 }
+// T166 第 3、4 组：某人某一楼在不在问主件（口径 B）；返回 (avatar, pos) => 布尔。anchors 为 null（这个窗从没送过区间、系统不管）返回 null，调用方照老样子（N-40）
+function presenceReader(store, chat, messages) {
+    let anchors = null, arrivals = [], members = [];
+    try { anchors = JSON.parse(chat.anchors ?? 'null'); } catch {}
+    if (anchors == null) return null;
+    try { arrivals = JSON.parse(store.getMeta?.(`arrivals:${chat.key}`) ?? '[]') ?? []; } catch {}
+    try { members = JSON.parse(chat.members ?? '[]') ?? []; } catch {}
+    const opts = presenceOpts(messages, { arrivals, group: !!chat.group_id, members });
+    return (avatar, pos) => presentIn(anchors, avatar, pos, opts);
+}
+// 场记亲历 inSight：那一楼他看不看得见
+function sawAtFor(store, chat, messages, avatar) {
+    const read = avatar ? presenceReader(store, chat, messages) : null;
+    return read && (pos => read(avatar, pos));
+}
+// 此刻（最后一楼）这位成员在不在场；系统不管的窗照老样子没静音＝在（N-40）
+function presentNowFor(store, chat, messages) {
+    const read = presenceReader(store, chat, messages), pos = messages.at(-1)?.pos ?? 0;
+    return read ? m => read(m.avatar, pos) : m => m.disabled !== true;
+}
 
 function materialFor(store, records, { chatKey, speaker, name, anchor = null, recent, recentUser, present, queryKeys = [], pool, sense = null, skipOpen = null, scale = 1, guard = null, boardAt = null }) {
     const chat = store.requireChat(chatKey);
@@ -399,7 +419,7 @@ function materialFor(store, records, { chatKey, speaker, name, anchor = null, re
         openIdeaIds: new Set(records.openIdeas(chatKey).map(r => r.id)), recent, recentUser, queryKeys, queryWide: queryKeys.wide ?? [], sense,
         recalled: store.recentSlotIds?.({ chatKey, speaker, anchor }) ?? new Map(),
         timeMarks: timeMarksFor(store, records, chatKey), timeRecs: records.visible(chatKey).filter(r => r.type === '时间'),
-        anchors: chat.anchors ? JSON.parse(chat.anchors) : null, pool, skipOpen, more: asksPast(recentUser, scaleFor(store, chatKey)), scale, timeScale: scaleFor(store, chatKey), boardAt, timeStart: store.setupOf?.(setupKeyOfChat(store, chat))?.data?.时间, dayOf: timelineFor(store, records, chatKey).dayOf,
+        anchors: chat.anchors ? JSON.parse(chat.anchors) : null, sawAt: sawAtFor(store, chat, messages, speaker), pool, skipOpen, more: asksPast(recentUser, scaleFor(store, chatKey)), scale, timeScale: scaleFor(store, chatKey), boardAt, timeStart: store.setupOf?.(setupKeyOfChat(store, chat))?.data?.时间, dayOf: timelineFor(store, records, chatKey).dayOf,
         tag: (n, today) => timeTag(n, { start: store.setupOf?.(setupKeyOfChat(store, chat))?.data?.时间 ?? null, today, timeScale: scaleFor(store, chatKey) }),
     });
     const historyTimeline = timelineFor(store, records, chatKey, messages, { seen: true });
@@ -866,21 +886,22 @@ export function episodeHits(material) {
 
 // 给开口的人的那几场经过（episodes.mjs）：剧情日、时段按这个窗口此刻的日子算（用户后来改了哪天，跟着改）；最近 30 条以内前台自己看得见，按事挑时不重复给。
 const EPISODE_RECENT = 30;
-// 他那时在不在场：隔离区间盖得住 from～to 这一段（没记过区间的人不拦）。摘要模型写"在场"偶尔把刚走、只被提到的人也算进去
+// 他那时在不在场：问主件（presenceAt，口径 B，D-415；T166 第 3 组）——to 那一楼他在不在；没区间的只认开场开口、单聊那位，空段＝没进过场。
+// anchors 为 null（这个窗从没送过区间、系统不管）照老样子不拦（N-40）。摘要模型写"在场"偶尔把刚走、只被提到的人也算进去
 function witnessed(store, chatKey, name, roster, from, to) {
     const card = (store.getCast?.(setupKeyFor(store, chatKey)) ?? []).find(e => sameName(e.name, name, roster));
     if (!card?.avatar) return true;
     let anchors = null;
     try { anchors = JSON.parse(store.requireChat(chatKey).anchors ?? 'null'); } catch {}
-    const segs = (anchors?.[card.avatar]?.segments ?? []).filter(s => Number.isFinite(s?.from) && (s.to == null || s.to > s.from));
-    if (!segs.length) return true;
-    if (!segs.some(s => s.from <= to && (s.to == null || s.to > to))) return false;
-    // 那时他隔着电话、消息（场记章程第 2 条）：区间开着，人不在这儿——这一场的经过写的是当面看得见听得见的，不给他；
-    // 他在电话里说过、听过的照记账（"说"）给，那份按条算谁听见了
+    if (anchors == null) return true;
     let arrivals = [];
     try { arrivals = JSON.parse(store.getMeta?.(`arrivals:${chatKey}`) ?? '[]') ?? []; } catch {}
+    const messages = store.currentMessages(chatKey);
+    if (!presenceReader(store, store.requireChat(chatKey), messages)(card.avatar, to)) return false;
+    // 那时他隔着电话、消息（场记章程第 2 条）：区间开着，人不在这儿——这一场的经过写的是当面看得见听得见的，不给他；
+    // 他在电话里说过、听过的照记账（"说"）给，那份按条算谁听见了
     if (!(Array.isArray(arrivals) ? arrivals : Object.values(arrivals ?? {})).length) return true;
-    return !remoteAt(to, { knockLive: store.knockLiveFor?.(chatKey), confirmFloor: confirmFloorOf(store, chatKey), arrivals, anchors, members: [card], messages: store.currentMessages(chatKey), notes: store.stateNotesOf?.(chatKey) ?? [] }).has(card.name);
+    return !remoteAt(to, { knockLive: store.knockLiveFor?.(chatKey), confirmFloor: confirmFloorOf(store, chatKey), arrivals, anchors, members: [card], messages, notes: store.stateNotesOf?.(chatKey) ?? [] }).has(card.name);
 }
 export function episodeBlock(store, records, chatKey, { name, text = '', hits = [], messages = store.currentMessages(chatKey), roster = [], cap = EPISODE_CHARS, count = 2 }) {
     const episodes = store.episodesOf?.(chatKey) ?? [];
@@ -1271,8 +1292,10 @@ export function slotScene(store, records, { chatKey, speaker, speakerName, ancho
     const spoke = arr && person ? messages.filter(m => m.pos >= arr.at && messageIsPerson(m, person, roster)).length : 0;
     const metNow = row?.status === 'present' && !!arr && isRemote(arr.how);
     const justCame = row?.status === 'present' && !!arr && !isRemote(arr.how) && (messages.at(-1)?.pos ?? 0) - arr.at <= ARRIVAL_SPAN && spoke < 2;
-    const status = row?.status === 'remote' ? 'remote' : justCame ? 'arrived' : row?.status === 'present' ? 'present' : 'absent';
-    const stance = { status, way: status === 'remote' ? row.way || (arr && isRemote(arr.how) ? arr.how : '') : '' };
+    // 正被叫上来的这一位（场面表带「正在进场」，ASK-004 握手：区间还没写到这一楼）：以他进场的方式开口，远程的隔着电话、消息，当面的刚到
+    const coming = row && !['present', 'remote'].includes(row.status) && row.pending?.kind === 'enter' ? row.pending : null;
+    const status = row?.status === 'remote' || coming?.way ? 'remote' : justCame || coming ? 'arrived' : row?.status === 'present' ? 'present' : 'absent';
+    const stance = { status, way: status === 'remote' ? row.way || coming?.way || (arr && isRemote(arr.how) ? arr.how : '') : '' };
     const people = (board?.people ?? []).filter(p => resolveIdentity(roster, p).person);
     return { board, person, row, arr, spoke, metNow, justCame, stance, people };
 }
@@ -3406,7 +3429,9 @@ export function storyContext(store, records, chatKey, { present = null, through 
     const time = timelineFor(store, records, chatKey, messages);
     const userName = [...messages].reverse().find(m => m.is_user)?.name ?? null;
     const members = chat.members ? JSON.parse(chat.members) : [];
-    const here = present ?? [userName, ...members.filter(m => !m.disabled).map(m => m.name)].filter(Boolean);
+    // T166 第 4 组：没传名单时，此刻谁在问主件（presenceAt，口径 B）；静音只管能不能发言，不算进在不在（口径 4）。这个窗从没送过区间（N-40）照老样子
+    const nowIn = presentNowFor(store, chat, messages, members);
+    const here = present ?? [userName, ...members.filter(nowIn).map(m => m.name)].filter(Boolean);
     const roster = store.getCast?.(setupKeyOfChat(store, chat)) ?? [];
     const openIdeaIds = new Set(records.openIdeas(chatKey).map(r => r.id));
     const closenessOf = (person, entry = roleOf(roster, person)) => closeness({ name: person, userName, entry, records: visible, dayOf, lastPos, openIdeaIds });
@@ -3962,7 +3987,9 @@ export function awayMaterial(store, records, chatKey, absence) {
 // 回来时谁先开口：在场的成员里和用户最近的那个（主要角色优先）。
 export function firstToSpeak(store, records, chatKey) {
     const s = storyContext(store, records, chatKey);
-    const members = (s.chat.members ? JSON.parse(s.chat.members) : []).filter(m => !m.disabled && m.name);
+    const all = s.chat.members ? JSON.parse(s.chat.members) : [];
+    const nowIn = presentNowFor(store, s.chat, store.currentMessages(chatKey));   // T166 第 4 组：在场的成员问主件（口径 B）；静音的不先开口（静音只管能不能发言，口径 4）
+    const members = all.filter(m => m.name && m.disabled !== true && nowIn(m));
     const scored = members.map(m => ({ m, main: roleOf(s.roster, m.name)?.role === '主要' ? 1 : 0, c: s.closenessOf(m.name).score ?? 0 }))
         .sort((a, b) => b.main - a.main || b.c - a.c);
     return scored[0] ? { avatar: scored[0].m.avatar, name: scored[0].m.name } : null;

@@ -2,8 +2,7 @@ import { freshChain } from './store.mjs';
 import { isPrivate, visibilityTag, visOf, visibleTo } from './visibility.mjs';
 import { isSelfLabel } from '../extension/sync.mjs';
 import { parseOutput } from './extract.mjs';
-import { sameIdentity } from './cast.mjs';
-import { sourceRows, emptySegment } from './landing.mjs';
+import { sourceRows, presenceOpts, presentIn } from './landing.mjs';
 import { menuMatterNeedsResult } from './menu-evidence.mjs';
 import { recordKnownTo } from './recall.mjs';
 
@@ -138,26 +137,21 @@ function canAuthorizeListener(channel, proof, name, legacyReaders) {
 // 证据投影与普通记账共用现有身份/在场口径，不另认一套受众。
 export function recordAudienceFor(db, chatKey) {
     const q = sql => db.prepare(sql);
-    const chat = q('select members, anchors, story_id from chats where key = ?').get(chatKey);
+    const chat = q('select members, anchors, story_id, group_id from chats where key = ?').get(chatKey);
     let members = [], anchors = null, arrivals = [];
     try {
         members = JSON.parse(chat?.members ?? '[]') ?? [];
-        anchors = JSON.parse(chat?.anchors ?? 'null') ?? {};
+        anchors = JSON.parse(chat?.anchors ?? 'null');
         arrivals = JSON.parse(q('select value from meta where key = ?').get(`arrivals:${chatKey}`)?.value ?? '[]') ?? [];
     } catch { return (r, audience = r.audience) => audience; }
-    const messages = q(`select s.pos, m.fp, m.name, m.is_user, m.speaker, nullif(coalesce(s.vis, m.vis), 'null') as vis
+    const messages = q(`select s.pos, s.hidden, m.fp, m.name, m.is_user, m.speaker, nullif(coalesce(s.vis, m.vis), 'null') as vis
         from chat_seq s join messages m on m.story_id = ? and m.fp = s.fp where s.chat_key = ?`).all(chat.story_id, chatKey);
-    const fps = new Map(messages.map(r => [r.pos, r.fp]));
-    const firstIn = new Map();
-    for (const m of members) {
-        if (!m?.name) continue;
-        const froms = (anchors[m.avatar]?.segments ?? []).filter(s => !emptySegment(s)).map(s => s?.from).filter(Number.isFinite);
-        const contacts = arrivals.filter(e => sameIdentity(e, m, members) && Number.isFinite(e.at) && fps.get(e.at - 1) === e.fp).map(e => e.at);
-        const cutoff = Math.min(...froms, ...contacts);
-        // 无区间且未静音仍兼容开场就在；同名多头像须全部尚未到场才删这个名字。
-        const first = cutoff === Infinity && !m.disabled ? -Infinity : cutoff;
-        firstIn.set(m.name, Math.min(firstIn.get(m.name) ?? Infinity, first));
-    }
+    // T166 第 3 组：那一楼他在不在只问主件（presenceAt，口径 B，D-415）：离场后的楼不再留名（原来只看第一次进场）；没区间的只认开场开口、单聊那一位。
+    // 同名多头像任一在场就留名。不在群名单里的名字不经这里裁（同以前）。anchors 为 null（这个窗从没送过区间、系统不管）照旧不裁（N-40）。
+    const opts = presenceOpts(messages.map(m => ({ ...m, extra: m.vis ? { rp_vis: m.vis } : undefined })), { arrivals, group: !!chat.group_id, members });
+    const named = new Map();
+    for (const m of members) if (m?.name) named.set(m.name, [...(named.get(m.name) ?? []), m.avatar]);
+    const presentThen = (name, pos) => !named.has(name) || anchors == null || named.get(name).some(avatar => presentIn(anchors, avatar, pos, opts));
     const privateAt = new Map(messages.filter(row => row.vis)
         .map(row => [row.pos, { ...row, extra: { rp_vis: row.vis } }])
         .filter(([, message]) => isPrivate(message)));
@@ -179,7 +173,7 @@ export function recordAudienceFor(db, chatKey) {
         if (r.job_id == null || r.source_basis) return audience;
         if (r.source_unknown) return [r.holder_name].filter(Boolean);
         const message = privateAt.get(r.pos);
-        if (message?.fp !== r.fp) return audience.filter(n => n === r.holder_name || r.pos >= (firstIn.get(n) ?? -Infinity));
+        if (message?.fp !== r.fp) return audience.filter(n => n === r.holder_name || presentThen(n, r.pos));
         const known = typeof r.known === 'string' ? JSON.parse(r.known) : r.known;
         const proof = known?.find(entry => Array.isArray(entry?.bystanders));
         const channel = visOf(message);

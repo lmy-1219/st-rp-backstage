@@ -5,7 +5,7 @@
 import { visibleTo, filterVisible, knockHtml, autoDoorHtml, guideHtml, guideStaleOn, guideClosed, freshDoorNotices, soloDoorToast, createArrivalBatcher, sealArrival, sealedHolds, unsealArrival, sortArrivals, arrivalToastLines, unmutedMembers, autoTurnEnabled, playerTyping, automodeHintDue, applyLeaveEvent, classify, openSegment, closeSegment, residentFromStart, ensureCameraPresence, repairResidentSegment, restoreSegment, runLeaveAttempt, leaveRetryView } from './sync.mjs';   // 自动进离场与调度（1c）：谁看得见、候着那一行
 import { removedMembers, speakerOf, fingerprintMessage, buildSequence, batches, keepRecentRounds, olderReplies, filterLore, planPlacement, SLOT_MACROS, CAMERA_FLAG, cameraPromptPlan, cameraBookPlan, cardNamedInGroup, isCamera, setCamera, loreHash, narratorSaysI, namedIn, doorMark, captureDoorHandoff, doorHandoffs, doorHtml, cameraJoinPoint, addedMembers, arriveOpts, personaPayload, createPersonaWatch } from './sync.mjs';
 import { observeManualLeaveCommand, visibilityTag, inUse, activeRoster } from './sync.mjs';
-import { cutByPresence, storyTimeAt, windowAnchors, cutFuture, claimBranch, unclaimedBranch } from './presence.mjs';
+import { cutByPresence, storyTimeAt, windowAnchors, cutFuture, claimBranch, unclaimedBranch, presentAt, openingSpeakers } from './presence.mjs';
 import { importLegacyPresence } from './presence-import.mjs';
 import { confirmedSync, presentAvatars, historyAnchors as pickHistoryAnchors, writeManual, verifyManual, muteAlignment, groupMuteAlignment, confirmedFloor, confirmFloorCheck, previewRows, confirmPanelModel, confirmLineHtml, writeConfirm, captureConfirm, verifyConfirm, revertConfirm } from './presence-confirm.mjs';
 import { captureManualLeave, captureSegmentOpen, manualLeaveCardMatches, manualLeaveWriter, segmentOpenArrivalFailure, segmentOpenFailure, writeSegmentOpen } from './presence-write.mjs';
@@ -300,7 +300,7 @@ async function refreshPlan() {
 async function refreshDoor(valid) {
     const solo = !currentGroup(ctx());
     if (!state.chatKey || !settings().enabled || (!solo && auto.on !== false)) { state.door = { items: [], lit: null }; render(); return; }
-    const c = ctx(), present = members(c).filter(m => !m.disabled).map(m => m.name).filter(Boolean);
+    const c = ctx(), present = presentNames(c).filter(n => n !== c.name1);
     const recentUser = [...(c.chat ?? [])].reverse().find(m => m.is_user)?.mes ?? '';
     const chatKey = state.chatKey;
     try {
@@ -328,7 +328,7 @@ function noticeSoloDoor(items, lit) {
 async function askGuide(manual) {
     if (!state.chatKey || !settings().enabled) { state.guide = { open: false, items: [] }; render(); return; }
     const chatKey = state.chatKey, epoch = state.epoch;
-    const present = members(ctx()).filter(m => !m.disabled).map(m => m.name).filter(Boolean);
+    const present = presentNames(ctx()).filter(n => n !== ctx().name1);
     try {
         const r = await api('guide', { chatKey, present, manual: !!manual });
         if (epoch !== state.epoch || state.chatKey !== chatKey) return;
@@ -2776,7 +2776,16 @@ function currentBoardDecision(c, avatar, through) {
     if ((!c.chat?.some(m => m.extra?.rp_board?.people) && !Object.values(c.chatMetadata?.contextIsolation?.anchors ?? {}).some(a => a?.rpeBoardClosed)) || !localTarget(c)) return null;
     const group = currentGroup(c), imported = group && importCurrentPresence({ through, materials: state.presenceMaterials });
     const hist = typeof historyAnchors === 'function' ? historyAnchors(c) : { anchors: c.chatMetadata?.contextIsolation?.anchors, floor: null };
-    return group ? boardDecision(c, state, group, avatar, fallbackAvatar(c), { through, imported, ...(hist.floor == null ? { anchors: hist.anchors } : { confirm: hist }) }) : null;
+    return group ? boardDecision(c, state, group, avatar, fallbackAvatar(c), { through, imported, presence: presenceOptions(c) ?? {}, ...(hist.floor == null ? { anchors: hist.anchors } : { confirm: hist }) }) : null;
+}
+// T165：主件 presenceAt 在本窗的参数（口径 B，D-415）：开场前开过口的人、单聊那一位。旁白不算人（场面表同样不列它）
+// 系统在这个窗管不管在场（接入、扩展开着、窗口没关）：不管就不给参数，cutByPresence 照没接入的老样子不动（N-40）
+function presenceOptions(c) {
+    if (!state.chatKey || !settings().enabled || state.opened === false || state.status?.enabled === false) return null;
+    const cam = typeof cameraOf === 'function' ? cameraOf(c)?.avatar : null;
+    const group = currentGroup(c);
+    return { opening: openingSpeakers(c.chat, m => (m.original_avatar && m.original_avatar !== cam ? m.original_avatar : null)),
+        solo: group ? null : c.characters?.[c.characterId]?.avatar ?? null };
 }
 function oldIsolationActive(c) {
     return typeof globalThis.contextIsolationInterceptor === 'function'
@@ -2820,7 +2829,8 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
         if (restrict && anchorsUnknown(now)) return new Set();
         const current = chat.filter(m => !m.is_system);
         if (restrict && (who.avatar !== avatar || anchors !== readAnchors()))
-            cutByPresence(current, (typeof historyAnchors === 'function' ? historyAnchors(now).anchors : now.chatMetadata?.contextIsolation?.anchors)?.[who?.avatar], { full: chat });
+            cutByPresence(current, (typeof historyAnchors === 'function' ? historyAnchors(now).anchors : now.chatMetadata?.contextIsolation?.anchors)?.[who?.avatar], { full: chat,
+                avatar: who?.avatar, presence: presenceOptions(now) });
         return new Set(current.filter(m => !m.hidden && visibleTo(m, viewer, now.name1, now.characters)));
     };
     const lost = ({ sources, key }, visible) => sources?.some(m => !visible.has(m) || rowKey(m) !== key);
@@ -2843,7 +2853,8 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     const ceiling = decision ? _chat.slice() : _chat;
     if (characterHistory && !other) {
         const rec = (typeof historyAnchors === 'function' ? historyAnchors(c).anchors : c.chatMetadata?.contextIsolation?.anchors)?.[character.avatar];
-        cutByPresence(ceiling, rec, { full: c.chat, storyTimeAt: (index, back) => storyTimeAt(c.chat ?? [], index, back) });
+        cutByPresence(ceiling, rec, { full: c.chat, storyTimeAt: (index, back) => storyTimeAt(c.chat ?? [], index, back),
+            avatar: character.avatar, presence: presenceOptions(c) });
     }
     if (decision) {
         const protectedCut = (rows, ceiling) => cutByPresence(rows, decision, { full: c.chat, protectedView: {
@@ -2919,7 +2930,7 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     const recentBase = rows.slice(-3), user = rows.slice(-6).findLast(m => m.is_user), eligible = other ? [] : _chat;
     const recent = (decision ? eligible.filter(m => recentBase.includes(source(m))) : recentBase).map(m => String(m.mes ?? ''));
     const recentUser = String((decision ? eligible.find(m => user && source(m) === user) : user)?.mes ?? '');
-    const present = [c.name1, ...members(c).filter(m => !m.disabled).map(m => m.name)].filter(Boolean);
+    const present = presentNames(c);
     // 保护裁剪已经核过整楼原文；节选和待第三方裁剪的历史照裁剪结果发送。
     if (decision && !other && settings().digestOld) {
         const materials = state.presenceMaterials;
@@ -3151,7 +3162,10 @@ export function sceneCardHtml(board, roster = [], date = null, stale = false) {
         const tag = entry?.群体 ? '（一群人）' : String(entry?.avatar ?? '').startsWith('face:') ? '（没卡）' : '';
         return `<span class="rpe-person rpe-${p.status}">${escapeHtml(p.name)}${tag}${p.status === 'remote' ? ' · 远程' : ''}</span>`;
     }).join('');
-    return `${stale ? '<small>可能不是最新：场面读取失败，保留上次快照。</small>' : ''}<div class="rpe-scene-head"><b>镜头：${escapeHtml(board.place ?? '？')}</b><small>${escapeHtml(time)}</small></div><div class="rpe-people">${people || '<small>没有在场的人</small>'}</div>`;
+    // T166 前端破例（主窗批准）：后台场面表带 pending（正在进场／在门口／正在离开，区间还没写进去）时只显示一句说明；只读、只显示，不参与任何在场判断
+    const PENDING_NOTE = { enter: '正在进场', door: '在门口等着', leave: '正在离开' };
+    const notes = (board.people ?? []).filter(p => PENDING_NOTE[p.pending?.kind]).map(p => `${escapeHtml(p.name)}${PENDING_NOTE[p.pending.kind]}`).join('；');
+    return `${stale ? '<small>可能不是最新：场面读取失败，保留上次快照。</small>' : ''}<div class="rpe-scene-head"><b>镜头：${escapeHtml(board.place ?? '？')}</b><small>${escapeHtml(time)}</small></div><div class="rpe-people">${people || '<small>没有在场的人</small>'}</div>${notes ? `<small class="rpe-pending">${notes}（还没落定）</small>` : ''}`;
 }
 export function boardLabelText(board, marked = false) {
     const present = (board.people ?? []).filter(p => p.status === 'present').map(p => p.name);
@@ -4216,15 +4230,18 @@ let stGroups = null;
 import('../../../group-chats.js').then(m => { stGroups = m; }).catch(() => {});
 const MANUAL_STRATEGY = 2;   // ST 群的 activation_strategy：0 自然 1 列表 2 手动 3 池
 const auto = { on: null, unavailable: false, turnEnabled: null, buttons: true, jobs: new Map(), driving: new Set(), waiting: null, lastTurn: null, noRepeat: null, pending: new Map(), closed: new Set(), remote: new Map(), automodeTold: null };
+// T165：此刻谁在场只问主件（presence.mjs presentAt）；静音只管能不能叫他发言（口径 4），在名单出口另滤。确认楼视图照旧优先。
 function presentNames(c) {
     const confirmed = typeof confirmedView === 'function' ? confirmedView(c) : null;
     if (confirmed) return [c.name1, ...confirmed.roster.filter(p => confirmed.present.has(p.avatar)).map(p => p.name)].filter(Boolean);
-    return [c.name1, ...members(c).filter(m => !m.disabled && !knownAwayAt(c, m.avatar)).map(m => m.name)].filter(Boolean);
+    return [c.name1, ...members(c).filter(m => !knownAwayAt(c, m.avatar)).filter(m => !m.disabled).map(m => m.name)].filter(Boolean);
 }
+// 第 at 楼他算不算不在：面板纠正的放行（boardDecision.blocks）之外，在不在只问主件。requirePresence 留着旧签名，主件本来就从严
 function knownAwayAt(c, avatar, at = c.chat.length, requirePresence = false) {
-    const segments = (typeof windowAnchors === 'function' ? windowAnchors(c) : c.chatMetadata?.contextIsolation?.anchors)?.[avatar]?.segments;
     const decision = typeof currentBoardDecision === 'function' ? currentBoardDecision(c, avatar) : null;
-    return !!decision?.blocks(at) || !!((segments?.length || requirePresence) && !segments?.some(s => s.from <= at && (s.to == null || s.to > at)));
+    if (decision) return decision.blocks(at);
+    const anchors = typeof windowAnchors === 'function' ? windowAnchors(c) : c.chatMetadata?.contextIsolation?.anchors;
+    return !presentAt(anchors, avatar, at, presenceOptions(c) ?? {});
 }
 // 群的回复方式：开了改成手动（记下原来的），关了改回去。改的是 ST 的群设置，记在搬迁清单
 async function autoStrategy(enable, valid = () => true) {
@@ -4525,7 +4542,7 @@ async function runScheduled(q, prepare, still) {
         const group=currentGroup(c), meta=c.chatMetadata, rows=chat.slice();
         const read=()=>permissionView(c,([messages,roster,,anchors,decisions])=>({
             messages,decisions:decisions??{},roles:roleSnapshot(),members:group?.members??[],
-                camera:cameraOf(c)?.avatar, present:[c.name1,...roster.filter(m=>m.avatar!==avatar&&!m.disabled&&m.name).map(m=>m.name)],
+                camera:cameraOf(c)?.avatar, present:presentNames(c).filter(n=>n!==c.characters?.find(ch=>ch.avatar===avatar)?.name),
                 card:c.characters?.filter(ch=>ch.avatar===avatar).map(ch=>[ch.name,isCamera(ch)]),
                 disabled:!!group?.disabled_members?.includes(avatar), opening:!!meta.rp_emergence?.openingMuted?.includes(avatar),
             anchors:anchors?anchors[avatar]??{}:anchorsUnknown(c)?false:null, manual:!!meta.rpeManualMuted?.[avatar],
@@ -4805,7 +4822,8 @@ async function autoKnock(k) {
             const at=group.members.indexOf(ch.avatar);if(at<0)throw Error('叩门角色没有加入群');
             if(wasDisabled){await setMemberMuted(ch.avatar,false,undefined,undefined,still&&(()=>check('disabled',ch.avatar)));check('disabled',ch.avatar);}
             if(group.disabled_members?.includes(ch.avatar))throw Error('叩门解除静音未落实');
-            await openPresence(ch,null,opening(ch));
+            // T165：发消息、打电话来的那段带上方式（way），在场主件据此答「远程」；上门的照旧是当面段
+            await openPresence(ch,null,opening(ch),['消息','电话'].includes(k.way)?k.way:null);
             if(still&&stopped())check();
             opened=(c.chatMetadata.contextIsolation?.anchors?.[ch.avatar]?.segments??[]).find(s=>!existing.has(s));
             openedKey=JSON.stringify(opened);
@@ -5290,7 +5308,7 @@ async function cameraJoin(c, { valid, done, asked, trigger, playerAt, player, ke
     const allowed = () => valid() && settings().cameraJoin !== false && !done()
         && c.chat[playerAt] === player && cameraJoinPoint(c.chat, { speaker })?.key === key;
     if (asked.get(player) === key || !allowed()) return false;
-    const present = [c.name1, ...members(c).filter(m => !m.disabled).map(m => m.name)].filter(Boolean);
+    const present = presentNames(c);
     const r = await api('camera-turn', { chatKey: state.chatKey, recentUser: String(player.mes ?? ''), present }).catch(() => null);
     if (asked.get(player) === key || !allowed()) return false;
     // 合法结算覆盖上一稿的问答记录，空场仍按实际发令记录裁定。
@@ -5482,7 +5500,7 @@ async function enterChar(who, avatar = null, opts = {}, door = null) {
         if (g.disabled_members?.includes(ch.avatar)) await setMemberMuted(ch.avatar,false);
         if(!here())return false;
         // 从这一条起在场：之前这里说的话他没听见（没装上下文隔离扩展时，后台只能当他一直在）
-        await openPresence(ch, null, door);
+        await openPresence(ch, null, door, opts.mode === 'remote' && ['消息', '电话'].includes(opts.way) ? opts.way : null);
         if(!here())return false;
         prepared=copy(anchor());preparedMute=!!currentGroup(c)?.disabled_members?.includes(ch.avatar);
         if(await syncNow(true)===false)throw Error('消息同步或撤销核验未完成，请重新同步后再进场');
@@ -5672,13 +5690,13 @@ function enterAsBefore(ch, doorItem) {
 }
 // 进场那一步（拉进群判在场、手动取消静音共用）：开区间（since 有就从那条起；早于他上一段在场的末尾就不追，从此刻开），
 // 读回他这一段从第几条起、之前有没有真在场过（零长度的封段不算）。没装上下文隔离扩展：什么都不开，from 为空
-async function openPresence(ch, since = null, door = null) {
+async function openPresence(ch, since = null, door = null, way = null) {
     const c=ctx(),segs=()=>(typeof windowAnchors==='function'?windowAnchors(c):c.chatMetadata?.contextIsolation?.anchors)?.[ch.avatar]?.segments??[];
     const real=s=>s&&s.to!=null&&s.to>s.from;
     const floor=Math.max(0,...segs().filter(real).map(s=>s.to));
     const at=Number.isInteger(since)&&since>=floor?since:c.chat.length;
     const resident=residentFromStart(c,{avatar:ch.avatar,name:ch.name,firstSnapshot:state.firstMemberSnapshot});
-    const result = await openSegment(c,{avatar:ch.avatar,name:ch.name,at,resident,...(door ? { onOpen: door.capture } : {})});
+    const result = await openSegment(c,{avatar:ch.avatar,name:ch.name,at,resident,way,...(door ? { onOpen: door.capture } : {})});
     door?.opened(result);
     const now=segs(),open=now.find(s=>s?.to==null);
     const from=Number.isInteger(open?.from)?open.from:resident&&now.length===0?0:null;
@@ -6022,7 +6040,7 @@ function watchDraft() {
             const c = ctx();
             if (epoch !== state.epoch || window !== state.loadedWindow || !confirmedPermission(c)) return;
             const recent = [...(c.chat ?? []).slice(-2).map(m => String(m.mes ?? '')), draft];
-            const present = [c.name1, ...members(c).filter(m => !m.disabled).map(m => m.name)].filter(Boolean);
+            const present = presentNames(c);
             api('prefetch', { chatKey: state.chatKey, draft, recent, present }, 5000, { background: true }).catch(() => {});
         }, 2500);
     });
@@ -6816,7 +6834,7 @@ function registerCommands() {
     c.registerSlashCommand('玩', note('玩', '这阵子这么玩（也会告诉规划者）'), ['rp-play'], '这阵子想怎么玩，原话转给角色和规划者。例：/玩 日常打屁；/玩 清');
     c.registerSlashCommand('停', async () => {
         if (!need()) return '';
-        await api('intimate-stop', { chatKey: state.chatKey, present: [c.name1, ...members(ctx()).filter(x => !x.disabled).map(x => x.name)].filter(Boolean) });
+        await api('intimate-stop', { chatKey: state.chatKey, present: presentNames(ctx()) });
         state.status = await api('status', { chatKey: state.chatKey });
         render();
         globalThis.toastr?.info('亲密线停着（换场景后恢复）', 'RP：幕后');

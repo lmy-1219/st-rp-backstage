@@ -9,6 +9,7 @@ import { assertKnockReader } from './store.mjs';
 import { scaleOf, DAY } from './timescale.mjs';
 import { resolveIdentity } from './cast.mjs';
 import { isCard, activeRoster } from '../extension/sync.mjs';
+import { presenceAt } from '../extension/presence.mjs';
 
 // 名册里有卡的人（头像是图片文件；"face:"开头的是没卡的新面孔；镜头那张卡不算）
 // 转出主件的读口（同一个函数，不是第二份）：tools/door-replay.mjs 把 main.mjs 的函数拆出来运行，依赖表由各模块的导出拼成，认得到这几个名字
@@ -122,8 +123,8 @@ export function lastLeave(anchors, avatar, at) {
 export function justLeft(anchors, avatar, len) {
     return (anchors?.[avatar]?.segments ?? []).some(s => Number.isFinite(s?.to) && Number.isFinite(s?.from) && s.to > s.from && s.to >= len - 1 && s.to <= len + 3);
 }
-// 这个人眼下在不在场：隔离扩展没记过他（一直在）、或者有一段还开着
-export const openNow = (anchors, avatar) => { const segs = anchors?.[avatar]?.segments; return !segs?.length || segs.some(s => s?.to == null); };
+// 这个人眼下（at 那一楼）在不在场：问主件（presenceAt，口径 B；T166 第 4 组）。anchors 为 null（这个窗从没送过区间、系统不管，N-40）照老样子算在
+export const openNow = (anchors, avatar, at = Infinity, opts = {}) => anchors == null || ['present', 'remote'].includes(presenceAt(anchors, avatar, at, opts).status);
 // 他离场时记下去向（D-169，用户 10/6：他说了去二手摊、去别的区、找房，后台却在他出门一句之后就让他回来）：
 // 照他走前那几句，便宜模型理出要去办的事、大概多久、怎么回来。存着，回来的时机、回来时这段时间干了什么都照它。
 export const LEAVE_SYSTEM = [
@@ -226,10 +227,11 @@ export function remoteWayAt(pos, { arrivals = [], anchors = null, members = [], 
         try { const v = typeof m.boardMark === 'string' ? JSON.parse(m.boardMark) : m.boardMark; return v?.people ? { pos: Number.isFinite(Number(v.pos)) ? Number(v.pos) : m.pos, people: v.people } : null; } catch { return null; }
     }).filter(Boolean);
     const near = list ? notes.filter(n => (n?.pos ?? Infinity) <= pos && list.some(m => m.pos === n.pos)) : [];
+    const dates = list?.some(m => m.sent_at != null) ? list.reduce((o, m) => { o[m.pos] = m.sent_at == null ? null : String(m.sent_at); return o; }, []) : null;
     for (const member of members) {
         if (!member?.name) continue;
-        const seg = (anchors?.[member.avatar]?.segments ?? [])
-            .filter(s => Number.isFinite(Number(s?.from)) && Number(s.from) <= pos && (s.to == null || pos < s.to)).at(-1) ?? null;
+        // T166 第 3 组：盖住 pos 的那段问主件（presenceAt 的 segment，口径 B）：空段、坏段不算，区间日期按当前楼号对上
+        const seg = presenceAt(anchors, member.avatar, pos, { dates }).segment;
         let remote = false, since = null, way = '消息';
         if (seg) {
             since = Number(seg.from);

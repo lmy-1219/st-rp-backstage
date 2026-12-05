@@ -6,6 +6,7 @@ import { extractorReady } from './config.mjs';
 import { createModelClient } from './model.mjs';
 import { addFaces, facesFromRecords } from './cast.mjs';
 import { remoteWayAt } from './arrival.mjs';
+import { presenceOpts } from './landing.mjs';
 import { boardLoader } from './board.mjs';
 import { shownMenuProofLive } from './menu-evidence.mjs';
 import { setupKeyFor, setupKeyOfChat } from './setup-key.mjs';
@@ -50,6 +51,13 @@ export function createWorker({ store, records, getConfig, clientFactory = create
         const notes = hasArrivals ? store.stateNotesOf?.(chat.key) ?? [] : [];
         const memo = new Map();
         return pos => { if (!memo.has(pos)) memo.set(pos, remoteWayAt(pos, { arrivals, anchors, members, messages, notes, knockLive: store.knockLiveFor?.(chat.key) })); return memo.get(pos); };
+    };
+    // 主件参数（T166 第 3 组，口径 B）：开场开过口的、单聊那位——和场面表同一口径（landing.presenceOpts）
+    const presenceFor = (chat, messages) => {
+        let arrivals = [], members = [];
+        try { arrivals = JSON.parse(store.getMeta?.(`arrivals:${chat.key}`) ?? '[]') ?? []; } catch {}
+        try { members = chat.members ? JSON.parse(chat.members) : []; } catch {}
+        return presenceOpts(messages, { arrivals, group: !!chat.group_id, members });
     };
     // 口袋里和还排着的事（记账顺带认：角色把哪件拿出来了，D-100；哪件已经不成立了，D-107）；认出来的记在那条消息上，删了那条就回来。
     const pocketOf = chatKey => (store.menuOf?.(chatKey) ?? []).filter(m => m.status === 'pocket' || m.status === 'waiting');
@@ -132,7 +140,7 @@ export function createWorker({ store, records, getConfig, clientFactory = create
     const waiting = chatKey => !!handoffs && store.pendingHandoffs().some(h => h.kind === 'extract' && h.chat_key === chatKey);
 
     function handOff({ chat, messages, window, context, names, why, budget = false, transient = false }) {
-        const prepared = prepareWindow({ records, config: getConfig(), chat, window, context, names, pocket: candidatesOf(chat.key), known: knownOf(chat, names.user), remoteOf: remoteOf(chat, messages), facePresentOf: facePresentOf(chat) });
+        const prepared = prepareWindow({ records, config: getConfig(), chat, window, context, names, pocket: candidatesOf(chat.key), known: knownOf(chat, names.user), remoteOf: remoteOf(chat, messages), facePresentOf: facePresentOf(chat), presence: presenceFor(chat, messages) });
         return handoffs.request({
             kind: 'extract', key: `${chat.key}:${window[0].fp}:${window.length}`, chatKey: chat.key, why,
             system: prepared.system, user: prepared.user,
@@ -158,7 +166,7 @@ export function createWorker({ store, records, getConfig, clientFactory = create
             const start = messages.findIndex(m => m.pos === window[0].pos);
             const context = messages.slice(Math.max(0, start - 2), start);
             const config = getConfig();
-            const prepared = prepareWindow({ records, config, chat, window, context, names: { user: userName(messages) }, pocket: candidatesOf(meta.chatKey), known: knownOf(chat, userName(messages)), remoteOf: remoteOf(chat, messages), facePresentOf: facePresentOf(chat) });
+            const prepared = prepareWindow({ records, config, chat, window, context, names: { user: userName(messages) }, pocket: candidatesOf(meta.chatKey), known: knownOf(chat, userName(messages)), remoteOf: remoteOf(chat, messages), facePresentOf: facePresentOf(chat), presence: presenceFor(chat, messages) });
             const jobId = records.startJob({ storyId: chat.story_id, chatKey: chat.key, positions: meta.positions, model: 'window', provider: 'window' });
             try {
                 const r = applyReply({ records, config, chat, window, prepared, jobId, raw: text });
@@ -223,10 +231,10 @@ export function createWorker({ store, records, getConfig, clientFactory = create
                         if (window.some(m => store.getRawMeta(`ordinary_collision:${chatKey}:${m.fp}:${m.sent_at}`))) return { window: null };
                         return { window: replyWindow(window.map(m => m.pos), window.map(m => m.fp), current, window), positionContext: () => {
                             const liveChat = store.requireChat(chatKey);
-                            return { chat: liveChat, remoteOf: remoteOf(liveChat, current), facePresentOf: facePresentOf(liveChat) };
+                            return { chat: liveChat, remoteOf: remoteOf(liveChat, current), facePresentOf: facePresentOf(liveChat), presence: presenceFor(liveChat, current) };
                         } };
                     };
-                    const r = await runWindow({ records, client, config, chat, window, currentView, context, names, pocket: candidatesOf(chatKey), known: knownOf(chat, names.user), remoteOf: remoteOf(chat, messages), facePresentOf: facePresentOf(chat) });
+                    const r = await runWindow({ records, client, config, chat, window, currentView, context, names, pocket: candidatesOf(chatKey), known: knownOf(chat, names.user), remoteOf: remoteOf(chat, messages), facePresentOf: facePresentOf(chat), presence: presenceFor(chat, messages) });
                     markShown(chatKey, r.shown, r.voided, r.unshown);
                     noteFaces(chat);
                     await afterCommit(chatKey);

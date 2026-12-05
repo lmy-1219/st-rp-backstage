@@ -11,6 +11,7 @@ import { rankByOverlap } from './recall.mjs';
 import { LIFE_KINDS } from './life.mjs';
 import { isPrivate, visOf } from './visibility.mjs';
 import { sourceMessage } from './source-basis.mjs';
+import { presentIn } from './landing.mjs';
 import { MENU_EVIDENCE_PROTOCOL, menuEvidenceVersion, menuSource, actualMenuRecord, quotedMenuRecord } from './menu-evidence.mjs';
 
 import { registerPromptDefaults, promptText } from './prompt-slots.mjs';
@@ -98,7 +99,9 @@ export function stripper(patterns = DEFAULT_STRIP) {
     return text => doorMark(regexes.reduce((t, r) => t.replace(r, ''), doorMark(String(text)).text)).text;
 }
 
-// 某条消息发生时谁在场：用户＋没被在场区间管着的成员＋在场区间覆盖这条的成员＋这条的说话人。
+// 某条消息发生时谁在场：用户＋主件（extension/presence.mjs presenceAt，口径 B，D-415）说在场的成员＋这条的说话人。
+// presence：主件参数（landing.presenceOpts：开场开过口的、单聊那位）；没有区间、又不在这两类里的成员＝不在（T166 第 3 组，原来没区间没静音＝在）。
+// anchors 为 null（这个窗从没送过区间、系统不管）照老样子：没静音的成员算在（N-40）。
 // remote：这条时隔着电话、消息的人（arrival.remoteWayAt 的 Map 名字→'电话'|'消息'；Set／数组当成消息；场记章程第 2 条）——区间开着也不算当面在场，默认不进；
 // 只有这条记的是"说"才算他听见了（他只听得见说出口的，看见的不算）：
 //   隔着电话——这条里所有说出口的"说"（谁说的都算，话筒收得到）；隔着消息——只有玩家说的或他自己说的（type、holderName）
@@ -106,17 +109,12 @@ export function remoteWays(remote) {
     if (remote instanceof Map) return remote;
     return new Map([...(remote ?? [])].map(n => [n, '消息']));
 }
-export function presentAt(pos, { members = [], anchors = null, userName = null, speakerName = null, remote = null, type = null, holderName = null }) {
+export function presentAt(pos, { members = [], anchors = null, presence = {}, userName = null, speakerName = null, remote = null, type = null, holderName = null }) {
     const names = new Set();
     const far = remoteWays(remote);
     if (userName) names.add(userName);
     for (const m of members) {
-        const anchor = anchors?.[m.avatar];
-        // to 是他离开后看不到的第一条（隔离扩展离开时记 chat.length）：那一条他不在
-        // 没有区间的：静音挂在群里的不算在场（拉进群时静音着的只是放进群、不算进场，T070；T135：他曾被当成全程旁听，别人的经历全成了他的亲历）；
-        // 没静音的照旧算在场（开场就在、隔离扩展没给他开过区间的那位）
-        const segments = (anchor?.segments ?? []).filter(s => s.to == null || s.from < s.to);
-        const inside = segments.length ? segments.some(s => s.from <= pos && (s.to == null || pos < s.to)) : !m.disabled;
+        const inside = anchors == null ? !m.disabled : presentIn(anchors, m.avatar, pos, presence);
         const hears = !far.has(m.name) || (type === '说' && (far.get(m.name) === '电话' || (!!holderName && (holderName === m.name || holderName === userName))));
         if (inside && m.name && hears) names.add(m.name);
     }
@@ -645,15 +643,15 @@ export function openItemsFor({ records, chatKey, window, clean, people = null, s
 // 跑一个小窗：组提示词 → 调模型 → 核对 → 落账。失败就记失败，不标"已记账"，下次重试。
 // 一小窗要问模型的全部东西（提示词、在场的人、开着的想法）。外援包也用它：窗口拿到的输入和模型拿到的一字不差。
 // remoteOf(pos)：那条时隔着电话、消息的人（worker 照进场记录算好传进来；不传就当没有）
-function windowPresence(chat, names, remoteOf) {
+function windowPresence(chat, names, remoteOf, presence = {}) {
     const members = chat.members ? JSON.parse(chat.members) : [];
     const anchors = chat.anchors ? JSON.parse(chat.anchors) : null;
-    return (m, rec = null) => presentAt(m.pos, { members, anchors, userName: names.user, speakerName: m.displayName, remote: remoteOf(m.pos), type: rec?.type ?? null, holderName: rec?.holderName ?? null });
+    return (m, rec = null) => presentAt(m.pos, { members, anchors, presence, userName: names.user, speakerName: m.displayName, remote: remoteOf(m.pos), type: rec?.type ?? null, holderName: rec?.holderName ?? null });
 }
 
-export function prepareWindow({ records, config, chat, window, context, names, onlyTypes = null, pocket = [], known = [], remoteOf = () => [], facePresentOf = () => [] }) {
+export function prepareWindow({ records, config, chat, window, context, names, onlyTypes = null, pocket = [], known = [], remoteOf = () => [], facePresentOf = () => [], presence = {} }) {
     const clean = stripper(config.strip);
-    const presenceOf = windowPresence(chat, names, remoteOf);
+    const presenceOf = windowPresence(chat, names, remoteOf, presence);
     const openIdeas = records.openIdeas(chat.key);
     const speakers = [...new Set(window.map(m => m.displayName).filter(Boolean))];
     const people = [...new Set([...speakers, ...window.flatMap(m => presenceOf(m)), ...window.flatMap(m => [...remoteWays(remoteOf(m.pos)).keys()])])];
@@ -737,8 +735,8 @@ export function applyReply({ records, config, chat, window, prepared, jobId, raw
     return { jobId, accepted: accepted.length, rejected: rejected.length, costUsd, usage: used, shown, voided, unshown: [...unshown, ...unbound] };
 }
 
-export async function runWindow({ records, client, config, chat, window, currentView = null, context, names, onlyTypes = null, pocket = [], known = [], remoteOf = () => [], facePresentOf = () => [] }) {
-    const prepared = prepareWindow({ records, config, chat, window, context, names, onlyTypes, pocket, known, remoteOf, facePresentOf });
+export async function runWindow({ records, client, config, chat, window, currentView = null, context, names, onlyTypes = null, pocket = [], known = [], remoteOf = () => [], facePresentOf = () => [], presence = {} }) {
+    const prepared = prepareWindow({ records, config, chat, window, context, names, onlyTypes, pocket, known, remoteOf, facePresentOf, presence });
     const jobId = records.startJob({ storyId: chat.story_id, chatKey: chat.key, positions: window.map(m => m.pos), model: client.model });
     let raw = null, usage = null, modelFailed = true;
     try {
@@ -754,8 +752,8 @@ export async function runWindow({ records, client, config, chat, window, current
         const live = current.window;
         if (!live) throw new Error('messages_changed');
         if (current.positionContext && live.some(m => m.replyPos != null)) {
-            const { chat, remoteOf, facePresentOf } = current.positionContext();
-            Object.assign(prepared, { presenceOf: windowPresence(chat, names, remoteOf), remoteOf, facePresentOf });
+            const { chat, remoteOf, facePresentOf, presence: livePresence = {} } = current.positionContext();
+            Object.assign(prepared, { presenceOf: windowPresence(chat, names, remoteOf, livePresence), remoteOf, facePresentOf });
         }
         return { ...applyReply({ records, config, chat, window: live, prepared, jobId, raw, usage, onlyTypes }), measured: reply.usage.input != null };
     } catch (error) {

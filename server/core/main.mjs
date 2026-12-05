@@ -33,7 +33,7 @@ import { turnWorth, planRetryDue, verificationSnapshot, commitVerification, sign
 import { NOW_MOTIF, PLAN_SYSTEM, API_PLAN_NOTE, placePrep, parsePlan, verifiedPlanSourceIds, NODE_CHECK_SYSTEM, nodeCheckPrompt, parseNodeCheck, TURN_CHECK_SYSTEM, turnCheckPrompt, parseTurnCheck, premiseWaiting, premiseVoids, mindReasons } from './planner.mjs';
 import { planRoster, normalizeRelations, personOf, leaderOf } from './relations.mjs';
 import { ARRIVAL_SYSTEM, arrivalPrompt, parseArrival, groundedArrivalReason, lastLeave, awaySpan, validAwayPlan, LEAVE_SYSTEM, leavePrompt, parseLeave, isRemote, metInPerson, justLeft, openNow } from './arrival.mjs';
-import { enteredSince, landSent, confirmFloorOf } from './landing.mjs';
+import { enteredSince, landSent, confirmFloorOf, presenceOpts } from './landing.mjs';
 import { intentRecord, closeIntents } from './matters.mjs';
 import { SETTLE_SYSTEM, settlePrompt, parseSettle, settlementTimes, fallbackStep, fallbackCooling, confirmedPrefix } from './settle.mjs';
 import { crewOf, crewEntry, latestNode, crewPushDue, pushedMeta, pushKey, pushText, effectiveNode } from './crew.mjs';
@@ -1180,7 +1180,9 @@ function rejoined(chat, { avatar, who, len }) {
     const raw = store.relationsOf(setupKeyOfChat(store, chat)), rel = raw ? normalizeRelations(raw) : null;
     const lead = rel ? leaderOf(rel, who, names) : null;
     const leadAv = lead ? cast.find(e => sameName(e.name, lead, names))?.avatar : null;
-    return !!leadAv && members.some(m => m?.avatar === leadAv) && openNow(anchors, leadAv);
+    const msgs = store.currentMessages(chat.key);
+    let arrivals = []; try { arrivals = JSON.parse(store.getMeta(`arrivals:${chat.key}`) ?? '[]') ?? []; } catch {}
+    return !!leadAv && members.some(m => m?.avatar === leadAv) && openNow(anchors, leadAv, msgs.at(-1)?.pos ?? 0, presenceOpts(msgs, { arrivals, group: !!chat.group_id, members }));
 }
 
 // anchor（叩门，auto.mjs）：他那条已经落在 anchor.at 上了，进场挂在它前一条（fp）上、他从那条起在场；knock＝候着（上门的去向先不清，玩家回应了再清）
@@ -2271,8 +2273,8 @@ async function autoTurn({ chatKey, present = [], recentUser = '', peek = false }
     const cfg = getConfig();
     const off = { enabled: false, queue: [], why: '关着', knock: null, waiting: null, left: [], lapsed: [] };
     if (!cfg.auto?.enabled) return {...off,left:takePendingLeft(store,chatKey),turnEnabled:false,buttons:cfg.auto?.buttons!==false};
-    // remote：此刻远程（发消息、打电话）的人——扩展给他们写出来的每一条打上谁看得见的记号（同屋人看不见）
-    const remoteNow = () => { try { return boardFor(store, records, chatKey, { present, timeline: timelineFor(store, records, chatKey, store.currentMessages(chatKey)) }).people.filter(p => p.status === 'remote').map(p => ({ who: p.name, avatar: p.avatar ?? null, way: p.way ?? '消息' })); } catch { return []; } };
+    // remote：此刻远程（发消息、打电话）的人，和正以消息、电话进场还没写区间的人（pending，ASK-004 握手）——扩展给他们写出来的每一条打上谁看得见的记号（同屋人看不见）
+    const remoteNow = () => { try { return boardFor(store, records, chatKey, { present, timeline: timelineFor(store, records, chatKey, store.currentMessages(chatKey)) }).people.filter(p => p.status === 'remote' || p.pending?.kind === 'enter' && p.pending.way).map(p => ({ who: p.name, avatar: p.avatar ?? null, way: p.way ?? p.pending?.way ?? '消息' })); } catch { return []; } };
     const tail = () => ({ enabled: true, turnEnabled:cfg.auto.turn!==false, buttons:cfg.auto.buttons!==false, waiting: waitingKnock(store, records, chatKey), lapsed: recentLapsed(store, chatKey), remote: remoteNow() });
     if (peek) return { ...off, ...tail(), left:takePendingLeft(store,chatKey) };
     if (autoBusy.has(chatKey)) await autoBusy.get(chatKey).catch(() => {});   // 同步那一下还在理叩门：等它

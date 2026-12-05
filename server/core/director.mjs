@@ -128,9 +128,13 @@ function decideTurn(input = {}) {
     const board = input.board ?? (input.people ? { people: input.people } : null);
     const folks = (board?.people ?? []).filter(p => p?.name && p.name !== CAMERA_NAME && !same(p.name, userName)
         && (p.card ?? activeRoster(roster).some(e => isCard(e) && same(e.name, p.name))));
-    const here = folks.filter(p => p.status === 'present').map(p => p.name);
-    const phone = folks.filter(p => p.status === 'remote' && /电话/.test(p.way ?? '')).map(p => p.name);
-    const texting = folks.filter(p => p.status === 'remote' && !/电话/.test(p.way ?? '')).map(p => p.name);
+    // 能不能叫他上来（调度资格≠在场，口径 4 同类；ASK-004 握手）：场面表带「正在进场」的照在场排、「在门口」的照远程排，
+    // 排上以后扩展发令时才把区间写进去；「正在离开」的不叫（同 v6.40：离场事件一记下就不排）；在不在场仍只看场面表的 status（主件）
+    const due = (p, kind) => p.pending?.kind === kind;
+    const on = p => (p.status === 'present' || p.status === 'remote') && !due(p, 'leave');
+    const here = folks.filter(p => on(p) && p.status === 'present' || due(p, 'enter') && !p.pending.way).map(p => p.name);
+    const phone = folks.filter(p => (on(p) && p.status === 'remote' || due(p, 'enter')) && /电话/.test(p.way ?? p.pending?.way ?? '')).map(p => p.name);
+    const texting = folks.filter(p => (on(p) && p.status === 'remote' || due(p, 'enter') && p.pending.way || due(p, 'door')) && !/电话/.test(p.way ?? p.pending?.way ?? '')).map(p => p.name);
     // 快捷召回只给明确还在门边的人；电话、消息及外出去向交给正常联系/门。
     const reachable = p => {
         if (p.manualAway) return false;
@@ -230,7 +234,7 @@ export function turnDetail(input = {}) {
     if (ambiguous) return { queue: [], paused:true, why: `${ambiguous}对应多张卡，请按卡文件确认：${folks.filter(p=>p.name===ambiguous).map(p=>p.avatar).join('、')}` };
     const request = (input.contactRequests ?? []).find(r => {
         const person = identify(r);
-        return person && !['present', 'remote'].includes(person.status);
+        return person && !['present', 'remote'].includes(person.status) && !person.pending;
     });
     if (request) return { queue: [], pendingContact: { who: request.who, avatar: request.avatar, way: request.way,
         reason: 'player-contact', request }, why: `正在联系${request.who}，等待建立${request.way}联系` };

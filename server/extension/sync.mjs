@@ -693,7 +693,7 @@ export function observeManualLeaveCommand(c, { enabled = () => true, onLeave, sp
 
 
 // 在场账：读现状、分类、写入并核验。
-import { windowAnchors, unclaimedBranch } from './presence.mjs';
+import { windowAnchors, unclaimedBranch, presenceAt, presentAt } from './presence.mjs';
 // T158：分支窗还没认领（后台首次同步确认切点之前）时，进离场不落盘：先认领、后写
 const needClaim=c=>{if(typeof unclaimedBranch==='function'&&unclaimedBranch(c))throw Error('分支窗还在接入，稍等一下再试');};
 const object=v=>v&&typeof v==='object'&&!Array.isArray(v);
@@ -740,13 +740,14 @@ export function classify({kind,segments=[],at,disabled=false,resident=false,sour
     return{status:'correction',reason:'找不到这次离场所属的在场区间'};
 }
 async function saved(c,avatar,check){await c.saveMetadata();if(!check(presenceRecord(c,avatar)))throw Error('隔离区间保存后核实失败');}
-export async function openSegment(c,{avatar,name,at,resident=false,onOpen}={}){
+// way：远程联系（消息／电话）进场时写进这一段（T165：进场记录要影响在不在，得经这个写入口落到区间上）；当面不写
+export async function openSegment(c,{avatar,name,at,resident=false,onOpen,way=null}={}){
     needClaim(c);
     if(!Array.isArray(c?.chat)||!Number.isInteger(at)||at<0||at>c.chat.length)throw Error('进场条号无效');
     const r=presenceRecord(c,avatar),v=classify({kind:'open',segments:(r&&windowSegments(c,avatar))||r?.segments||[],at,resident});
     if(v.status==='correction')throw Error(v.reason);
     if(v.status==='achieved')return v;
-    const seg={from:at,fromDate:at?String(c.chat[at-1]?.send_date??''):'',to:null,toDate:''};
+    const seg={from:at,fromDate:at?String(c.chat[at-1]?.send_date??''):'',to:null,toDate:'',...(['消息','电话'].includes(way)?{way}:{})};
     const target=presenceRecord(c,avatar,name,true);target.name=name;target.segments.push(seg);
     try { onOpen?.(target, seg, c.chat[at - 1]); }
     catch { /* 观察失败不影响旧开段保存。 */ }
@@ -827,12 +828,16 @@ export function boardSegmentEdit(segments, { at, until = null, present, dates = 
     const later=bounds.filter(n=>Number.isInteger(n)&&n>at);
     const end=later.length?Math.min(...later):null;
     const after=[];
+    // 日期和 openSegment/closeSegment 同一口径（区间 from/to 是楼号边界）：开段记前一楼（from-1）的发送时间，封段记最后一楼（to-1）的发送时间；拿不到留空串。
+    // 界限沿用已有区间的端点（旧段的起点、终点）时照抄那一端原来的日期，不拿眼下的楼补：旧段没日期就仍没日期（分支截取按它原来的证据认）
+    const dateAt=i=>i>=0&&dates?.[i]!=null?String(dates[i]):'';
+    const dateOf=(n,side)=>{const old=live.find(s=>s[side]===n);return old?String((side==='to'?old.toDate:old.fromDate)??''):dateAt(n-1);};
     for(const s of live){
         if((s.to!=null&&s.to<=at)||(end!=null&&s.from>=end)){after.push(s);continue;}
-        if(s.from<at)after.push({...s,to:at,toDate:''});
-        if(end!=null&&(s.to==null||s.to>end))after.push({...s,from:end,fromDate:''});
+        if(s.from<at)after.push({...s,to:at,toDate:dateAt(at-1)});
+        if(end!=null&&(s.to==null||s.to>end))after.push({...s,from:end,fromDate:dateOf(end,'from')});
     }
-    if(present)after.push({from:at,fromDate:'',to:end,toDate:''});
+    if(present)after.push({from:at,fromDate:dateAt(at-1),to:end,toDate:end==null?'':dateOf(end,'to')});
     after.sort((a,b)=>a.from-b.from);
     // until 是纠正意图的后继界限；end 只是本轮投影结果，不能作为下轮输入。
     return {before,after,at,until,end};
@@ -883,14 +888,14 @@ function boardEvidenceEnd(evidence, from, to, state) {
         && from < e.effectiveAt && e.effectiveAt < (end ?? to) ? e.effectiveAt : end, null);
 }
 
-// T150c：confirm（{ anchors, floor }，本窗确认楼 active 且没开第三方隔离扩展时才给）：
-// 确认楼之前照旧读（rp_board 标记、旧佐证）；确认楼及以后只看 confirm.anchors 里他的区间，标记、旧佐证、自带原句都不再看。不给就和以前逐值一样。
-export function boardDecision(c, state, group, avatar, fallback, { through = c.chat.length - 1, imported, confirm = null, anchors = null } = {}) {
+// T150c：confirm（{ anchors, floor }，本窗确认楼 active 且没开第三方隔离扩展时才给）：确认楼及以后的标记不再看。
+// T165：在不在场只问主件（presence.mjs presenceAt，只读区间）；面板标记只提供「怎么来的」：远程标记盖住的那段带上方式（电话／消息），
+// 本窗「在场」纠正的放行（grant）照旧。presence：主件的 opening、solo 参数。不给 confirm 就读 anchors。
+export function boardDecision(c, state, group, avatar, fallback, { through = c.chat.length - 1, imported, confirm = null, anchors = null, presence = {} } = {}) {
     const floor = confirm?.floor ?? null, early = at => floor == null || at < floor;
-    const rec = (confirm ? confirm.anchors : anchors ?? c.chatMetadata.contextIsolation?.anchors)?.[avatar], journal = c.chatMetadata.rpeBoardApplied ?? {};
+    const all = confirm ? confirm.anchors : anchors ?? c.chatMetadata.contextIsolation?.anchors, rec = all?.[avatar], journal = c.chatMetadata.rpeBoardApplied ?? {};
     const marks = [...readBoardMarks(c, state, group, fallback).values()].filter(m => m.avatar === avatar && m.pos <= through && early(m.pos));
     const evidence = imported?.byAvatar?.[avatar];
-    const segments = rec?.segments ?? [], closed = !!rec?.rpeBoardClosed && !segments.length;
     if (!marks.length && !rec?.rpeBoardClosed) return null;
     const ranges = marks.flatMap((mark, i) => {
         const record = journal[[avatar, mark.pos, mark.fp].join(':')];
@@ -903,21 +908,14 @@ export function boardDecision(c, state, group, avatar, fallback, { through = c.c
         return [{ from: mark.pos, to: floor == null ? to : Math.min(to, floor), status: mark.status, channel, grant: local && mark.status === '在场' }];
     });
     const contains = (span, at) => span.from <= at && at < (span.to ?? Infinity);
-    const blocks = at => {
-        if (floor != null && at >= floor) return !segments.some(s => contains(s, at));
-        const range = ranges.find(r => contains(r, at));
-        if (range?.grant) return false;
-        if (closed) return true;
-        if (range) return range.status !== '在场' && range.channel !== 'phone';
-        if (segments.some((s, i) => (segments[i - 1]?.to ?? 0) <= at && at < s.from && ranges.some(r => r.from === s.from))) return true;
-        const end = at > through && evidence?.endpoints.find(e => e.verdict === 'proven' && e.effectiveAt === at);
-        const span = end || evidence?.ranges.find(r => contains(r, Math.min(at, through)));
-        return (span?.state === 'absent' || span?.channel === 'message') && ranges.some(r => r.to <= at);
-    };
-    // 临时-1（批 2 删）：在场还没有一处作答，保护裁剪自己在判在场；这里只把逐片核验收窄到缺席、远程和私信电话（T162，见 _dev/架构/总规则集.md 临时补丁登记）。
+    const live = s => { const r = ranges.find(r => r.channel && r.from === s.from); return r ? { ...s, way: r.channel === 'phone' ? '电话' : '消息' } : s; };
+    const opts = { ...presence, live };
+    const closed = presenceAt(all, avatar, 0, opts).status === 'closed';
+    // 生成时看得见：当面在场、或隔着电话（话筒收得到这头说出口的）；隔着消息的看不见同屋的公开楼
+    const blocks = at => !ranges.some(r => r.grant && contains(r, at)) && !presentAt(all, avatar, at, { ...opts, remote: '电话' });
+    // 私信、电话楼（rp_vis）里没核过归属的片段照旧扣掉：这是消息本身的可见性，不是在场（在场只问上面的主件）
     const fragmentDeductions = imported?.unresolved.filter(r => r.reason === 'fragment-unverified' && (r.avatar === avatar || r.avatar == null)
-        && (blocks(r.at) || c.chat[r.at]?.extra?.rp_vis
-            || ranges.some(span => contains(span, r.at) && (span.status !== '在场' || span.channel)))) ?? [];
+        && c.chat[r.at]?.extra?.rp_vis) ?? [];
     return { ranges, closed, blocks, fragmentDeductions, ownFragments: (evidence?.ownFragments ?? []).filter(p => early(p.at)), version: imported?.window.version };
 }
 

@@ -2,14 +2,15 @@
 // 调用方的 present 只供诊断，不能改变事实；住处与时间沿用现有读口。
 import { createHash } from 'node:crypto';
 import { confirmedContacts } from './contact-verdict.mjs';
-import { validAwayPlan, lastLeave, awayStage, isRemote, metInPerson } from './arrival.mjs';
+import { validAwayPlan, awayStage, isRemote, metInPerson } from './arrival.mjs';
 import { narrationOf, dateOf, calendarOf, weatherOn, PARTS } from './timeline.mjs';
 import { lifeSheet } from './life.mjs';
 import { awayPlansOf } from './opening.mjs';
-import { arrivalLive, emptySegment } from './landing.mjs';
+import { arrivalState } from './landing.mjs';
 import { foldState } from './state.mjs';
 import { sameIdentity, resolveIdentity } from './cast.mjs';
 import { activeRoster, isCard } from '../extension/sync.mjs';
+import { presenceAt } from '../extension/presence.mjs';
 import { knockState } from './knock.mjs';
 import { assertKnockReader } from './store.mjs';
 import { setupKeyFor, setupKeyOfChat, correctionTag } from './setup-key.mjs';
@@ -53,13 +54,6 @@ export function movement(text) {
     return match;
 }
 
-// 隔离扩展记的区间：from 是他看得到的第一条，to 是他离开后看不到的第一条（离开时记 chat.length，裁上下文只给到 to - 1）
-function segmentAt(anchors, avatar, pos) {
-    return (anchors?.[avatar]?.segments ?? [])
-        .filter(segment => number(segment?.from) != null && segment.from <= pos && (segment.to == null || pos < segment.to))
-        .at(-1) ?? null;
-}
-
 function planFor(plans, person, roster) {
     return values(plans).find(plan => sameIdentity(plan, person, roster)) ?? null;
 }
@@ -83,20 +77,6 @@ function homeFor(homes, place) {
     return home?.owners?.[0] ?? null;
 }
 
-// inGroup：他在群里开着口——扩展带来的名单里有他；没带名单（后台同步那次）就看隔离区间开着没有
-function validRemote(arrived, messages, inGroup, notes = [], others = [], sourceLive = null) {
-    assertKnockReader(sourceLive, validRemote);
-    const userName = [...messages].reverse().find(m => m.is_user)?.name ?? null;
-    return !!arrived && inGroup
-        && isRemote(arrived.how) && arrived.fp
-        && Number.isInteger(Number(arrived.at))
-        && (arrived.source_basis || arrived.recs?.length || arrived.menus?.length
-            ? arrivalLive(arrived, messages, [arrived], null, sourceLive) : messages[Number(arrived.at) - 1]?.fp === arrived.fp)
-        // 接通以后两人当面碰上了：从那条起他就在这儿（那条删了又回到远程）；正文里的样子，或"此刻的样子"读出来的位置
-        && !metInPerson(messages.filter(m => (m.pos ?? 0) >= Number(arrived.at)), { who: arrived.who ?? arrived.name, userName, since: Number(arrived.at), others,
-            notes: notes.filter(n => messages.some(m => m.pos === n.pos)) });
-}
-
 function wayOf(arrived) {
     return /电话|来电/.test(arrived?.how ?? '') ? '电话' : '消息';
 }
@@ -107,6 +87,7 @@ function wayOf(arrived) {
  */
 export function boardAt(input = {}) {
     assertKnockReader(input.knockLive, boardAt);
+    assertKnockReader(input.sourceState, boardAt);
     const messages = [...(input.messages ?? [])].sort((a, b) => (number(a.pos) ?? 0) - (number(b.pos) ?? 0));
     const last = messages.at(-1) ?? {};
     const pos = number(input.pos) ?? number(last.pos) ?? 0;
@@ -173,11 +154,19 @@ export function boardAt(input = {}) {
     // 他就"在场"了，门上那一行跟着没了）：区间起点对应的进场全作废了就不算；之后又有还算数的进场，从那次算起。没有进场记录的区间照旧
     // T150b：进场记录的 at 与区间 from 同一口径（他看得到的第一条），at ≥ 确认楼的不看
     const entries = values(input.arrivals).filter(e => beforeFloor(e?.at));
+    // 每一楼的发送时间（楼号顺序）：主件按区间记下的开段、封段日期把它对到眼下的楼号（删楼以后楼号会挪）
+    const dates = messages.some(m => m.sent_at != null) ? messages.reduce((out, m) => { out[number(m.pos) ?? out.length] = m.sent_at == null ? null : String(m.sent_at); return out; }, []) : null;
     // 叩门作废了的（他发来消息、到了门口，玩家没理，knock.mjs）：那次进场不算——他没进过场，开的区间也不算在场（方案 自动进离场与调度）
     const lapsedKnocks = values(input.knocks).filter(k => k?.lapsed && k.who);
     // 进场挂在他进场后那条回复上（landing.arrivalLive）：他那条删了、后面换成了别人在说，这次进场就不算
-    const liveWith = (e, list) => input.knockLive?.(e, { phase: 'prepare' }) !== false && !(e?.knock && lapsedKnocks.some(k=>matches(k,e) && number(k.at)===number(e.at))) && arrivalLive(e, messages, list, input.anchors, input.knockLive);
+    // ASK-004：给了三态读口（store.sourceStateFor）就分「有效 / 作废 / 查不清」；没给照旧只有有效和作废
+    const read = input.sourceState ?? input.knockLive;
+    const stateWith = (e, list) => (e?.knock && lapsedKnocks.some(k=>matches(k,e) && number(k.at)===number(e.at)))
+        || (input.sourceState ? read?.(e, { phase: 'prepare' }) === 'dead' : read?.(e, { phase: 'prepare' }) === false)
+        ? 'dead' : arrivalState(e, messages, list, input.anchors, read);
+    const liveWith = (e, list) => stateWith(e, list) === 'live';
     const liveEntry = e => liveWith(e, entries);
+    const standing = e => stateWith(e, entries) !== 'dead';   // 区间只剔作废的；查不清的照旧（ASK-004，旧档按旧读法）
     // T150f：确认楼起的进场记录不再有资格说"他在场"，但"他怎么来的（方式）、来意"只记在它上面。
     // 新区间（from ≥ 确认楼）说他在场时，取同一个人、起点那一楼上仍有效的进场记录，只拿它的方式和来意；新区间没有他就不取。
     // 新区间自己带了方式（segment.way：当面／远程／电话／消息）的以新区间为准，没带才回落到进场记录。
@@ -197,8 +186,8 @@ export function boardAt(input = {}) {
         if (confirmFloor != null && number(segment.from) >= confirmFloor) return segment;   // 确认楼起的新区间：不再拿旧进场记录核
         const mine = entries.filter(e => matches(e, person));
         const atStart = mine.filter(e => Number(e.at) === segment.from);
-        if (!atStart.length || atStart.some(liveEntry)) return segment;
-        const again = mine.filter(e => Number(e.at) > segment.from && Number(e.at) <= pos && liveEntry(e)).at(-1);
+        if (!atStart.length || atStart.some(standing)) return segment;
+        const again = mine.filter(e => Number(e.at) > segment.from && Number(e.at) <= pos && standing(e)).at(-1);
         return again ? { ...segment, from: Number(again.at) } : null;
     };
     // 他自己最近一条"位置"（此刻的样子里记的），从 from 这条起、到此刻；没有就 null
@@ -206,92 +195,38 @@ export function boardAt(input = {}) {
         .filter(n => n.aspect === '位置' && String(n.text ?? '').trim()).at(-1)?.text?.trim() ?? null;
     const people = scope.map(person => {
         const avatar = person.avatar;
-        // 他的区间只留还算数的（作废的那次进场开的区间不算在场，也不算"上次离开"）
-        // 同一个起点有好几段的只认最后那段（前面的是删回去重来留下的）；结束比开始还早的不认；
-        // 封上了、中间一条都没有的（拉进来又移出去，他一句没说）也不认：不算进过场，也不算"刚走"（landing.emptySegment，用户 10/15）
-        const raw = (input.anchors?.[avatar]?.segments ?? []).filter(x => number(x?.from) != null && (x.to == null || x.to >= x.from));
-        const kept = raw.filter((x, i) => raw.findLastIndex(y => y.from === x.from) === i && !emptySegment(x));
-        const segs = kept.map(x => liveSegment(x, person)).filter(Boolean);
-        const own = { [avatar]: { segments: segs } };
-        const segment = segmentAt(own, avatar, pos);
-        // 他最近一次还算数的进场（进场记录里带着怎么来的）；没带的旧记录，照"刚进场的"那一份认
+        // T166 2b：在不在场只问主件（extension/presence.mjs presenceAt，口径 B，总规则集第 3 条）。live 只剔作废的进场开的区间、起点那次作废就挪到后来那次（ASK-004）；
+        // 没区间时主件按开场开口（firstSpoke：群聊里开场前当面开过口，远程、叩门进来的不算）和单聊那一位答。
+        // 下面其余输入（进场记录、去向、开局去向、标记、人工离场、自动进离场、叩门）只说「怎么在、怎么不在」，不改在不在。
+        const spoke = (input.group ?? !input.solo) && opening.find(m => m.speaker === avatar);
+        const firstSpoke = spoke && !entries.some(e => matches(e, person) && (isRemote(e.how) || e.knock)) ? spoke : null;
+        // 单聊那一位：他名下的进场记录全是作废（dead，2a 三态读口）就不按单聊兜底算在场（同 v6.40）；查不清的照旧算。
+        // 单聊兜底只为仍有效的这次联系补资格：较新的去向已经结束它（同 v6.40）。
+        // 参数在这里按场面表口径筛，主件不看进场记录（总规则集「另起一套」那一行，含单聊作废进场）
+        const metaHere = input.arrived && beforeFloor(input.arrived.at) && matches(input.arrived, person) ? input.arrived : null;
+        const mineAll = [...entries.filter(e => matches(e, person) && Number(e.at) <= pos + 1), ...(metaHere ? [metaHere] : [])];
+        const plannedHere = planFor(input.awayPlans, person, scope);
+        const soloHere = solo?.avatar === avatar && solo.name === person.name && !(mineAll.length && mineAll.every(e => stateWith(e, entries) === 'dead'))
+            && !(plannedHere && !plannedHere.seed && Number(plannedHere.at) > Math.max(-1, ...mineAll.filter(e => stateWith(e, entries) !== 'dead').map(e => Number(e.at))));
+        const ask = at => presenceAt(input.anchors, avatar, at, { live: x => liveSegment(x, person), dates,
+            opening: firstSpoke ? new Map([[avatar, Number(firstSpoke.pos)]]) : null, solo: soloHere ? avatar : null });
+        const here = ask(pos), segment = here.segment;
+        // 他最近一次还算数的进场（进场记录里带着怎么来的）
         const mineIn = entries.filter(e => matches(e, person) && Number(e.at) <= pos + 1 && liveEntry(e)).sort((a, b) => Number(a.at) - Number(b.at)).at(-1) ?? carriedArrival(person, segment);
         const meta = input.arrived && beforeFloor(input.arrived.at) && matches(input.arrived, person) ? input.arrived : null;
         const arrived = meta && (!mineIn || (Number(meta.at) === Number(mineIn.at) && meta.fp === mineIn.fp)) ? meta : mineIn?.how ? { ...mineIn, who: mineIn.who ?? person.name } : null;
-        // 开局单里开场不在场的那份去向（opening.mjs）：名单里有他（人就在这儿）就不算
+        // 开局单里开场不在场的那份去向（opening.mjs）
         const planned = planFor(input.awayPlans, person, scope);
         const plan = planned?.seed ? (messages.some(m => m.fp === planned.fp) ? planned : null) : validAwayPlan(planned, messages, input.sourceLive, input.knockLive);
-        const leave = lastLeave(own, avatar, pos + 1);
-        const soloHere = solo?.avatar === avatar && solo.name === person.name;
-        // 单聊身份只为仍有效的这次联系补参与资格；较新的去向或离场已经结束它。
-        const soloRemote = soloHere && arrived && liveEntry(arrived)
-            && (leave == null || leave < Number(arrived.at))
-            && (!plan || (plan.at != null && Number(plan.at) < Number(arrived.at)));
-        const inGroup = !!segment || soloRemote || (!!arrived && liveEntry(arrived)
-            && (leave == null || leave < Number(arrived.at))
-            && (!plan || plan.seed || (plan.at != null && Number(plan.at) < Number(arrived.at))));
-        const remote = validRemote(arrived, messages, inGroup && (leave == null || Number(arrived?.at) > leave) && (!plan || plan.seed || Number(plan.at) < Number(arrived?.at)), input.stateNotes ?? [], roster.map(p => p.name), input.knockLive);
-        let status = 'never';
-        let since = null;
-        let way = null;
-        let place = null;
-        // 发消息、打电话来的人先认：他在群里开着口，隔离扩展照样记他"在场"，区间分不出他人在不在这儿
-        if (remote) {
-            status = 'remote';
-            since = arrived.at ?? null;
-            way = wayOf(arrived);
-            // 位置以他自己最新写的为准（章程 #4）：进场那条之后"此刻的样子"里记了他在哪，就是那儿；进场那份写的只管进场那一刻
-            place = ownSpot(person.name, Number(arrived.at)) ?? arrived.where ?? null;
-        } else if (segment) {
-            status = 'present';
-            since = segment.from;
-            place = cameraPlace;
-        } else if ((plan && !plan.seed) || leave != null) {
-            status = 'away';
-            since = leave ?? plan?.at ?? null;
-            place = (leave != null ? ownSpot(person.name, leave) : null) ?? plan?.where ?? null;
-        } else if ((soloHere && !planned && (!meta || mineIn || liveEntry(meta)) && !entries.some(e =>
-            matches(e, person) && Number(e.at) <= pos + 1 && !liveEntry(e))
-            && !(input.anchors?.[avatar]?.segments ?? []).some(x => Number(x.from) <= pos && (emptySegment(x) || !liveSegment(x, person))))) {
-            status = 'present';
-            place = cameraPlace;
-        }
-        const firstSpoke = (input.group ?? !input.solo) && opening.find(m => m.speaker === avatar);
-        if (firstSpoke && !remote && (since == null || firstSpoke.pos >= Number(since))
-            && !entries.some(e => matches(e, person) && (isRemote(e.how) || e.knock))) {
-            status = 'present'; since = firstSpoke.pos; place = cameraPlace;
-        } else if (status === 'never' && plan?.seed) {
-            status = plan.absent ? 'absent' : 'unknown'; since = plan.at; place = plan.where;
-        }
         const events = [
             ...came.filter(c => matches(c, person)).map(c => ({ ...c, kind: 'came' })),
             ...departures.filter(e => matches(e, person)).map(e => ({ ...e, kind: 'leave' })),
         ].sort((a,b) => a.at - b.at || (a.kind === 'leave' ? 1 : -1));
-        for (const e of events) {
-            if (e.kind === 'came' && status === 'present') continue;
-            if (since != null && Number(since) > e.at) continue;
-            status = e.kind === 'came' ? 'present' : (messages.some(m => m.is_user && m.pos > e.at) ? 'away' : 'absent');
-            since = e.at; way = null; place = status === 'present' ? cameraPlace : null;
-        }
-        const waiting = values(input.knocks).filter(k => matches(k, person) && !k.entered && !k.lapsed && !k.forced).at(-1);
-        if (waiting && waiting.way === '上门' && (since == null || Number(since) <= Number(waiting.at))) {
-            const state = knockState(waiting, { sourceLive: input.knockLive, messages, knocks: values(input.knocks), roster, relations: input.relations, rowAt: p => rowAt(timeline,p,fallbackRow) });
-            if (state.state === '候着' && state.message) { status = 'remote'; way = '上门'; since = waiting.at; }
-        }
-        const departure = number(since);
-        let stage = status === 'away'
-            ? awayStage(events.at(-1)?.kind === 'leave' && since === events.at(-1).at && Number(plan?.at ?? -1) <= events.at(-1).at ? null : plan, rowAt(timeline, departure ?? pos, fallbackRow), fallbackRow, departure == null ? 0 : Math.max(0, pos - departure + 1), timeline?.parts ?? PARTS)
-            : null;
         const markValue = mark => personMarkValue(mark, person, roster, input.identityChoices);
         const personMark = marks.filter(mark => markValue(mark) != null).at(-1);
-        if (personMark && (since == null || personMark.pos >= departure)) {
-            const value = markValue(personMark), marked = typeof value === 'object' ? value.status : value;
-            const statusMap = { '在场': 'present', '远程': 'remote', '外头': 'away', '不在': 'absent' };
-            if (statusMap[marked]) { status = statusMap[marked]; since = personMark.pos; way = status === 'remote' ? '消息' : null; place = status === 'present' ? cameraPlace : null; }
-        }
-        // 人工离场的来源随原楼撤销；后来正常进场/人工在场已经生效时不再拦截。
         const marked = personMark && markValue(personMark);
         const markedStatus = typeof marked === 'object' ? marked?.status : marked;
+        // 人工离场的来源随原楼撤销；后来正常进场/人工在场已经生效时不再拦截。
         const manualAt = plan?.manual === true && !plan.seed ? (plan.manualAt ?? { pos: Number(plan.at) - 1, fp: plan.fp }) : null;
         const manualSource = [
             ...(['不在', '外头'].includes(markedStatus) ? [{ pos: personMark.pos, fp: messages.find(m => m.pos === personMark.pos)?.fp }] : []),
@@ -300,14 +235,54 @@ export function boardAt(input = {}) {
         const manualAway = manualSource && !(mineIn && Number(mineIn.at) > manualSource.pos)
             && !(segment && segment.from > manualSource.pos)
             && !(['在场', '远程'].includes(markedStatus) && personMark.pos >= manualSource.pos) ? manualSource : null;
-        if (manualAway) {
-            if (!['away', 'absent'].includes(status)) {
-                status = plan || markedStatus === '外头' || messages.some(m => !m.hidden && m.is_user && m.pos > manualAway.pos) ? 'away' : 'absent';
-                since = manualAway.pos;
-            }
-            way = null; place = null;
-            stage = awayStage(plan, rowAt(timeline, since, fallbackRow), fallbackRow, Math.max(0, pos - since + 1), timeline?.parts ?? PARTS);
+        let status, since = here.since, way = null, place = null, stage = null, pending = null;
+        if (segment) {
+            // 在：远程看区间那一段的方式；没带方式的，看这一段里他最近一次仍有效的远程进场（接通以后当面碰上了就算当面，metInPerson）。他在哪照旧取这次远程进场写的
+            const remoteIn = [arrived, ...entries.filter(e => matches(e, person)).reverse()]
+                .find(e => e && Number(e.at) >= segment.from && Number(e.at) <= pos + 1 && isRemote(e.how) && liveEntry(e));
+            const opener = !segment.way ? remoteIn : null;
+            const from = opener ? Math.max(segment.from, Number(opener.at)) : segment.from;
+            // 面板在这一段里标过「在场／远程」：那是对「怎么在」的纠正（前端 boardDecision 同样把远程标记读成这一段的方式）
+            const markedWay = personMark && personMark.pos >= segment.from && ['在场', '远程'].includes(markedStatus) ? markedStatus : null;
+            const remote = markedWay === '在场' ? null : ['电话', '消息', '远程'].includes(segment.way) ? (segment.way === '电话' ? '电话' : '消息') : opener ? wayOf(opener) : markedWay ? '消息' : null;
+            const met = remote && !markedWay && metInPerson(messages.filter(m => (m.pos ?? 0) >= from), { who: person.name, userName: [...messages].reverse().find(m => m.is_user)?.name ?? null,
+                since: from, others: roster.map(p => p.name), notes: (input.stateNotes ?? []).filter(n => messages.some(m => m.pos === n.pos)) });
+            status = remote && !met ? 'remote' : 'present'; way = status === 'remote' ? remote : null;
+            if (status === 'remote') since = from;
+            place = status === 'remote' ? ownSpot(person.name, from) ?? remoteIn?.where ?? null : cameraPlace;
+        } else {
+            // 不在：去向、开局去向、离场、人工离场、面板标「不在／外头」说明「外头还是不在、去了哪、离开多久」
+            const left = here.status === 'away' ? here.since : null;
+            const leftBy = events.filter(e => e.kind === 'leave' && Number(e.at) <= pos).at(-1);
+            const markedAway = personMark && ['不在', '外头'].includes(markedStatus) && (left == null || personMark.pos >= left - 1) ? markedStatus : null;
+            // 怎么不在照旧（v6.40）：面板最后标的「不在／外头」说了算；没标的，有那份去向＝外头，人工离场后面还没有玩家开口＝不在
+            status = here.status === 'closed' && !left && !plan && !manualAway ? 'never'
+                : markedAway === '不在' ? 'absent'
+                : left != null || (plan && !plan.seed) || manualAway || markedAway ? 'away' : plan?.seed ? (plan.absent ? 'absent' : 'unknown') : 'never';
+            if (status === 'away' && !plan && !manualAway && leftBy && !messages.some(m => m.is_user && m.pos > leftBy.at) && Number(leftBy.at) >= (left ?? -1)) status = 'absent';
+            if (manualAway && !plan && !markedAway && !messages.some(m => !m.hidden && m.is_user && m.pos > manualAway.pos)) status = 'absent';
+            since = manualAway?.pos ?? left ?? plan?.at ?? null;
+            place = manualAway ? null : (left != null ? ownSpot(person.name, left) : null) ?? plan?.where ?? null;
+            if (status === 'away') stage = awayStage(leftBy && since === leftBy.at && Number(plan?.at ?? -1) <= leftBy.at ? null : plan,
+                rowAt(timeline, since ?? pos, fallbackRow), fallbackRow, since == null ? 0 : Math.max(0, pos - since + 1), timeline?.parts ?? PARTS);
         }
+        // 没卡的人（名册里的面孔）没有隔离区间可写：在不在场只能听面板标记（标「在场／远程」就在，标「不在／外头」就不在）。
+        // 这一处在扫描表登记为「另起一套」候选（批 4：面孔的在场记录）。面孔认 face: 前缀（store.memberReaderKind 同一认法），名字碰巧像图片文件名的面孔也算
+        const faceOnly = !isCard(person) || String(avatar ?? '').startsWith('face:');
+        if (faceOnly && !segment && ['在场', '远程'].includes(markedStatus)) { status = markedStatus === '远程' ? 'remote' : 'present'; since = personMark.pos; way = status === 'remote' ? '消息' : null; place = status === 'present' ? cameraPlace : null; stage = null; }
+        // 正在进场／在门口／正在离开（ASK-004、批 4·握手）：后台的意图扩展还没写进区间。只说明、给调度「能不能叫他上来」，不改在不在。
+        // 来源被撤（删楼、改稿、叩门作废）时，came/进场/叩门各自的现有核验（cameBasisLive、liveEntry、knockState）先把它剔掉，这里跟着消失。
+        const latest = events.filter(e => Number(e.at) <= pos).at(-1);
+        const waiting = values(input.knocks).filter(k => matches(k, person) && !k.entered && !k.lapsed && !k.forced).at(-1);
+        const door = waiting?.way === '上门' && (since == null || Number(since) <= Number(waiting.at))
+            && knockState(waiting, { sourceLive: input.knockLive, messages, knocks: values(input.knocks), roster, relations: input.relations, rowAt: p => rowAt(timeline,p,fallbackRow) });
+        // 区间说他在、叩门还候着：他是隔着门在（怎么在＝上门，同 v6.40）；没区间时只是「在门口」，给调度看
+        if (segment && door?.state === '候着' && door.message) { status = 'remote'; way = '上门'; since = Number(waiting.at); place = null; }
+        else if (door?.state === '候着' && door.message) pending = { kind: 'door', at: Number(waiting.at), way: '上门' };
+        else if (!segment && !manualAway && latest?.kind === 'came' && (since == null || Number(since) <= latest.at)) pending = { kind: 'enter', at: latest.at, came: true };
+        else if (!segment && !manualAway && arrived && liveEntry(arrived) && Number(arrived.at) === pos + 1
+            && (!plan || plan.seed || Number(plan.at) < Number(arrived.at))) pending = { kind: 'enter', at: Number(arrived.at), ...(isRemote(arrived.how) ? { way: wayOf(arrived) } : {}) };
+        else if (segment && latest?.kind === 'leave' && !['已落实', '已达成', '被后来取代'].includes(latest.state) && segment.from <= latest.at) pending = { kind: 'leave', at: latest.at };
         return {
             name: person.name,
             avatar: avatar ?? null,
@@ -319,7 +294,8 @@ export function boardAt(input = {}) {
             plan,
             stage,
             ...(manualAway ? { manualAway } : {}),
-            ...(!segment && events.at(-1)?.kind === 'came' && status === 'present' && since === events.at(-1).at ? { enter: { at: since } } : {}),
+            ...(pending ? { pending } : {}),
+            ...(pending?.came ? { enter: { at: pending.at } } : {}),   // 自动进场判到了：扩展照这个开区间（auto.mjs executionFor）
         };
     });
 
@@ -439,7 +415,8 @@ export function boardLoader(store, records, chatKey, { present = null, recentUse
         const through = messages.at(-1)?.pos ?? -1;
         const readKnock = store.knockLiveFor?.(chatKey, { through });
         const knockLive = readKnock == null ? null : store.deriveReader(readKnock, { through }, { cache: liveByEntry });
-        const value = boardAt({ confirmedContacts: confirmedContacts(contactStore, chatKey, messages.slice(-2), { phase: 'fact' }), messages, marks: messageMarks(messages), stateNotes, anchors, roster, relations, solo, identityChoices, group: !!chat.group_id, arrived, ...(confirmFloor == null ? {} : { confirmFloor }), arrivals, knocks, knockLive, came, departures, sourceCurrent, awayPlans, sourceLive: source => store.sourceLive?.(chatKey, source) !== false, recentUser, timeline: timeline ?? {}, homes });
+        const sourceState = store.sourceStateFor?.(chatKey, { through }) ?? null;
+        const value = boardAt({ sourceState, confirmedContacts: confirmedContacts(contactStore, chatKey, messages.slice(-2), { phase: 'fact' }), messages, marks: messageMarks(messages), stateNotes, anchors, roster, relations, solo, identityChoices, group: !!chat.group_id, arrived, ...(confirmFloor == null ? {} : { confirmFloor }), arrivals, knocks, knockLive, came, departures, sourceCurrent, awayPlans, sourceLive: source => store.sourceLive?.(chatKey, source) !== false, recentUser, timeline: timeline ?? {}, homes });
         done.set(key, value);
         return value;
     };

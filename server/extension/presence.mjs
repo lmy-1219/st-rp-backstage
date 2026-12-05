@@ -23,9 +23,80 @@ export function storyTimeAt(chat, index, back = false) {
     return null;
 }
 
-/** 原地裁剪生成用聊天。没有记录或已能看到全部时返回 null。 */
+// ---- T165：在场主件（总规则集第 3 条；口径 B，U-343、D-415）----
+// 谁在第 at 楼在不在场，只有这里作答；别处只问，口径不同就带参数。只读在场区间，不读去向计划、进场记录、面板标记、纠正账。
+// 1. 有区间的人：只认区间。封上了、中间一条都没有的空段不算；同一个起点有几段只认最后那段（删回去重来留下的）。
+//    区间列表是空的、带 rpeBoardClosed：确知缺席（'closed'）。
+// 2. 没有区间的人：一律不在场。只有两种例外，照后台场面表现行口径（core/board.mjs boardAt 的 firstSpoke、soloHere；
+//    D-415 第 4 条，12/04 主窗补核）：群聊里开场前（第一句玩家话之前）开过口的人，从他开口那一楼起在场；单聊里那一位成员。
+//    不用 residentFromStart（它从第 0 楼算、还算上开局快照里没开口的人，是 C2 口径）。
+// 3. 取消静音不算进场（照 T070）；静音只管能不能叫他发言，不进这里。
+// 4. 消息本身的可见性（rp_vis：私信、电话）由 seenAt 另答：在场也看不见别人之间的私信。
+// 参数（都在这里，不另写函数）：
+//   opening  Map(avatar → 楼号)：openingSpeakers() 算的开场前开过口的人；调用方按自己的口径再筛（场面表去掉远程、叩门进来的）
+//   solo     单聊那一位的 avatar（群聊不给）
+//   live     (segment) => segment|null：区间还算不算数、起点要不要后挪（场面表核进场来源）；默认原样
+//   remote   presentAt 里远程算不算在：true（默认，联系着就算）、false（只算当面）、'电话'（当面和电话算，消息不算；生成时看不看得见同屋的话）
+//   keepBefore 进场前多给几楼：只用于「生成时看得见哪些楼」，在 cutByPresence 里用，不算在场
+//   dates    当前每一楼的发送时间（楼号顺序）：区间按开段、封段那一楼的日期重新对上楼号（删楼、插楼之后），对不上再用记下的楼号；不给就按记下的楼号
+// 返回 { status, since, segment, source }：status 为 present（区间里，当面）、remote（区间里，segment.way 是远程/电话/消息）、
+// away（进过场、此刻不在）、never（没进过场）、closed（确知缺席）。
+const REMOTE_WAYS = ['远程', '电话', '消息'];
+// 区间楼号和眼下楼号对上（删楼、插楼之后楼号会挪）：起点按 fromDate（开段时前一楼的发送时间）、终点按 toDate（封段那一楼）找当前位置，
+// 找不到再用记下的楼号。dates：当前每一楼的发送时间。cutByPresence（生成裁剪）和 presenceSegments 共用这一份。
+const dateIndex = (dates, date) => (date ? dates.findIndex(d => d === String(date)) : -1);   // 区间日期对到眼下哪一楼；cutByPresence 同用
+function locateSegment(seg, dates) {
+    if (!Array.isArray(dates) || !dates.length) return seg;
+    const from = dateIndex(dates, seg.fromDate), to = seg.to == null ? -1 : dateIndex(dates, seg.toDate);
+    if (from < 0 && to < 0) return seg;
+    const start = from >= 0 ? from + 1 : seg.from;
+    const end = seg.to == null ? null : to >= 0 ? to + 1 : seg.to;
+    return start === seg.from && end === seg.to ? seg : { ...seg, from: start, to: end == null ? null : Math.max(start, end) };
+}
+export function presenceSegments(rec, avatar, { opening = null, solo = null, live = s => s, dates = null } = {}) {
+    const list = Array.isArray(rec?.segments) ? rec.segments : [];
+    const raw = list.filter(s => Number.isInteger(s?.from) && s.from >= 0 && (s.to == null || Number.isInteger(s.to) && s.to >= s.from));
+    if (raw.length !== list.length) return { segments: [], source: 'invalid' };   // 区间格式坏了：拿不准，按确知缺席
+    const kept = raw.filter((s, i) => raw.findLastIndex(x => x.from === s.from) === i && !(s.to != null && s.to <= s.from));
+    if (kept.length) return { segments: kept.map(s => locateSegment(s, dates)).map(live).filter(Boolean), source: 'segments' };
+    if (!raw.length && rec && Array.isArray(rec.segments) && rec.rpeBoardClosed) return { segments: [], source: 'closed' };
+    // 有过区间记录（哪怕只剩空段：拉进来又移出＝没进过场，T070）的人不走单聊、开场兜底；从来没有区间记录的才走
+    if (raw.length) return { segments: [], source: 'empty' };
+    if (avatar != null && solo === avatar) return { segments: [{ from: 0, fromDate: '', to: null, toDate: '' }], source: 'solo' };
+    const first = opening?.get?.(avatar);
+    if (Number.isInteger(first)) return { segments: [{ from: first, fromDate: '', to: null, toDate: '' }], source: 'opening' };
+    return { segments: [], source: 'none' };
+}
+export function presenceAt(anchors, avatar, at, opts = {}) {
+    const { segments, source } = presenceSegments(anchors?.[avatar], avatar, opts);
+    if (source === 'closed' || source === 'invalid') return { status: 'closed', since: null, segment: null };
+    const segment = segments.filter(s => s.from <= at && (s.to == null || at < s.to)).at(-1) ?? null;
+    if (segment) return { status: REMOTE_WAYS.includes(segment.way) ? 'remote' : 'present', since: segment.from, segment };
+    const left = segments.filter(s => s.to != null && s.to <= at).at(-1);
+    return { status: left ? 'away' : 'never', since: left ? left.to : null, segment: null };
+}
+export const presentAt = (anchors, avatar, at, opts = {}) => {
+    const { status, segment } = presenceAt(anchors, avatar, at, opts), remote = opts.remote ?? true;
+    return status === 'present' || status === 'remote' && (remote === true || remote === segment.way);
+};
+// 开场前开过口的人：第一句玩家话之前、没隐藏、不是私信电话的那几楼，每人取最早一楼。speaker(m, i) 返回 avatar（取不到返回 null）
+export function openingSpeakers(messages, speaker) {
+    const out = new Map(), list = messages ?? [];
+    for (let i = 0; i < list.length; i++) {
+        const m = list[i];
+        if (!m || m.is_user) break;
+        if (m.is_system || m.hidden || m.extra?.rp_vis) continue;
+        const av = speaker(m, i);
+        if (av && !out.has(av)) out.set(av, i);
+    }
+    return out;
+}
+
+/** 原地裁剪生成用聊天。已能看到全部时返回 null。
+ * 在不在场问主件：presence 是 presenceAt 的参数（opening、solo），avatar 是这张卡。给了 presence（本窗已接入）时，
+ * 没有区间又不是开场开过口、单聊那位的＝不在场，什么都看不见。不给 presence（没接入的窗，系统不管，N-40）时没记录就原样不动。 */
 export function cutByPresence(chat, rec, { full = [], dateOf = m => String(m?.send_date ?? ''), storyTimeAt: timeAt = () => null,
-    protectedView = null } = {}) {
+    protectedView = null, avatar = null, presence = null } = {}) {
     if (protectedView) {
         const { visible, privateTo, through, ceiling, thirdParty, origins } = protectedView;
         const byRow = new Map(full.flatMap((row, pos) => row.is_system ? [] : [[row, pos]]));
@@ -59,8 +130,10 @@ export function cutByPresence(chat, rec, { full = [], dateOf = m => String(m?.se
         chat.splice(0, chat.length, ...(!thirdParty && rows.length < original.length ? [note(DEFAULT_BRIEF)] : []), ...rows);
         return;
     }
-    // T158：明确空段（rpeBoardClosed）＝确知他一直缺席，按缺席裁；没有记录、或空列表没有这个标记＝没资料，照旧全看得见
-    if (!rec?.segments?.length && !(rec && Array.isArray(rec.segments) && rec.rpeBoardClosed)) return null;
+    // T165：在不在场问主件。空段带 rpeBoardClosed＝确知缺席；接入的窗里，没有区间又不是开场开过口、单聊那位的＝不在场
+    if (!presence && !rec?.segments?.length && !(rec && Array.isArray(rec.segments) && rec.rpeBoardClosed)) return null;
+    const view = presenceSegments(rec, avatar, presence ?? {});
+    rec = { ...(rec ?? {}), segments: view.source === 'segments' ? rec.segments : view.segments };
     const before = chat.length;
     const brief = () => String(rec.brief || '').trim() || DEFAULT_BRIEF;
     const closed = () => {
@@ -76,10 +149,8 @@ export function cutByPresence(chat, rec, { full = [], dateOf = m => String(m?.se
             return n;
         };
         const locate = (index, date) => {
-            if (date) {
-                const at = chat.findIndex(m => dateOf(m) === date);
-                if (at >= 0) return { at, byDate: true };
-            }
+            const at = dateIndex(chat.map(dateOf), date);
+            if (at >= 0) return { at, byDate: true };
             if (Number.isInteger(index) && index >= 0) return { at: Math.min(index, chat.length), byDate: false };
             return { at: -1, byDate: false };
         };
