@@ -20,6 +20,7 @@ import { scaleOf } from './timescale.mjs';
 import { normalizeRelations, personOf } from './relations.mjs';
 import { setupKeyFor, setupKeyOfChat } from './setup-key.mjs';
 import { activeRoster } from '../extension/sync.mjs';
+import { sameText, messageIn } from '../extension/source-valid.mjs';
 
 const arr = value => Array.isArray(value) ? value : value && typeof value === 'object' ? Object.values(value) : [];
 const num = value => Number.isFinite(Number(value)) ? Number(value) : null;
@@ -195,7 +196,7 @@ function contactItems(contacts, messages, { anchors = null, arrivals = [], knock
     const out = [];
     for (const c of arr(contacts)) {
         // 用掉那一下挂在哪条上（landing.contactUsed）：那条删了、进场后他那条回复没了，这条联系回来
-        if (!c || contactUsed(c, messages, arrivals, { anchors, knockLive, confirmFloor }) || !c.fp || !messages.some(m => m.fp === c.fp)) continue;
+        if (!c || contactUsed(c, messages, arrivals, { anchors, knockLive, confirmFloor }) || !c.fp || !messages.some(m => sameText(m.fp, c.fp))) continue;
         const way = c.way;
         if (!['消息', '电话', '上门'].includes(way) || !c.who) continue;
         out.push(base({ id: `contact:${c.who}:${c.fp}`, kind: '联系', text: c.text, who: [c.who], owner: c.who,
@@ -230,7 +231,7 @@ export function pendingFor(store, records, chatKey, { anchor = null, present = [
     const menu = store.menuOf(chatKey);
     const messages = anchor ? (() => {
         const m = /^(\d+):(.+)$/.exec(String(anchor));
-        return m && all[Number(m[1]) - 1]?.fp === m[2] ? all.slice(0, Number(m[1])) : all;
+        return m && messageIn(all, { pos: Number(m[1]) - 1, fp: m[2] }) ? all.slice(0, Number(m[1])) : all;
     })() : all;
     const visible = records.visible(chatKey, { through: anchor ? messages.at(-1)?.pos ?? -1 : null });
     const meta = {

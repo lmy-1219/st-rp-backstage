@@ -49,15 +49,17 @@ export function dumpWindow(store, chatKey, { records = null, situation = null } 
     // 规划用"第几份"代替自增编号（按本窗看得见的、锚点位置排）
     const planRows = (() => {
         const keys = h.keys, rows = all(`select * from plans where chat_key in (${keys.map(() => '?').join(', ')}) and status != 'withdrawn' order by id`, ...keys)
-            .filter(p => h.sees(p.chat_key, p.anchor_pos, p.anchor_fp))
-            .filter(p => (b => !b || h.sees(p.chat_key, b.pos, b.fp))(json(store.getMeta(`plan_basis:${p.id}`))))
+            // 规划挂楼（T168，状态登记表）：同 store.planSeen，按编号、改稿左滑不撤
+            .filter(p => h.sees(p.chat_key, p.anchor_pos, p.anchor_fp, p.anchor_sid, 'floor'))
+            .filter(p => (b => !b || h.sees(p.chat_key, b.pos, b.fp, b.sid, 'floor'))(json(store.getMeta(`plan_basis:${p.id}`))))
             .sort((a, b) => (a.anchor_pos ?? -1) - (b.anchor_pos ?? -1) || a.id - b.id);
         return rows;
     })();
     const planNo = new Map(planRows.map((p, i) => [p.id, `plan${i + 1}`]));
     const menuItems = store.menuOf(chatKey, { all: true });
     const itemLabel = new Map(menuItems.map(m => [m.id, `${planNo.get(m.plan_id) ?? '?'}|${m.who}|${m.title}`]));
-    const logRows = all(`select * from menu_log where chat_key in (${h.keys.map(() => '?').join(', ')}) order by id`, ...h.keys).filter(r => h.sees(r.chat_key, r.pos, r.fp));
+    // 口袋日志挂楼（T168，同 store.baseLive）
+    const logRows = all(`select * from menu_log where chat_key in (${h.keys.map(() => '?').join(', ')}) order by id`, ...h.keys).filter(r => h.sees(r.chat_key, r.pos, r.fp, r.sid, 'floor'));
     const logLabel = new Map(logRows.map(r => [r.id, `${itemLabel.get(r.item_id) ?? '?'}|${r.status}|${r.pos}`]));
     const absRows = store.absences(chatKey);
     const absLabel = new Map(absRows.map(a => [a.id, a.from_fp]));
@@ -111,7 +113,7 @@ export function dumpWindow(store, chatKey, { records = null, situation = null } 
     // 楼号取 pos，没有 pos 的取 at（settled_contact 这类 at＝楼号）；arrived 的 at 是进场后的下一楼，另按 at-1
     const posOf = (e, shift = 0) => Number.isInteger(e?.pos) ? e.pos : Number.isInteger(e?.at) ? e.at - shift : null;
     const deadAt = (e, shift = 0) => e && typeof e === 'object' && !Array.isArray(e) && posOf(e, shift) != null && typeof e.fp === 'string' && posOf(e, shift) >= 0
-        && !(msgs[posOf(e, shift)] && (msgs[posOf(e, shift)].fp === e.fp || store.sameMessage(msgs[posOf(e, shift)].fp, e.fp)));
+        && !(msgs[posOf(e, shift)] && h.sees(chatKey, posOf(e, shift), e.fp, e.sid));   // 旧记录问主件（楼号加指纹、改稿链）
     const liveValue = (v, shift = 0) => {
         if (Array.isArray(v)) { const r = v.filter(e => !deadAt(e, shift)); return r.length ? r : null; }
         if (!v || typeof v !== 'object') return v;
@@ -136,7 +138,7 @@ export function dumpWindow(store, chatKey, { records = null, situation = null } 
                 const own = origin === chatKey;
                 const raw = json(own ? store.getMeta(`arrivals:${origin}`) : store.getRawMeta(`arrivals:${origin}`));
                 if (!Array.isArray(raw)) continue;
-                for (const e of raw) if (h.sees(origin, Number(e.at) - 1, e.fp)) list.push(e);
+                for (const e of raw) if (h.sees(origin, Number(e.at) - 1, e.fp, e.sid, 'version')) list.push(e);
             }
             const live = list.length ? list : null;
             return live == null ? out : { '-': live };

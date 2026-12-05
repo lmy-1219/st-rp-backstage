@@ -3,6 +3,7 @@
 // 跟着消息走：分支切在确认楼之后带着它，切在之前就没有。退回标记写在聊天元数据（rpeConfirmReverted）。
 import { derivePresence, eventId, rowsFromChat } from './presence-events.mjs';
 import { isCamera, speakerOf, inUse } from './sync.mjs';
+import { sameText } from './source-valid.mjs';
 
 const object = value => value != null && typeof value === 'object' && !Array.isArray(value);
 const nonempty = value => typeof value === 'string' && value.trim() !== '';
@@ -46,11 +47,11 @@ export function confirmedFloor(chat, { metadata = {}, generating = null, fallbac
     const { at, row, record } = found.at(-1);
     if (!validRecord(record)) return result(at, 'stale', 'record-invalid');
     const { carrier, opKey } = record, reverted = metadata?.rpeConfirmReverted;
-    if (object(reverted) && reverted.opKey === opKey && reverted.at === at && reverted.fp === carrier.fp)
+    if (object(reverted) && reverted.opKey === opKey && reverted.at === at && sameText(reverted.fp, carrier.fp))
         return result(at, 'reverted', 'reverted', opKey);
     if (row.hidden || row.is_system) return result(at, 'stale', 'carrier-hidden', opKey);
     if (row.revisionPending || row.swipe_id !== carrier.sw) return result(at, 'stale', 'carrier-swiped', opKey);
-    if (row.fp !== carrier.fp) return result(at, 'stale', 'carrier-edited', opKey);
+    if (!sameText(row.fp, carrier.fp)) return result(at, 'stale', 'carrier-edited', opKey);
     if (row.extra?.rpeSourceId !== carrier.sid || rows.filter(other => other?.extra?.rpeSourceId === carrier.sid).length !== 1)
         return result(at, 'stale', 'carrier-ambiguous', opKey);
     return result(at, 'active', 'confirmed', opKey);
@@ -167,7 +168,7 @@ export function writeConfirm({ chat, metadata, roster, generating = null, chatKe
     }
 
     const sources = idsOf(chat, 'rpeSourceId');
-    if (!sources || !idsOf(chat, 'rpeMessageId')) return reject('instance-id-conflict');
+    if (!sources) return reject('instance-id-conflict');
     const existing = extra?.rpeSourceId ?? message.rpeSourceId, key = opKey(), sid = existing ?? newId();
     if (!nonempty(key) || !nonempty(sid) || existing == null && sources.has(sid)) return reject('instance-id-conflict');
 
@@ -232,7 +233,7 @@ export function writeManual({ chat, metadata = {}, roster, generating = null, ch
     if (matches > 1) return reject('avatar-ambiguous');
 
     const sources = idsOf(chat, 'rpeSourceId');
-    if (!sources || !idsOf(chat, 'rpeMessageId')) return reject('instance-id-conflict');
+    if (!sources) return reject('instance-id-conflict');
     const existing = extra?.rpeSourceId ?? message.rpeSourceId, key = opKey(), sid = existing ?? newId();
     if (!nonempty(key) || !nonempty(sid) || existing == null && sources.has(sid)) return reject('instance-id-conflict');
     if (extra && Object.hasOwn(extra, 'rpePresence') && !Array.isArray(extra.rpePresence)) return reject('event-slot-invalid');

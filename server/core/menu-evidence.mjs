@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { messageIn, sameSource, sameText } from '../extension/source-valid.mjs';
 
 // 只约定证据，不读库、不写状态。提取负责目标与正文的语义对应；读口核来源、范围和冲突。
 export const MENU_EVIDENCE_PROTOCOL = 1;
@@ -16,7 +17,7 @@ export const menuRecordVersion = r => hash([r.id, r.pos, r.fp, r.raw_text ?? r.t
     r.holder, r.holder_name, r.audience ?? [], r.quotes ?? [], r.idea_ref ?? null, r.outcome ?? null,
     r.matter ?? null, r.life ?? null, r.known ?? []]);
 const anchorLive = (at, messages) => at && (at.pos === -1 ? at.fp == null
-    : Number.isInteger(at.pos) && !!at.fp && messages.some(m => m.pos === at.pos && m.fp === at.fp));
+    : Number.isInteger(at.pos) && !!at.fp && !!messageIn(messages, at));
 
 // 输入须已按业务来源（剧情日等）过滤；这里再核当前正文分支、截止和显式替代关系。
 export function currentMenuRecords({ visible = [], messages = [], links = [], through = Infinity } = {}) {
@@ -33,8 +34,10 @@ export const actualMenuRecord = r => !r.guess && !r.fabricated && !r.unfinished 
 // 标签不是已核验的正证明，菜单完成仍须由下面的证据口现读。
 export const menuMatterNeedsResult = r => !!r.matter && !r.promise && r.matter.evidence?.boundary !== '收尾';
 export function quotedMenuRecord(r, messages = []) {
+    // 引文是那一版原字里的（挂版原字，主件 text）
+    const at = messageIn(messages, r);
     return actualMenuRecord(r) && Array.isArray(r.quotes) && r.quotes.length > 0 && r.quotes.every(q =>
-        typeof q === 'string' && q.trim() && messages.some(m => m.pos === r.pos && m.fp === r.fp && String(m.text ?? '').includes(q)));
+        typeof q === 'string' && q.trim() && !!at && String(at.text ?? '').includes(q));
 }
 const sameAudience = (a, b) => Array.isArray(a) && Array.isArray(b)
     && JSON.stringify([...new Set(a)].sort()) === JSON.stringify([...new Set(b)].sort());
@@ -47,10 +50,11 @@ export function shownMenuProofLive(m, step, p, messages = []) {
     return !!m && p?.protocol === MENU_EVIDENCE_PROTOCOL && p.menu === m.id
         && p.version === menuEvidenceVersion(m) && p.boundary === '露面' && step.status === 'shown'
         && anchorLive(p.evidence, messages) && p.evidence.pos >= 0
-        && step.pos === p.evidence.pos && step.fp === p.evidence.fp && anchorLive(source, messages)
-        && p.source?.pos === source.pos && (!m.showCondition || p.source.fp === source.fp)
+        // 露面那一步和证明说的是同一楼同一版的字；带露面条件的件，来源也要是那一版的字（主件 sameSource／sameFloor）
+        && sameSource(step, p.evidence) && anchorLive(source, messages)
+        && p.source?.pos === source.pos && (!m.showCondition || sameText(p.source.fp, source.fp))
         && p.evidence.pos > source.pos && typeof p.quote === 'string' && !!p.quote.trim()
-        && messages.some(r => r.pos === p.evidence.pos && r.fp === p.evidence.fp && String(r.text ?? '').includes(p.quote));
+        && String(messageIn(messages, p.evidence)?.text ?? '').includes(p.quote);
 }
 
 // matter.evidence 与承载它的实际记录不可拆开借人/借受众；menu 单独只是关联，不是证明。
@@ -59,7 +63,7 @@ export function boundaryRelation(r, m, boundary, messages = []) {
     return !!p && targetRecord(r, m) && p.protocol === MENU_EVIDENCE_PROTOCOL && p.menu === m.id
         && p.version === menuEvidenceVersion(m) && p.boundary === boundary
         && ['发生', '实现', '撤销'].includes(p.relation)
-        && p.source?.pos === r.pos && p.source?.fp === r.fp && anchorLive(source, messages)
+        && sameSource(p.source, r) && anchorLive(source, messages)
         && r.pos > source.pos && r.holder_name === m.who && p.holder === r.holder
         && sameAudience(p.audience, r.audience) && quotedMenuRecord(r, messages);
 }

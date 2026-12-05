@@ -1,5 +1,6 @@
 import { timeTag } from './timeline.mjs';
 import { personWord, renderPronouns } from './pronoun.mjs';
+import { messageIn } from '../extension/source-valid.mjs';
 // 时间结算只理材料和结果；落账由 main 挂到消息指纹上。
 export const SETTLE_SYSTEM = [
     '一部长篇角色扮演里，有个有卡的人在外头，过了一段时间（几个时段或几天）。你替后台做一次时间结算，记下〔当事人〕这段时间办到哪儿了，给〔当事人〕自己心里有数。',
@@ -28,7 +29,7 @@ export function settlementTimes(tl, { departure = null, previous = null } = {}) 
 // 门上长期没人时的兜底（T149b）：玩家每说一句算一轮，从头一回看到"门上没人到时候"那条起数；
 // 有人到点（门上有到时候的、有候着的叩门）就清零；数够 turns 轮就该跑一次。上一回兜底挂在哪条上（runs），那条删了冷却跟着撤。
 // turns、cooldown 由调用方从配置给（core/config.mjs auto.fallbackTurns／fallbackCooldown）；没给就不跑
-const liveMark = (mark, messages) => !!mark && messages.some(m => m.pos === mark.pos && m.fp === mark.fp);
+const liveMark = (mark, messages) => !!mark && !!messageIn(messages, mark);   // 结算标记挂版原字（主件 text）
 const userSince = (messages, pos, inclusive) => messages.filter(m => m.is_user && (inclusive ? m.pos >= pos : m.pos > pos)).length;
 export function fallbackStep(prev = {}, { messages = [], ready = false, turns = null } = {}) {
     const n = Number(turns) > 0 ? Number(turns) : Infinity;

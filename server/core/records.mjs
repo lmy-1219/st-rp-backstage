@@ -1,4 +1,5 @@
 import { freshChain } from './store.mjs';
+import { sameText } from '../extension/source-valid.mjs';
 import { isPrivate, visibilityTag, visOf, visibleTo } from './visibility.mjs';
 import { isSelfLabel } from '../extension/sync.mjs';
 import { parseOutput } from './extract.mjs';
@@ -95,7 +96,8 @@ export function legacyMenuCopies(db, chatKey) {
         menus = new Map(q('select id, who, title, surface, respond, know from menu where chat_key = ?').all(chatKey).map(m => [m.id, m]));
         logs = q("select item_id, fp from menu_log where chat_key = ? and status in ('shown', 'used')").all(chatKey);
     } catch { return new Set(); }
-    const shownAt = (id, fp) => logs.some(l => l.item_id === id && l.fp === fp);
+    // 只问「同样的字」（主件 sameText）：程序记的那条和露面那一步是同一条字，不认楼
+    const shownAt = (id, fp) => logs.some(l => l.item_id === id && sameText(l.fp, fp));
     const out = new Set();
     for (const r of rows) {
         let matter = null; try { matter = r.matter ? JSON.parse(r.matter) : null; } catch { continue; }
@@ -173,7 +175,7 @@ export function recordAudienceFor(db, chatKey) {
         if (r.job_id == null || r.source_basis) return audience;
         if (r.source_unknown) return [r.holder_name].filter(Boolean);
         const message = privateAt.get(r.pos);
-        if (message?.fp !== r.fp) return audience.filter(n => n === r.holder_name || presentThen(n, r.pos));
+        if (!sameText(message?.fp, r.fp)) return audience.filter(n => n === r.holder_name || presentThen(n, r.pos));
         const known = typeof r.known === 'string' ? JSON.parse(r.known) : r.known;
         const proof = known?.find(entry => Array.isArray(entry?.bystanders));
         const channel = visOf(message);
@@ -359,7 +361,7 @@ export function openRecords(db) {
             const marks = olds.map(() => '?').join(', ');
             const before = q(`select id, type, text, promise from records where story_id = ? and status = 'ok' and fp in (${marks})`).all(storyId, ...olds);
             if (!before.length) continue;
-            const mine = fresh.filter(r => r.fp === fp);
+            const mine = fresh.filter(r => sameText(r.fp, fp));
             const kept = new Set();
             for (const o of before) {
                 // 说法换了一点的也算还在（0.3）；接了结、规划要更像才接（0.4）
@@ -379,7 +381,7 @@ export function openRecords(db) {
             const later = pos == null ? [] : visible(chatKey).filter(r => r.pos > pos && gone.some(g => similar(g.text, r.text) >= 0.3)).slice(0, 8);
             let list = [];
             try { list = JSON.parse(q('select value from meta where key = ?').get(`edit_report:${chatKey}`)?.value ?? '[]'); } catch {}
-            list = [...list.filter(x => x.fp !== fp), { pos, fp, at: now(), gone: gone.map(g => g.text).slice(0, 8), later: later.map(r => ({ id: r.id, pos: r.pos, text: r.text })) }].slice(-10);
+            list = [...list.filter(x => !sameText(x.fp, fp)), { pos, fp, at: now(), gone: gone.map(g => g.text).slice(0, 8), later: later.map(r => ({ id: r.id, pos: r.pos, text: r.text })) }].slice(-10);
             q('insert or replace into meta(key, value) values (?, ?)').run(`edit_report:${chatKey}`, JSON.stringify(list));
             // 面板弹一句（扩展按 id 只弹一次）；细的在"跟后台说话"里看得到，要跟着改就在那儿说
             const clip = t => (String(t).length > 30 ? `${String(t).slice(0, 30)}…` : String(t));
@@ -539,7 +541,7 @@ export function openRecords(db) {
             const existing = q('select id, fp, type, text, keys, wide, promise, created_at, status, reason, source_instance from records where job_id = ?').all(jobId);
             const claim = r => {
                 const i = existing.findIndex(e => {
-                    if (e.fp !== r.fp || e.type !== r.type || e.text !== r.text) return false;
+                    if (!sameText(e.fp, r.fp) || e.type !== r.type || e.text !== r.text) return false;
                     if (!e.source_instance || !r.sourceInstance) return true;
                     const old = JSON.parse(e.source_instance), next = r.sourceInstance;
                     return old.sentAt === next.sentAt && old.sw === next.sw && old.revision === next.revision;

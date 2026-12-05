@@ -11,6 +11,7 @@
 import { entryOf, ttlOf, SCENE_TTL, nearPlace } from './planner.mjs';
 import { datedEvent, mainEvent } from './eventlead.mjs';
 import { scaleOf, DAY } from './timescale.mjs';
+import { messageIn } from '../extension/source-valid.mjs';
 
 export const SKIP_WINDOW = 12;     // 跨天那条离最新一条超过这么多条就不认了（头一回启用时不补认早先的跨天）
 export const SKIP_RUNS = 3;        // 局势补跑至多几次
@@ -47,7 +48,7 @@ export function findSkip({ messages = [], timeRecs = [], marks = [], dayOf = nul
 
 // 记下的几段里还作数的（挂的那条还在）
 export function liveSkips(list, messages = [], dayOf = null) {
-    return (Array.isArray(list) ? list : []).filter(s => s && messages.some(m => m.pos === s.pos && m.fp === s.fp)
+    return (Array.isArray(list) ? list : []).filter(s => s && !!messageIn(messages, s)
         && (!dayOf || (dayOf(s.fromPos) === s.fromDay && dayOf(s.crossPos) === s.toDay && s.span === s.toDay - s.fromDay)));
 }
 
@@ -145,7 +146,7 @@ export function skipPromptLines(run, { principal = null } = {}) {
 export function firstAfterSkip(skip, upto = []) {
     if (!skip || !upto.length) return false;
     const at = upto.at(-1).pos;
-    const seen = skip.seen && upto.some(m => m.pos === skip.seen.pos && m.fp === skip.seen.fp) ? skip.seen.pos : skip.pos;
+    const seen = skip.seen && messageIn(upto, skip.seen) ? skip.seen.pos : skip.pos;
     if (at < skip.pos || at - skip.pos > SKIP_WINDOW * 2) return false;
     return !upto.some(m => !m.is_user && m.pos > seen && m.pos <= at);
 }

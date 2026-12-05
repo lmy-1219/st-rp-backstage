@@ -11,7 +11,7 @@ export { RELEASE_REPOSITORY, isReleaseOrigin } from './install.mjs';
 
 // 装进 ST 的文件：扩展、转发插件（插件的 config.json 是每个 ST 自己的，不在这里）
 export const INSTALL = [
-    { from: 'extension', to: ['data', 'default-user', 'extensions', 'rp-emergence'], files: ['manifest.json', 'index.js', 'sync.mjs', 'lifecycle.mjs', 'presence.mjs', 'presence-events.mjs', 'presence-import.mjs', 'presence-write.mjs', 'presence-confirm.mjs'] },
+    { from: 'extension', to: ['data', 'default-user', 'extensions', 'rp-emergence'], files: ['manifest.json', 'index.js', 'sync.mjs', 'lifecycle.mjs', 'presence.mjs', 'presence-events.mjs', 'presence-import.mjs', 'presence-write.mjs', 'presence-confirm.mjs', 'source-valid.mjs'] },
     { from: 'plugin', to: ['plugins', 'rp-emergence'], files: ['index.js', 'package.json'] },
 ];
 

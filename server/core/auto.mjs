@@ -30,6 +30,7 @@ import { resolveIdentity, sameIdentity, messageIsPerson } from './cast.mjs';
 import { isPrivate } from './visibility.mjs';
 import { setupKeyFor, setupKeyOfChat } from './setup-key.mjs';
 import { activeRoster, isCard } from '../extension/sync.mjs';
+import { messageIn, sameSource, sameText, sameFloor } from '../extension/source-valid.mjs';
 
 export const KNOCKS = chatKey => `knocks:${chatKey}`;
 export const PENDING = chatKey => `knock_pending:${chatKey}`;
@@ -197,7 +198,7 @@ export function executionResult(store, chatKey, receipt, { records = null, confi
         const input=factInput(store,chatKey),messages=Array.isArray(receipt.sequence)?receipt.sequence:input.messages;
         const facts={...input,messages};
         return {ok:true,preparationLive:factCurrent(preparation,facts)&&cameBasisLive(preparation,live(messages)),
-            ownReplies:(receipt.ownReplies??[]).filter(m=>messages.some(s=>!s.hidden&&s.pos===m.pos&&s.fp===m.fp)
+            ownReplies:(receipt.ownReplies??[]).filter(m=>!messageIn(messages,m)?.hidden&&!!messageIn(messages,m)
                 &&inPersonEvidence(m, m.text, { who: input.roster.find(p=>p.avatar===preparation.avatar)?.name, roster: input.roster })).map(m=>({pos:m.pos,fp:m.fp})),
             laterCame:activeCame(store,chatKey,live(messages)).filter(c=>c.avatar===preparation.avatar
                 &&factCurrent(c,facts)&&cameBasisLive(c,live(messages))).map(c=>({pos:c.at,fp:c.fp}))};
@@ -215,9 +216,9 @@ export function executionResult(store, chatKey, receipt, { records = null, confi
     const proof = e.reply ?? (receipt.result === 'delivered' ? receipt.reply : null);
     const landed = !e.arrivalId && !e.handoff ? messages.find(m => m.pos > e.through && !m.is_user && String(m.text ?? '').trim() && (e.avatar ? m.speaker === e.avatar : m.name === '旁白'))
         : proof && messageBasis(proof, sourceIndex({ messages })).state === 'live'
-        ? messages.find(m => m.pos === proof.pos && m.fp === proof.fp && m.pos === e.through + 1 && !m.is_user
+        ? [messageIn(messages, proof)].find(m => m && m.pos === e.through + 1 && !m.is_user
             && String(m.text ?? '').trim() && (e.avatar ? m.speaker === e.avatar : m.name === '旁白')) : null;
-    const sameSource=executionSourceMatches(e,store.currentMessages(chatKey));
+    const sourceMatches=executionSourceMatches(e,store.currentMessages(chatKey));
     if (receipt.result === 'new_attempt') {
         store.db.exec('savepoint auto_attempt');
         try {
@@ -228,13 +229,13 @@ export function executionResult(store, chatKey, receipt, { records = null, confi
             if (!started || receipt.previous?.id !== e.id || receipt.previous.hostEnded !== true
                 || !['unconfirmed','cancelled','error','delivered'].includes(e.state))
                 return reject('尚无旧生成已结束的凭据','host_not_ended');
-            if (!e.source?.startsWith('v2:') || !sameSource || store.currentMessages(chatKey).at(-1)?.pos !== e.through
+            if (!e.source?.startsWith('v2:') || !sourceMatches || store.currentMessages(chatKey).at(-1)?.pos !== e.through
                 || !currentSource(store,chatKey,e,false)) return reject('来源版本已失效','source_prefix_changed');
             const { cleanup, error, ...pending } = (e.kind === 'knock' && pendingKnock({ ...store, setMeta: null, logEvent: null },chatKey)) || {};
             const handoff = (e.handoff || e.kind === 'knock') && narratorHandoff(store,chatKey);
             if ((e.handoff || handoff) && !sameHandoff(e.handoff,handoff) || pending.avatar && (e.handoff || pending.handoff)
                 && !sameHandoff(e.handoff,pending.handoff)) return reject('原旁白交接已撤回或换稿','handoff_changed');
-            if (e.kind === 'knock' && (pending.avatar !== e.avatar || pending.at !== e.through + 1 || pending.fp !== e.preparation?.fp
+            if (e.kind === 'knock' && (pending.avatar !== e.avatar || !sameSource({ pos: pending.at - 1, fp: pending.fp }, { pos: e.through, fp: e.preparation?.fp })
                 || pending.execution !== e.id || config?.auto?.enabled === false || config?.auto?.knock === false))
                 return reject('当前叩门占位已失效，请重新排队','eligibility_changed');
             const current = executionBasis(store,chatKey,e);
@@ -258,7 +259,7 @@ export function executionResult(store, chatKey, receipt, { records = null, confi
         write(store,`auto_execution:${chatKey}`,all);
         const pending=pendingKnock(store,chatKey);
         if(pending?.avatar===e.avatar&&pending.at===e.through+1
-            &&(pending.execution===e.id||!pending.execution&&pending.fp===e.preparation?.fp)){
+            &&(pending.execution===e.id||!pending.execution&&sameText(pending.fp,e.preparation?.fp))){
             write(store,PENDING(chatKey),null);
             dropKnockArrival(store,chatKey,pending);
         }
@@ -268,7 +269,7 @@ export function executionResult(store, chatKey, receipt, { records = null, confi
         if(receipt.result==='retry')retireKnock();
         return failure;
     };
-    if(!sameSource){
+    if(!sourceMatches){
         const failure=reject('来源版本已失效','source_prefix_changed');
         if(receipt.result==='retry')retireKnock();
         return failure;
@@ -324,7 +325,7 @@ export function executionResult(store, chatKey, receipt, { records = null, confi
         if (pending && pending.avatar === e.avatar && pending.at === e.through + 1) {
             write(store,PENDING(chatKey),{...pending,error:e.reason||'生成未确认，请核对消息',execution:e.id});
             if (e.state !== 'unconfirmed') {
-                const arrivals=readRaw(store,`arrivals:${chatKey}`,[]).filter(a=>a.knock&&a.avatar===e.avatar&&a.at===pending.at&&a.fp===pending.fp);
+                const arrivals=readRaw(store,`arrivals:${chatKey}`,[]).filter(a=>a.knock&&a.avatar===e.avatar&&sameSource({pos:a.at,fp:a.fp},{pos:pending.at,fp:pending.fp}));
                 const arrived=read(store,`arrived:${chatKey}`,null);
                 dropKnockArrival(store,chatKey,pending);
                 if(arrivals.length){
@@ -355,11 +356,11 @@ function playerRequestFor(store, chatKey, person, { through = Infinity } = {}) {
         if (!proof || !sameIdentity(proof, person, roster)) return false;
         const message = messages.find(m => m.pos === proof.at);
         if (!message) return false;
-        if (proof.type === 'message') return !!proof.fp && message.fp === proof.fp && !message.hidden
+        if (proof.type === 'message') return sameText(message.fp, proof.fp) && !message.hidden
             && (proof.sw == null || proof.sw === message.sw) && (proof.sentAt == null || proof.sentAt === message.sent_at) && called(message)?.contactVersion === proof.contactVersion && called(message)?.way === proof.way;
         if (proof.type !== 'button') return false;
         // 无指纹不能证明请求未改稿，不单独豁免依附者；需当前点名或重新点按钮。
-        return !!proof.fp && message.fp === proof.fp;
+        return sameText(message.fp, proof.fp);
     };
     // 本次请求已撤回就作废，不用别的当前请求替换这次证据。
     if (person.playerRequest) return valid(person.playerRequest) ? person.playerRequest : null;
@@ -378,7 +379,7 @@ export function unrequestedFollower(store, chatKey, person, { through = Infinity
     if (person.source?.type === 'named') return false;
     return !playerRequestFor(store, chatKey, person, { through });
 }
-const sameHandoff = (a, b) => !!a && !!b && !b.reason && a.avatar === b.avatar && a.pos === b.pos && a.fp === b.fp && a.revision === b.revision && a.way === b.way;
+const sameHandoff = (a, b) => !!a && !!b && !b.reason && a.avatar === b.avatar && sameSource(a, b) && a.revision === b.revision && a.way === b.way;
 export const pendingKnock = (store, chatKey) => {
     const k=read(store,PENDING(chatKey),null);
     const handoff = narratorHandoff(store, chatKey);
@@ -394,7 +395,7 @@ export const pendingKnock = (store, chatKey) => {
     if(k&&!valid&&k.sourceBasis&&['contact','pocket'].includes(k.source?.type)&&k.sourceStep&&store.knockLiveFor?.(chatKey)?.(k, { phase: 'prepare' })===true){
         const rows=store.currentMessages(chatKey).filter(m=>m.pos<=k.through);
         valid=k.sourceBasis.version===sourceVersion(store,chatKey,-1)&&rows.length===k.sourceBasis.rows.length&&rows.every((m,i)=>{
-            const b=k.sourceBasis.rows[i];return m.pos===b.pos&&!!m.hidden===b.hidden&&(m.boardMark??null)===b.mark&&(m.fp===b.fp||store.sameMessage?.(m.fp,b.fp));
+            const b=k.sourceBasis.rows[i];return m.pos===b.pos&&!!m.hidden===b.hidden&&(m.boardMark??null)===b.mark&&(sameFloor({sid:m.sid,chat:0},{sid:b.sid,chat:0})??(m.fp===b.fp||store.sameMessage?.(m.fp,b.fp)));   // 有号按号（同一楼），旧档走主件旧读法
         });
     }
     const follower = k && unrequestedFollower(store, chatKey, k);
@@ -409,11 +410,11 @@ export const writeKnocks = (store, chatKey, knocks) => {
 export function sourceStep(store, chatKey, k) {
     const source = k.source;
     if (!source) return null;
-    let pos = k.sourceAt?.pos ?? source.pos ?? k.at - 1, fp = k.sourceAt?.fp ?? source.fp ?? k.fp, day = store.confirmedDayAt?.(chatKey, pos) ?? null, step = null;
+    let pos = k.sourceAt?.pos ?? source.pos ?? k.at - 1, fp = k.sourceAt?.fp ?? source.fp ?? k.fp, day = store.confirmedDayAt?.(chatKey, pos) ?? null, step = null, sid = null;
     if (source.type === 'contact') {
         const current = read(store, `settled_contact:${chatKey}:${k.who}`, null);
         if (!current) return null;
-        pos = current.at; fp = current.fp; day = current.basisDay ?? day; step = current.step ?? null;
+        pos = current.at; fp = current.fp; day = current.basisDay ?? day; step = current.step ?? null; sid = current.sid ?? null;
     } else if (source.type === 'pocket') {
         const item = store.menuOf?.(chatKey, { all: true }).find(m => m.id === source.id);
         if (!item) return null;
@@ -426,7 +427,7 @@ export function sourceStep(store, chatKey, k) {
         fp = store.currentMessages(chatKey).find(m => m.pos === pos)?.fp ?? null;
         day = store.confirmedDayAt?.(chatKey, pos) ?? day;
     }
-    return { kind: source.type, id: source.id, pos, fp, day, ...(step != null ? { step } : {}) };
+    return { kind: source.type, id: source.id, pos, fp, day, ...(step != null ? { step } : {}), ...(sid ? { sid } : {}) };
 }
 
 // 门上那一项他怎么来：说好了消息、电话的照说的；约好的、结算写的"他过来"、玩家叫的上门；在外头办事的照他去向里说的回法；其余发消息（最不扰人）
@@ -490,7 +491,7 @@ export function knockCandidate(store, records, chatKey, { present = [], timeline
     const knocks = knocksOf(store, chatKey);
     const lit = read(store, `door_lit:${chatKey}`, null);
     const handoff = narratorHandoff(store, chatKey);
-    const litOk = lit && num(lit.pos) != null && last.pos - num(lit.pos) <= 4 && messages.find(m => m.pos === num(lit.pos))?.fp === lit.fp;
+    const litOk = lit && num(lit.pos) != null && last.pos - num(lit.pos) <= 4 && !!messageIn(messages, { pos: num(lit.pos), fp: lit.fp, sid: lit.sid });
     const scope = activeRoster(ctx.roster);
     const litPerson = handoff ? resolveIdentity(scope, handoff).person : litOk && lit.by === 'named' ? resolveIdentity(scope, lit).person : null;
     const reject = why => {
@@ -527,7 +528,9 @@ export function knockCandidate(store, records, chatKey, { present = [], timeline
     if (chosen && !allowed.includes(chosen)) return reject('旁白指定的联系方式与门候选冲突');
     const way = chosen || (intimate.has(item.avatar) && item.preferredWay === '上门' ? '上门' : wayFor(item, plan));
     const origin = ['promise', 'reach'].includes(item.source?.type) ? records?.visible?.(chatKey)?.find(r => r.id === item.source.id) : null;
-    const sourceAt = origin ? { pos: origin.pos, fp: origin.fp } : item.source?.type === 'errand' && plan?.fp ? { pos: messages.find(m => m.fp === plan.fp)?.pos, fp: plan.fp } : null;
+    // 去向那份挂在记它时的那一楼（at-1）：问主件那一楼这一版的字还在不在，不按字满窗找
+    const planAt = item.source?.type === 'errand' && plan?.fp ? messageIn(messages, { pos: Number(plan.at) - 1, fp: plan.fp }) : null;
+    const sourceAt = origin ? { pos: origin.pos, fp: origin.fp } : planAt ? { pos: planAt.pos, fp: plan.fp } : item.source?.type === 'errand' && plan?.fp ? { pos: undefined, fp: plan.fp } : null;
     const avatar = avatarFor(ctx, item.who, item.avatar);
     if (!avatar) return { who: null, why: `${item.who}的卡身份未能唯一匹配，请确认卡文件` };
     return { who: item.who, avatar, way, mode: modeOf(way), source: item.source ?? null, sourceAt, label: item.label ?? '',
@@ -555,11 +558,11 @@ export function knockNow(store, records, chatKey, { present = [], timeline = nul
 }
 
 // 叩门时已经按叩门那条接了进场（main.autoTurn：进场那份理好了就先记，他那条写出来时记录已经在）
-const knockEntry = (store, chatKey, k) => read(store, `arrivals:${chatKey}`, []).find(e => e?.knock && sameFor(store,chatKey,e, k) && num(e.at) === num(k.at) && e.fp === k.fp) ?? null;
+const knockEntry = (store, chatKey, k) => read(store, `arrivals:${chatKey}`, []).find(e => e?.knock && sameFor(store,chatKey,e, k) && sameSource({ pos: num(e.at), fp: e.fp }, { pos: num(k.at), fp: k.fp })) ?? null;
 // 候着的那条没写出来（挂的那条没了、那儿换成了别人在说）：叩门时记的那次进场撤掉
 function dropKnockArrival(store, chatKey, k) {
     const list = readRaw(store, `arrivals:${chatKey}`, []);
-    const kept = list.filter(e => !(e?.knock && sameFor(store,chatKey,e, k) && num(e.at) === num(k.at) && e.fp === k.fp));
+    const kept = list.filter(e => !(e?.knock && sameFor(store,chatKey,e, k) && sameSource({ pos: num(e.at), fp: e.fp }, { pos: num(k.at), fp: k.fp })));
     if (kept.length !== list.length) write(store, `arrivals:${chatKey}`, kept);
     const arrived = read(store, `arrived:${chatKey}`, null);
     if (arrived && sameFor(store,chatKey,arrived, k) && num(arrived.at) === num(k.at)) write(store, `arrived:${chatKey}`, null);
@@ -569,7 +572,7 @@ export function recentLapsed(store, chatKey) {
     const messages = live(store.currentMessages(chatKey)), last = messages.at(-1);
     if (!last) return [];
     const events = leaveEvents(store, chatKey);
-    for (const k of knocksOf(store, chatKey).filter(k => k.lapsed && num(k.lapsed.pos) != null && messages.find(m => m.pos === num(k.lapsed.pos))?.fp === k.lapsed.fp)) {
+    for (const k of knocksOf(store, chatKey).filter(k => k.lapsed && num(k.lapsed.pos) != null && !!messageIn(messages, { pos: num(k.lapsed.pos), fp: k.lapsed.fp }))) {
         const item = { who: k.who, avatar: k.avatar ?? null, way: k.way, at: num(k.lapsed.pos), fp: k.lapsed.fp };
         const id = `lapsed:${eventId(item)}`;
         if (!events.some(e => e.id === id)) events.push({ ...item, through:item.at, sourceVersion:sourceVersion(store,chatKey,item.at), id, version: 1, action: 'leave', state: '待落实' });
@@ -590,7 +593,7 @@ export function beginKnock(store, chatKey, k) {
         const request = playerRequestFor(store, chatKey, k, { through: k.at - 1 });
         if (request) pending.playerRequest = request;
     }
-    if(['contact','pocket'].includes(k.source?.type))pending.sourceBasis={version:sourceVersion(store,chatKey,-1),rows:store.currentMessages(chatKey).filter(m=>m.pos<k.at).map(m=>({pos:m.pos,fp:m.fp,hidden:!!m.hidden,mark:m.boardMark??null}))};
+    if(['contact','pocket'].includes(k.source?.type))pending.sourceBasis={version:sourceVersion(store,chatKey,-1),rows:store.currentMessages(chatKey).filter(m=>m.pos<k.at).map(m=>({pos:m.pos,fp:m.fp,...(m.sid?{sid:m.sid}:{}),hidden:!!m.hidden,mark:m.boardMark??null}))};
     write(store, PENDING(chatKey), pending);
     return pending;
 }
@@ -625,7 +628,7 @@ function lapseKnock(store, records, chatKey, k, { chat, messages, names, userNam
     const same = (a, b) => sameName(a, b, names);
     const key = `settled_contact:${chatKey}:${k.who}`;
     const c = read(store, key, null);
-    if (c?.usedAt && num(c.usedAt.pos) === k.at - 1 && c.usedAt.fp === k.fp) write(store, key, { ...c, used: false, usedAt: null, missed: (c.missed ?? 0) + 1 });
+    if (c?.usedAt && sameSource({ pos: num(c.usedAt.pos), fp: c.usedAt.fp }, { pos: k.at - 1, fp: k.fp })) write(store, key, { ...c, used: false, usedAt: null, missed: (c.missed ?? 0) + 1 });
     if (k.source?.type === 'pocket' && Number.isInteger(k.source.id) && store.updateMenu) {
         const m = (store.menuOf?.(chatKey) ?? []).find(x => x.id === k.source.id);
         if (m && m.status === 'used') store.updateMenu(chatKey, m.id, { status: 'shown', by: k.who, why: '叩门没人接，他发过的那条还挂着' });
@@ -656,7 +659,7 @@ export async function knockAdvance(store, records, chatKey, { arrive = null, jud
     // 1. 候着的那条写出来了没有：写出来了就记成叩门、进场那份接上（他从那条起远程、或在门口候着）；挂的那条没了、或者那儿换成了别人在说，就没发生过
     const pending = pendingKnock(store, chatKey);
     if (pending) {
-        const anchored = messages.find(m => m.pos === pending.at - 1)?.fp === pending.fp;
+        const anchored = sameText(messages.find(m => m.pos === pending.at - 1)?.fp, pending.fp);
         const his = isHis(messages.find(m => m.pos === pending.at), pending);
         if (!anchored || (messages.some(m => m.pos >= pending.at) && !his)) { write(store, PENDING(chatKey), null); dropKnockArrival(store, chatKey, pending); }
         else if (his) {
@@ -769,9 +772,10 @@ export const AUTO_CAME = chatKey => `auto_came:${chatKey}`;
 export const LEFT_PENDING = chatKey => `auto_left_pending:${chatKey}`;
 const squashQuote = t => String(t??'').replace(/[\p{P}\s]/gu,'');
 const isOwn = (m,p) => messageIsPerson(m,p);
-const cameBasisLive = (c, messages) => messages.some(m => m.pos === c.at && m.fp === c.fp)
-    && (c.through == null || messages.some(m => m.pos === c.through && m.fp === c.throughFp))
-    && (!c.basis || c.basis.every(b => messages.some(m => m.pos === b.pos && m.fp === b.fp)));
+// 自动进场从正文推出：挂版原字（主件 text）
+const cameBasisLive = (c, messages) => !!messageIn(messages, { pos: c.at, fp: c.fp })
+    && (c.through == null || !!messageIn(messages, { pos: c.through, fp: c.throughFp }))
+    && (!c.basis || c.basis.every(b => messageIn(messages, b)));
 const CAME_QUOTES = /“[^“”]*”|「[^「」]*」|『[^『』]*』|"[^"\n]*"/g;
 const CAME_UNCERTAIN = /想起|回忆|记得|曾经|转述|据说|听说|如果|要是|假如|明天/;
 const CAME_ENTER = /^(?:又|已|已经|正|正在|终于|便|就|随后|随即|缓缓|慢慢|径直|突然|亲自|本人|从[^，。；\n]{1,12})*(?:推门(?:走)?进来|推开门(?:走)?进来|走进(?:来|屋|门|房间)|走了进来|进了(?:门|屋)|进来|进屋|进门|回到(?:屋内|面前|这里)|来到(?:面前|身边|这里)|出现在(?:面前|身边|门口))/;
@@ -865,7 +869,7 @@ export function cameDoubts(store, records, chatKey, { present = [], config = nul
         const aliases = callsOf(entry.name, { rel, names });
         const hit = window.findLast(m => messageIsPerson(m, entry, roster) || aliases.some(n => n && String(m.text ?? '').includes(n)));
         if (!hit) continue;
-        const prior = asked.filter(a => sameIdentity(a, entry, roster) && a.at === hit.pos && a.fp === hit.fp)
+        const prior = asked.filter(a => sameIdentity(a, entry, roster) && sameSource({ pos: a.at, fp: a.fp }, hit))
             .sort((a,b) => (a.through ?? a.at) - (b.through ?? b.at)).at(-1);
         const review = prior ? (prior.review ?? 0) + 1 : 0;
         if (prior && (prior.result === '到了' || review > CAME_RECHECKS
@@ -891,8 +895,8 @@ export function answerCame(store, chatKey, doubts, verdicts) {
     const board = boardFor(store, null, chatKey);
     for (const d of doubts) {
         if (!currentSource(store, chatKey, d)) continue;
-        const anchor = messages.find(m => m.pos === d.at && m.fp === d.fp);
-        const last = messages.find(m => m.pos === d.through && m.fp === d.throughFp);
+        const anchor = messageIn(messages, { pos: d.at, fp: d.fp });
+        const last = messageIn(messages, { pos: d.through, fp: d.throughFp });
         const v = verdictFor(store, chatKey, doubts, d, verdicts);
         if (!anchor || !last || !v || !['到了', '没到'].includes(v['结果']) || !cameBasisLive(d, messages)) continue;
         if (asked.some(a => sameFor(store,chatKey,a, d) && (a.through ?? a.at) >= d.through)) continue;
@@ -914,23 +918,23 @@ export function answerCame(store, chatKey, doubts, verdicts) {
         if (v['结果'] !== '到了') continue;
         const item = { who: d.who, avatar: d.avatar ?? null, at: evidence.pos, fp: evidence.fp, quote: v['引'],
             basis: d.basis, through: d.through, throughFp: d.throughFp, sourceVersion: d.sourceVersion, factBasis: confirmedBasis };
-        if (!came.some(c => sameFor(store,chatKey,c, item) && c.at === item.at && c.fp === item.fp)) { came.push(item); accepted.push(item); }
+        if (!came.some(c => sameFor(store,chatKey,c, item) && sameSource({ pos: c.at, fp: c.fp, sid: c.sid }, { pos: item.at, fp: item.fp }))) { came.push(item); accepted.push(item); }
     }
     write(store, CAME_ASK(chatKey), asked.slice(-60));
     if (accepted.length) write(store, AUTO_CAME(chatKey), came.slice(-60));
     return accepted;
 }
 function reviewsOf(store, chatKey, messages) {
-    return read(store,LEAVE_ASK(chatKey),[]).filter(r => currentSource(store, chatKey, r) && messages.some(m=>m.pos===r.at && m.fp===r.fp)
-        && (r.evidenceAt==null || messages.some(m=>m.pos===r.evidenceAt&&m.fp===r.evidenceFp))
-        && (r.checkedAt==null || messages.some(m=>m.pos===r.checkedAt && m.fp===r.checkedFp))
-        && (!r.basis || r.basis.every(b=>messages.some(m=>m.pos===b.pos && m.fp===b.fp))));
+    return read(store,LEAVE_ASK(chatKey),[]).filter(r => currentSource(store, chatKey, r) && !!messageIn(messages,{pos:r.at,fp:r.fp})
+        && (r.evidenceAt==null || !!messageIn(messages, { pos: r.evidenceAt, fp: r.evidenceFp }))
+        && (r.checkedAt==null || !!messageIn(messages,{pos:r.checkedAt,fp:r.checkedFp}))
+        && (!r.basis || r.basis.every(b=>messageIn(messages,b))));
 }
 function leaveChecks(store, records, chatKey, options) {
     const ctx=context(store,records,chatKey,options), {messages,roster,names,relations,userName}=ctx;
     const people=ctx.board().people.filter(p=>['present','remote'].includes(p.status) && roster.some(e=>isCard(e)&&e.avatar===p.avatar));
     const asked=reviewsOf(store,chatKey,messages);
-    const done=read(store,LEFT(chatKey),[]).filter(d=>messages.some(m=>m.pos===d.at&&m.fp===d.fp));
+    const done=read(store,LEFT(chatKey),[]).filter(d=>!!messageIn(messages,{pos:d.at,fp:d.fp}));   // 判过的离场挂版原字（主件 text）
     return people.map(p=>{
         const avatar=p.avatar;
         const person={...p,avatar};
@@ -956,7 +960,7 @@ export function autoLeave(store, records, chatKey, { present = [], config = null
     for(const {p,r:event,done,messages} of checks) {
         if(event.left!==true || !event.sure) continue;
         const fp=messages.find(m=>m.pos===event.at)?.fp;
-        if(done.some(d=>sameFor(store,chatKey,d,p)&&d.at===event.at&&d.fp===fp)) continue;
+        if(done.some(d=>sameFor(store,chatKey,d,p)&&sameSource({pos:d.at,fp:d.fp},{pos:event.at,fp}))) continue;
         out.push({who:p.name,avatar:p.avatar,at:event.at,fp,how:event.how,why:event.why});
     }
     return out;
@@ -970,7 +974,7 @@ export function leaveDoubts(store, records, chatKey, { present = [], config = nu
         if(settled || (!pending && r.left!==null)) continue;
         const at=pending ? prior.at : r.at;
         const fp=messages.find(m=>m.pos===at)?.fp;
-        if(at==null || done.some(d=>sameFor(store,chatKey,d,p) && d.at===at && d.fp===fp)) continue;
+        if(at==null || done.some(d=>sameFor(store,chatKey,d,p) && sameSource({pos:d.at,fp:d.fp},{pos:at,fp}))) continue;
         const last=messages.at(-1);
         out.push({who:p.name,avatar:p.avatar,at,fp,why:pending?'被打发未动，继续核对是否已在场或离开':r.why,status:p.status,aliases,remoteNames,
             since:p.since??null,from,through:last.pos,throughFp:last.fp,
@@ -984,8 +988,8 @@ export function answerLeaves(store, chatKey, doubts, verdicts) {
     for(const d of doubts) {
         if (!currentSource(store, chatKey, d)) continue;
         const v=verdictFor(store, chatKey, doubts, d, verdicts);
-        if(v === undefined || !messages.some(m=>m.pos===d.at&&m.fp===d.fp)
-            || (d.basis && !d.basis.every(b=>messages.some(m=>m.pos===b.pos&&m.fp===b.fp)))) continue;
+        if(v === undefined || !messageIn(messages,{pos:d.at,fp:d.fp})
+            || (d.basis && !d.basis.every(b=>messageIn(messages,b)))) continue;
         const legacy=typeof v==='boolean';
         const state=legacy?(v?'走了':'还在'):v?.['结果'];
         if(!['走了','还在','被打发未动'].includes(state)) continue;
@@ -995,7 +999,7 @@ export function answerLeaves(store, chatKey, doubts, verdicts) {
         const through=d.through??messages.at(-1)?.pos;
         if(evidence.pos>through || (!legacy && evidence.pos<(d.from??d.since??d.at) && !(state==='被打发未动'&&evidence.pos===d.pendingAt))) continue;
         const last=messages.find(m=>m.pos===through);
-        if(!last || (d.throughFp && last.fp!==d.throughFp)) continue;
+        if(!last || (d.throughFp && !sameText(last.fp,d.throughFp))) continue;
         if (state === '走了' && !completedDeparture(messages.filter(m => m.pos <= through), d.who, {
             avatar: d.avatar, aliases: d.aliases, status: d.status, at: evidence.pos, quote: legacy ? null : v['引'],
             roster: store.getCast(setupKeyFor(store, chatKey)) ?? [], remoteNames: d.remoteNames,
@@ -1006,7 +1010,7 @@ export function answerLeaves(store, chatKey, doubts, verdicts) {
         const old=asked.filter(x=>sameFor(store,chatKey,x,d)&&x.state==='被打发未动'&&(x.since??null)===(d.since??null)).at(-1);
         // 指纹只覆盖实际给出的十条窗口；原始依据与已判末条另有锚点核验。
         const basis=d.basis;
-        if (asked.some(x=>sameFor(store,chatKey,x,d)&&x.at===d.at&&x.fp===d.fp&&x.checkedAt===through&&x.checkedFp===last.fp)) continue;
+        if (asked.some(x=>sameFor(store,chatKey,x,d)&&sameSource({pos:x.at,fp:x.fp},{pos:d.at,fp:d.fp})&&sameSource({pos:x.checkedAt,fp:x.checkedFp},{pos:through,fp:last.fp}))) continue;
         asked.push({who:d.who,avatar:d.avatar??null,at:d.at,fp:d.fp,since:d.since??null,state,checkedAt:through,checkedFp:last.fp,through,sourceVersion:d.sourceVersion,
             evidenceAt:state==='被打发未动'&&old?old.evidenceAt:evidence.pos,evidenceFp:state==='被打发未动'&&old?old.evidenceFp:evidence.fp,quote:state==='被打发未动'&&old?old.quote:(legacy?null:v['引']),basis});
         if(state==='走了') gone.push({who:d.who,avatar:d.avatar??null,how:'看一眼',at:evidence.pos,fp:evidence.fp,why:'复核依据已核过',basis,through,sourceVersion:d.sourceVersion});
@@ -1020,27 +1024,26 @@ export const LEAVE_EVENTS = chatKey => `auto_leave_events:${chatKey}`;
 const eventId = item => encodeURIComponent(item.avatar ?? item.who)+':'+item.fp;
 // 同一身份和指纹只有一个事件；撤销和再次出现递增版本，旧确认不能确认新动作。
 export function leaveEvents(store, chatKey) {
-    const messages=live(store.currentMessages(chatKey));
+    const messages=live(store.currentMessages(chatKey)), h=store.historyOf(chatKey);
     const events=read(store,LEAVE_EVENTS(chatKey),[]);
     const facts = factInput(store, chatKey);
     for(const e of events) {
-        const matches=messages.filter(m=>m.fp===e.fp);
-        const source=matches.find(m=>m.pos===e.at) ?? (matches.length===1?matches[0]:null);
-        const valid=!!source && factCurrent(e, facts) && (!e.basis || e.basis.every(b=>messages.some(m=>m.fp===b.fp&&m.pos===b.pos)));
+        // 离场事件挂版（T168，D-418）：它是从那一版正文推出来的，同一楼、同一版的字都还在才认；改稿、换版、删后重发都撤。不找同文替身改挂（原补救 ⑪）
+        const source=h.sees(chatKey,e.at,e.fp,e.sid,'text')?messages.find(m=>m.pos===e.at):null;
+        const valid=!!source && factCurrent(e, facts) && (!e.basis || e.basis.every(b=>messageIn(messages,b)));
         const action=valid?'leave':'undo';
         if(e.action!==action) {e.action=action;e.version++;e.state='待落实';}
         if(action==='leave'&&e.state==='被后来取代') {
             let anchors={};try{anchors=JSON.parse(store.getMeta?.(`anchors_raw:${chatKey}`)??'{}')??{};}catch{}
             const segs=anchors[e.avatar]?.segments??[];
-            const came=read(store,AUTO_CAME(chatKey),[]).some(c=>sameFor(store,chatKey,c,e)&&c.at>e.at&&messages.some(m=>m.pos===c.at&&m.fp===c.fp));
+            const came=read(store,AUTO_CAME(chatKey),[]).some(c=>sameFor(store,chatKey,c,e)&&c.at>e.at&&!!messageIn(messages,{pos:c.at,fp:c.fp}));
             if(!segs.some(s=>s?.from>e.at&&s.to!==s.from)&&!came){e.version++;e.state='待落实';}
         }
-        if(source) e.at=source.pos;
         if(action==='undo') {
             const plans=read(store,`away_plan:${chatKey}`,{});
-            // 就地改稿会由 store.sync 把去向的指纹接到新字上；事件仍保留原离场证据。
+            // 去向是从这次离场推出来的，挂版（T168，D-418）：改稿不再改写它的指纹（删了补救 ③）；旧档里被改写过的走改稿链。
             // 只撤同一位置、同一条改稿链的补记，别把另一回离场的去向一起撤掉。
-            for(const [key,p] of Object.entries(plans)) if(sameFor(store,chatKey,p,e) && (p.fp===e.fp
+            for(const [key,p] of Object.entries(plans)) if(sameFor(store,chatKey,p,e) && (sameText(p.fp,e.fp)
                 || (p.at===e.at+1 && store.sameMessage?.(p.fp,e.fp)))) delete plans[key];
             write(store,`away_plan:${chatKey}`,plans);
         }
@@ -1065,13 +1068,13 @@ export function takePendingLeft(store, chatKey) {
 }
 export function markLeft(store, chatKey, items) {
     const messages=live(store.currentMessages(chatKey));
-    const done=read(store,LEFT(chatKey),[]).filter(d=>messages.some(m=>m.pos===d.at&&m.fp===d.fp));
+    const done=read(store,LEFT(chatKey),[]).filter(d=>!!messageIn(messages,{pos:d.at,fp:d.fp}));
     const events=leaveEvents(store,chatKey);
     for(const i of items) {
-        if(!messages.some(m=>m.pos===i.at&&m.fp===i.fp)) continue;
+        if(!messageIn(messages,{pos:i.at,fp:i.fp})) continue;
         const id=eventId(i);
-        if(!events.some(e=>e.id===id)) events.push({...i,through:i.through??i.at,sourceVersion:i.sourceVersion??sourceVersion(store,chatKey,i.through??i.at),factBasis:factBasis(i,factInput(store,chatKey)),id,action:'leave',version:1,state:'待落实'});
-        if(!done.some(d=>sameFor(store,chatKey,d,i)&&d.fp===i.fp&&d.at===i.at)) done.push({who:i.who,avatar:i.avatar??null,at:i.at,fp:i.fp,how:i.how});
+        if(!events.some(e=>e.id===id)) events.push({...i,sid:store.historyOf?.(chatKey).sidFor(i.at,i.fp)??null,through:i.through??i.at,sourceVersion:i.sourceVersion??sourceVersion(store,chatKey,i.through??i.at),factBasis:factBasis(i,factInput(store,chatKey)),id,action:'leave',version:1,state:'待落实'});
+        if(!done.some(d=>sameFor(store,chatKey,d,i)&&sameSource({pos:d.at,fp:d.fp},{pos:i.at,fp:i.fp}))) done.push({who:i.who,avatar:i.avatar??null,at:i.at,fp:i.fp,how:i.how});
     }
     write(store,LEFT(chatKey),done.slice(-60));
     write(store,LEAVE_EVENTS(chatKey),events);

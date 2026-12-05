@@ -11,6 +11,7 @@ import { personWord } from './pronoun.mjs';
 import * as setupAll from './setup.mjs';
 import { warmWords } from './tone.mjs';
 import { effectivePlanNode } from './held.mjs';
+import { messageIn } from '../extension/source-valid.mjs';
 export { effectiveNode, liveMindRevisions } from './held.mjs';
 
 const tidy = x => String(x ?? '').trim().replace(/[。．.；;，,\s]+$/, '');
@@ -101,7 +102,7 @@ export function crewPushDue({ who, userName = null, crew = [], entry = null, pus
     if (!who || (userName && same(who, userName))) return false;
     if (!(crew ?? []).some(n => n && same(n, who))) return false;
     if (!tidy(entry?.下一步)) return false;
-    const valid = !!pushed && messages.some(m => m.pos === pushed.pos && m.fp === pushed.fp);
+    const valid = !!pushed && !!messageIn(messages, pushed);
     return !(valid && Number(pushed.day) >= today);
 }
 export const pushKey = (chatKey, who) => `crew_pushed:${chatKey}:${who}`;

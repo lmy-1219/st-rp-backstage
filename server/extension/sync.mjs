@@ -183,10 +183,12 @@ export function buildSequence(chat, fallbackAvatar = null, generating = null, ro
         }
         // w：正在用的是第几版左滑（后台据此分清"改了这一条"和"左滑换了一版"，N-271）
         const v = visibilityTag(message.extra?.rp_vis);
+        // i：这一楼的编号（T168；重号由后台主件查重，这里原样带）
+        const i = typeof message.extra?.rpeSourceId === 'string' && message.extra.rpeSourceId.trim() ? message.extra.rpeSourceId : null;
         seq.push({
             f, h: !!message.is_system, d: message.send_date == null ? null : String(message.send_date), w,
             ...(swipes ? { swipes } : {}), ...(validDayMark(k) ? { k } : {}),
-            ...(b && typeof b === 'object' ? { b: JSON.stringify(b).slice(0, 4000) } : {}), v,
+            ...(b && typeof b === 'object' ? { b: JSON.stringify(b).slice(0, 4000) } : {}), v, ...(i ? { i } : {}),
         });
         // l：生成这条时酒馆真触发的世界书（扩展记在 extra.rp_lore 上）
         const l = Array.isArray(message.extra?.rp_lore) ? message.extra.rp_lore.filter(k => typeof k === 'string') : [];
@@ -336,7 +338,7 @@ export function captureDoorHandoff(message, speaker, event = 'read') {
         return true;
     }
     const old = drafts[swipe];
-    if (old && (event === 'edit' || old.fp !== fingerprintMessage(message, speaker))) {
+    if (old && (event === 'edit' || !sameText(old.fp, fingerprintMessage(message, speaker)))) {
         delete drafts[swipe];
         return true;
     }
@@ -351,7 +353,7 @@ export function doorHandoffs(chat, fallbackAvatar = null, roster = []) {
         if (message.is_user || message.is_system || speaker !== 'narrator') return [];
         const fp = fingerprintMessage(message, speaker), swipe = message.swipe_id ?? 0;
         const draft = message.extra?.rp_door?.[swipe];
-        const live = draft?.fp === fp ? draft : null;
+        const live = sameText(draft?.fp, fp) ? draft : null;
         const person = live ? resolveIdentity(activeRoster(roster), live.who).person : null;
         return [{ pos, fp, revision: live?.revision ?? `${swipe}:none`, who: live?.who ?? null, way: live?.way ?? '', avatar: person?.avatar ?? null }];
     });
@@ -694,6 +696,7 @@ export function observeManualLeaveCommand(c, { enabled = () => true, onLeave, sp
 
 // 在场账：读现状、分类、写入并核验。
 import { windowAnchors, unclaimedBranch, presenceAt, presentAt } from './presence.mjs';
+import { sameFloor, sameText } from './source-valid.mjs';
 // T158：分支窗还没认领（后台首次同步确认切点之前）时，进离场不落盘：先认领、后写
 const needClaim=c=>{if(typeof unclaimedBranch==='function'&&unclaimedBranch(c))throw Error('分支窗还在接入，稍等一下再试');};
 const object=v=>v&&typeof v==='object'&&!Array.isArray(v);
@@ -848,8 +851,11 @@ export function frozenBoardAvatars(metadata) {
 const uniqueBoardDecision = (value, message, chat) => !value?.rpeDecision || !!value.rpeDecision.id
     && !chat.some(row => row !== message && Object.values(row.extra?.rp_board?.people ?? {}).some(v => v?.rpeDecision?.id === value.rpeDecision.id));
 
+// 面板纠正挂「版」（T168，状态登记表）：同一楼的同一版。带了楼编号（sid）的按主件「同一楼」认，改稿不换编号，自然还认；
+// 没带编号的旧纠正照旧读法比指纹（旧读法只这一种，旧纠正不改写，U-347 ②）。
 const liveBoardDecision = (value, message, fp) => !value?.rpeDecision
-    || value.rpeDecision.fp === fp && value.rpeDecision.sw === (message.swipe_id ?? 0);
+    || (value.rpeDecision.sid ? sameFloor({ sid: value.rpeDecision.sid }, { sid: message.extra?.rpeSourceId }) === true : sameText(value.rpeDecision.fp, fp))
+    && value.rpeDecision.sw === (message.swipe_id ?? 0);
 
 export function readBoardMarks(c, { boardCast, chatKey }, group, fallback, positions = c.chat.keys()) {
     const wanted = new Map();
@@ -866,12 +872,14 @@ export function readBoardMarks(c, { boardCast, chatKey }, group, fallback, posit
             if (!ch || !['在场','远程','不在','外头'].includes(status)) continue;
             const fp = fingerprintMessage(m, speakerOf(m, fallback));
             if (!liveBoardDecision(value, m, fp) || !uniqueBoardDecision(value, m, c.chat)) continue;
-            wanted.set(ch.avatar + ':' + pos + ':' + fp, { avatar: ch.avatar, name: ch.name, pos, fp, status, markKey: key,
-                ...(value?.rpeDecision ? { decision: value.rpeDecision.id, window: value.rpeDecision.window } : {}) });
+            wanted.set(boardMarkKey(ch.avatar, pos, fp, value?.rpeDecision), { avatar: ch.avatar, name: ch.name, pos, fp, status, markKey: key,
+                key: boardMarkKey(ch.avatar, pos, fp, value?.rpeDecision), ...(value?.rpeDecision ? { decision: value.rpeDecision.id, window: value.rpeDecision.window } : {}) });
         }
     }
     return wanted;
 }
+// 纠正账（rpeBoardApplied）的键：带编号的纠正按「人:楼:编号」记，改稿换了字键不变；旧纠正照旧「人:楼:指纹」
+export const boardMarkKey = (avatar, pos, fp, decision) => [avatar, pos, decision?.sid ? 'sid:' + decision.sid : fp].join(':');
 export const boardRecordMatches = (mark, record) => !!mark && mark.status === record.status && mark.decision === record.decision;
 
 export function boardEditFor(segments, mark, marks, dates, evidence) {
@@ -898,7 +906,7 @@ export function boardDecision(c, state, group, avatar, fallback, { through = c.c
     const evidence = imported?.byAvatar?.[avatar];
     if (!marks.length && !rec?.rpeBoardClosed) return null;
     const ranges = marks.flatMap((mark, i) => {
-        const record = journal[[avatar, mark.pos, mark.fp].join(':')];
+        const record = journal[mark.key];
         if (record?.review && boardRecordMatches(mark, record)) return [];
         const limit = Math.min(marks[i + 1]?.pos ?? Infinity, record?.edit?.end ?? Infinity);
         const to = ['不在', '外头'].includes(mark.status) ? limit : boardEvidenceEnd(evidence, mark.pos, limit) ?? limit;

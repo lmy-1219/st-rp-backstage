@@ -1,4 +1,5 @@
 // 来源描述只保存原始凭据；位置、有效性均由当前窗口现算。此模块无存储和副作用。
+import { sameText } from '../extension/source-valid.mjs';
 export const sourceMessage = m => m ? { pos: m.pos, fp: m.fp, sw: m.sw ?? null, sentAt: m.sent_at ?? null,
     ...(m.doorRevision != null ? { revision: m.doorRevision } : {}) } : null;
 const result = (state, reason, pos = null) => ({ state, reason, pos });
@@ -43,7 +44,7 @@ export function projectSource(basis, index, { phase = 'fact', through = Infinity
     // 同一锚点重新进场，只替代本窗口可见且凭据仍成立的来源，不改共享产物。
     const later = index.arrivals.find(a => a.source_basis?.id !== basis.id && a.source_basis?.origin === basis.origin
         && a.source_basis?.avatar === basis.avatar && a.source_basis?.trigger?.pos === basis.trigger?.pos
-        && a.source_basis?.trigger?.fp === basis.trigger?.fp && index.arrivals.findIndex(x => x.source_basis?.id === a.source_basis.id) > index.arrivals.findIndex(x => x.source_basis?.id === basis.id)
+        && sameText(a.source_basis?.trigger?.fp, basis.trigger?.fp) && index.arrivals.findIndex(x => x.source_basis?.id === a.source_basis.id) > index.arrivals.findIndex(x => x.source_basis?.id === basis.id)
         // 替代者本身也须在当前分支有效，父支后来保存的新版本不能撤掉子支旧交付。
         && projectSource(a.source_basis, { ...index, arrivals: [] }, { phase, through, rawBasis }).state === 'live');
     if (later) return result('not-live', '本分支同锚点已重新进场');

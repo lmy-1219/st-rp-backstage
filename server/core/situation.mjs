@@ -15,6 +15,7 @@ import { enteredSince } from './landing.mjs';
 import { assertKnockReader } from './store.mjs';
 import { toldOf } from './matters.mjs';
 import { scaleOf, scaleNote, DAY } from './timescale.mjs';
+import { sameText, messageIn } from '../extension/source-valid.mjs';
 // 时间尺度（章程 G2）：按年、按月走的局，"一个剧情日推一次"就是一年、一个月推一次；"第几天""几天后"按那个单位读（提示词开头说一句）。
 // firstDay：开场那天算第几天（开局单写的，和消息上的日期标签同一个数；试玩 10/12：这里说第 6 天，标签上是第 9 天）
 const nthOf = (ts, firstDay = 1) => n => (ts.unit === '天' ? `第 ${n + firstDay - 1} 天` : `第 ${n + firstDay - 1} ${ts.ord}`);
@@ -282,7 +283,7 @@ export function situationNow(sit, { storyId, messages, visibleIds, dayOf = null,
         if (!t.time_basis) return true;
         let proof;
         try { proof = JSON.parse(t.time_basis); } catch { return false; }
-        return !!proof.sentAt && messages.some(m => m.pos === proof.pos && m.fp === proof.fp && m.sent_at === proof.sentAt)
+        return !!proof.sentAt && messageIn(messages, proof)?.sent_at === proof.sentAt   // 时间凭据挂版：那一版原字＋那一版的 send_date
             && (!proofLive || proofLive(proof));
     }).filter(t => !t.anchor_fp || !dayOf || !Number.isFinite(t.day) || dayOf(t.anchor_pos + 0.5) - (Number(t.lag) || 0) === t.day);
     const ids = ticks.map(t => t.id);
@@ -391,8 +392,8 @@ export function dueEchoes(store, records, chatKey, today) {
     const messages = store.currentMessages(chatKey), visible = records.visible(chatKey);
     let evaluated = [];
     try { evaluated = JSON.parse(store.getMeta?.(`plan_eval:${chatKey}`) ?? '{}').echoesDone ?? []; } catch {}
-    return rows.filter(e => e.due <= today && messages.some(m => m.pos === e.anchor?.pos && m.fp === e.anchor?.fp)
+    return rows.filter(e => e.due <= today && !!e.anchor && !!messageIn(messages, e.anchor)
         && e.timeBasis && store.sourceLive?.(chatKey, { ...e.anchor, timeBasis: e.timeBasis })
-        && Array.isArray(e.sources) && e.sources.length && e.sources.every(s => visible.some(r => r.id === s.id && r.fp === s.fp && (r.raw_text ?? r.text) === s.text))
-        && !evaluated.some(x => x.key === JSON.stringify(e) && messages.some(m => m.pos === x.at?.pos && m.fp === x.at?.fp)));
+        && Array.isArray(e.sources) && e.sources.length && e.sources.every(s => visible.some(r => r.id === s.id && sameText(r.fp, s.fp) && (r.raw_text ?? r.text) === s.text))
+        && !evaluated.some(x => x.key === JSON.stringify(e) && !!x.at && !!messageIn(messages, x.at)));
 }

@@ -20,6 +20,7 @@ import { profileHash } from './profile.mjs';
 import { toText, fromText, advisorContext, parseSetup, SETUP_SYSTEM, setupPrompt, KEYS_SYSTEM, keysPrompt, parseBackstoryKeys, withKeys, formMerge, formMissing, receiptLines, formRows, formUnshown, splitSource, mustCastOf, checkIntimate, intimateRows } from './setup.mjs';
 import { ensureOpening } from './opening.mjs';
 import { cancelArrival, bindArrivalReceipts } from './landing.mjs';
+import { findChatBackup } from './st-backup.mjs';
 import { snapshot as snapshotRewind, checkRewind } from './rewind.mjs';
 import { isTransient, renderPrompt } from './handoff.mjs';
 import { storyYear } from './world.mjs';
@@ -74,6 +75,8 @@ function readSeq(seq) {
             ...(Object.hasOwn(x, 'swipes') ? { swipes: x.swipes } : {}), ...(validMark(x.k) ? { k: x.k } : {}),
             ...(typeof x.b === 'string' && x.b.length <= 4000 ? { b: x.b } : {}),
             ...(v1 ? { v: Object.hasOwn(x, 'v') ? visibilityTag(x.v) : false } : {}),
+            // i：这一楼的 rpeSourceId（T168，「来源有效」主件按它认楼；版号就是 w）
+            ...(typeof x.i === 'string' && x.i.trim() && x.i.length <= 128 ? { i: x.i } : {}),
         };
     });
 }
@@ -255,6 +258,9 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
         'POST /v1/enabled': b => store.setEnabled({ chatKey: str(b.chatKey, 'chatKey'), enabled: !!b.enabled }),
         'POST /v1/options': b => store.setOptions({ chatKey: str(b.chatKey, 'chatKey'), testSlot: b.testSlot }),
         'POST /v1/messages': b => store.putMessages({ chatKey: str(b.chatKey, 'chatKey'), messages: readMessages(b.messages) }),
+        // T168：补号前核对 ST 自带的聊天备份里有没有这个窗现在这份（后台和 ST 同机，只读 ST 的备份目录）
+        'POST /v1/chat-backup': b => findChatBackup({ stRoot: settings().stRoot ?? null, name: str(b.name, 'name'),
+            count: b.count, lastDate: b.lastDate == null ? null : String(b.lastDate), integrity: typeof b.integrity === 'string' ? b.integrity : null }),
         'POST /v1/sync': b => {
             const chatKey = str(b.chatKey, 'chatKey'), seq = measure('sync.decode', () => readSeq(b.seq));
             // 同步前：给眼下的最后一条记一份快照（它当最后一条时最后的样子）；删回到它时拿来对账（rewind.mjs）
@@ -395,7 +401,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             const messages = store.currentMessages(chatKey);
             const last = messages.at(-1);
             let mark = null;
-            try { const v = JSON.parse(store.getMeta(`door_lit:${chatKey}`) ?? 'null'); if (v && (last?.pos ?? 0) - v.pos <= 4 && messages.find(m => m.pos === v.pos)?.fp === v.fp) mark = v; } catch {}
+            try { const v = JSON.parse(store.getMeta(`door_lit:${chatKey}`) ?? 'null'); if (v && (last?.pos ?? 0) - v.pos <= 4 && store.historyOf(chatKey).sees(chatKey, v.pos, v.fp, v.sid, 'text')) mark = v; } catch {}
             const handoff = narratorHandoff(store, chatKey);
             const items = capFresh(store, records, chatKey, { present: strings(b.present, 60, 200), recentUser: typeof b.recentUser === 'string' ? b.recentUser.slice(-4000) : '', timeline: timelineFor(store, records, chatKey, messages), litWho: mark?.by === 'named' ? mark.who : null, litPerson: handoff && !handoff.reason ? handoff : null });
             const chat = store.requireChat(chatKey);

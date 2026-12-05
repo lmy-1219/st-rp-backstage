@@ -13,6 +13,7 @@ import { isPrivate, visOf } from './visibility.mjs';
 import { sourceMessage } from './source-basis.mjs';
 import { presentIn } from './landing.mjs';
 import { MENU_EVIDENCE_PROTOCOL, menuEvidenceVersion, menuSource, actualMenuRecord, quotedMenuRecord } from './menu-evidence.mjs';
+import { messageIn } from '../extension/source-valid.mjs';
 
 import { registerPromptDefaults, promptText } from './prompt-slots.mjs';
 export const TYPES = ['说', '心里', '做', '想法', '改变', '时间', '了结', '钱', '关系', '协议', '归属', '立场', '余波'];
@@ -697,7 +698,7 @@ function bindMenuClaim(r, window, prepared) {
     const claim = r.menuClaim;
     delete r.menuClaim;
     if (!claim) return null;
-    const ref = prepared.menuRefs?.get(claim.id), m = window.find(w => w.pos === r.sourceInstance?.pos && w.fp === r.fp);
+    const ref = prepared.menuRefs?.get(claim.id), m = messageIn(window, { pos: r.sourceInstance?.pos, fp: r.fp });   // 本楼这一版的原字（主件 text）
     const target = claim.boundary === '收尾' ? ref?.close : claim.boundary === '露面' ? ref?.show : '';
     if (!ref || !m || !target) return '对不上这次给的件或边界';
     if (!actualMenuRecord(r)) return '不是已经发生的实际记录';

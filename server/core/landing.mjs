@@ -9,6 +9,7 @@ import { projectSource, sourceIndex, sourceMessage } from './source-basis.mjs';
 import { sameIdentity, messageIsPerson, resolveIdentity } from './cast.mjs';
 import { assertKnockReader } from './store.mjs';
 import { cutBranchAnchors, presenceAt } from '../extension/presence.mjs';
+import { sameSource, sameText, messageIn } from '../extension/source-valid.mjs';
 const num = v => (Number.isFinite(Number(v)) ? Number(v) : null);
 const scopeOf = (messages, entries) => [...entries.map(e => ({ name: e.who ?? e.name, avatar: e.avatar })),
     ...messages.filter(m => !m.is_user && /\.(png|webp|jpe?g|gif)$/i.test(m.speaker ?? '')).map(m => ({ name: m.name, avatar: m.speaker }))].filter(p => p.avatar && p.name);
@@ -32,12 +33,9 @@ const leftSilent = (e, anchors) => { const segs = (e?.avatar ? anchors?.[e.avata
 
 // 新来源只认本次保存版本。旧的纯消息/人工区间仍保留各自契约。
 // T150c：confirmFloor（确认楼）给了，at ≥ 确认楼的进场一律不算数（同 boardAt 口径）；不给就和以前一样
-export function arrivalLive(e, messages, entries = [], anchors = null, sourceLive = null, phase = 'prepare', confirmFloor = null) {
-    assertKnockReader(sourceLive, arrivalLive);
-    return arrivalState(e, messages, entries, anchors, sourceLive, phase, confirmFloor) === 'live';
-}
 // 这次进场还算不算数，唯一一处实现（ASK-004）：'live' 有效、'dead' 作废、'unknown' 查不清（凭据缺失或对不上，不等于消息没了）。
-// sourceLive 可以是布尔读口（假一律读成 dead，arrivalLive 的老口径）或三态读口（store.sourceStateFor，只给场面表用）。
+// 只要「算不算数」的调用方问 === 'live'（T168 收口删了 arrivalLive 薄壳）。
+// sourceLive 可以是布尔读口（假一律读成 dead）或三态读口（store.sourceStateFor）。旧进场那一楼的字只问主件 sameText。
 export function arrivalState(e, messages, entries = [], anchors = null, sourceLive = null, phase = 'prepare', confirmFloor = null) {
     assertKnockReader(sourceLive, arrivalState);
     if (confirmFloor != null && num(e?.at) != null && num(e.at) >= num(confirmFloor)) return 'dead';
@@ -49,7 +47,7 @@ export function arrivalState(e, messages, entries = [], anchors = null, sourceLi
         return state !== 'dead' && leftSilent(e, anchors) ? 'dead' : state;
     }
     const at = num(e?.at);
-    if (at == null || messages[at - 1]?.fp !== e.fp) return 'dead';
+    if (at == null || !sameText(messages[at - 1]?.fp, e.fp)) return 'dead';   // 照旧按数组第 at-1 条（调用方可能给过滤过的列表），只问字
     if (replyOf(e, messages, entries)) return 'live';
     return messages.length <= at && !leftSilent(e, anchors) ? 'live' : 'dead';
 }
@@ -76,7 +74,7 @@ function readSourceProjection(db, chatKey) {
     const drafts = meta(`door_handoffs:${chatKey}`) ?? [];
     const messages = q(`select s.pos, s.fp, s.hidden, s.sw, s.sent_at, m.is_user, m.speaker from chat_seq s
         join chats c on c.key = s.chat_key join messages m on m.story_id = c.story_id and m.fp = s.fp where s.chat_key = ? order by s.pos`).all(chatKey)
-        .map(m => ({ ...m, doorRevision: drafts.find(d => d.pos === m.pos && d.fp === m.fp)?.revision ?? null }));
+        .map(m => ({ ...m, doorRevision: drafts.find(d => sameSource(d, m))?.revision ?? null }));
     const entries = chats.flatMap(c => (meta(`arrivals:${c.key}`) ?? []).map(e => ({ ...e, origin: c.key })));
     const legacy = new Map(), legacyMenus = new Map(), legacyEntries = new Map(), groups = new Map();
     const entryKey = e => JSON.stringify([e.origin ?? chatKey, e.avatar, Number(e.at), e.fp]);
@@ -99,7 +97,7 @@ function readSourceProjection(db, chatKey) {
             ? exec.source === 'v2:' + digest([exec.through, messages.filter(m => m.pos <= exec.through).map(m => [m.pos, m.fp, !!m.hidden])])
             : exec.source === digest([exec.through, e.fp]));
         const incomplete = candidates.length > 1 ? '旧执行关联不唯一'
-            : !sourceMatches || handoff?.pos !== Number(e.at) - 1 || handoff?.fp !== e.fp || handoff?.avatar !== e.avatar ? '旧执行与进场来源不一致或缺证明'
+            : !sourceMatches || !sameSource(handoff, { pos: Number(e.at) - 1, fp: e.fp }) || handoff?.avatar !== e.avatar ? '旧执行与进场来源不一致或缺证明'
             : !handoff?.revision || !Number.isInteger(exec?.reply?.sw) ? '旧关联缺原交接稿本或回复稿本凭据' : null;
         const basis = group.length > 1 ? ambiguous(e) : { version: 1, kind: 'arrival', id: exec?.id ?? `legacy:${e.origin}:${e.at}:${e.fp}`, origin: e.origin, avatar: e.avatar,
             trigger: { pos: Number(e.at) - 1, fp: e.fp }, sourceStep: e.sourceStep ?? null, handoff: handoff ?? null,
@@ -133,7 +131,7 @@ function readSourceProjection(db, chatKey) {
     const evaluate = (basis, options = {}) => {
         const dependencies = new Map();
         const related = adapted.filter(e => e.source_basis?.origin === basis?.origin && e.avatar === basis?.avatar
-            && e.source_basis?.trigger?.pos === basis?.trigger?.pos && e.source_basis?.trigger?.fp === basis?.trigger?.fp);
+            && !!basis?.trigger && sameSource(e.source_basis?.trigger, basis.trigger));
         for (const b of [basis, ...related.map(e => e.source_basis)].filter(Boolean))
             if (!b.incomplete && !dependencies.has(b.id)) dependencies.set(b.id, context?.dependencies(b, options));
         return projectSource(basis, { ...index, dependencies }, options);
@@ -159,7 +157,7 @@ function readSourceProjection(db, chatKey) {
 
 function uniqueOrdinarySource(row, candidates, ref, positions) {
     if (row.source_instance == null) return candidates.length === 1 && candidates[0].sent_at && positions.includes(candidates[0].pos) ? candidates[0] : null;
-    if (ref?.fp !== row.fp || ref.ambiguous || !ref.sentAt || !Number.isInteger(ref.pos) || (ref.legacy && candidates.length !== 1)) return null;
+    if (!sameText(ref?.fp, row.fp) || ref.ambiguous || !ref.sentAt || !Number.isInteger(ref.pos) || (ref.legacy && candidates.length !== 1)) return null;
     const [m, duplicate] = candidates.filter(m => m.sent_at === ref.sentAt);
     return m && !duplicate && (m.sw === ref.sw || ref.legacy && ref.sw == null) && (ref.revision == null || m.doorRevision === ref.revision) ? m : null;
 }
@@ -186,10 +184,10 @@ export function sourceRows(db, chatKey, { status = 'ok', type = null, through = 
 
 export function arrivalBasis(store, chatKey, { avatar, trigger, sourceStep = null, handoff = null, basisDay = null }) {
     const messages = store.currentMessages(chatKey);
-    const step = sourceStep ? { ...sourceStep, ...sourceMessage(messages.find(m => m.pos === sourceStep.pos && m.fp === sourceStep.fp)) } : null;
+    const step = sourceStep ? { ...sourceStep, ...sourceMessage(messageIn(messages, sourceStep)) } : null;
     return { version: 1, kind: 'arrival', id: randomUUID(), origin: chatKey, avatar,
         trigger: sourceMessage(trigger), sourceStep: step,
-        handoff: handoff ? { ...sourceMessage(messages.find(m => m.pos === handoff.pos && m.fp === handoff.fp)),
+        handoff: handoff ? { ...sourceMessage(messageIn(messages, handoff)),
             pos: handoff.pos, fp: handoff.fp, revision: handoff.revision, avatar: handoff.avatar, way: handoff.way } : null,
         basisDay, delivery: null };
 }
@@ -212,7 +210,7 @@ export function bindArrivalReceipts(store, records, chatKey, receipts = []) {
         const entries = json(store.getRawMeta(`arrivals:${chatKey}`), []);
         const entry = entries.find(e => e.source_basis?.id === receipt.id && e.avatar === receipt.avatar);
         if (!entry || entry.source_basis.delivery || entry.source_basis.origin !== chatKey) continue;
-        const message = store.currentMessages(chatKey).find(m => m.pos === receipt.pos && m.fp === receipt.fp && !m.hidden
+        const message = [messageIn(store.currentMessages(chatKey), receipt)].find(m => m && !m.hidden
             && !m.is_user && m.speaker === receipt.avatar && (m.sw ?? null) === (receipt.sw ?? null) && (m.sent_at ?? null) === (receipt.sentAt ?? null));
         if (!message || message.pos !== Number(entry.at)) continue;
         const basis = { ...entry.source_basis, delivery: { ...sourceMessage(message), execution: receipt.execution ?? null } };
@@ -298,7 +296,7 @@ export const presentIn = (anchors, avatar, pos, opts = {}) => ['present', 'remot
 // 门上那条还挂着、还被当成"没人接"又结算了两回）。按消息认，删回去就回来：
 // - 隔离区间（liveAnchors 认过的那份，按 avatar）有一段从 pos 以后开始、开头那条还在这条序列里，而且这段不是一次作废了的进场开的
 //   （和场面表 board.liveSegment 一样：起点上记过他进场、那几次全不算数了，这段就不算）；
-// - 或者进场记录里有他一次 at 在 pos 以后、而且这次进场还算数（arrivalLive）。
+// - 或者进场记录里有他一次 at 在 pos 以后、而且这次进场还算数（arrivalState 答 live）。
 // 远程（电话、消息）进来的也算：他已经亲自出面说过话了，后台替他挂的那一下就过时了
 // T150b：confirmFloor（确认楼）及以后只认隔离区间（前端送来的新区间），进场记录里 at ≥ 确认楼的不看；不给就和以前一样
 export const confirmFloorOf = (store, chatKey) => { const v = store?.getMeta?.(`confirm_floor:${chatKey}`); return v == null || !Number.isSafeInteger(Number(v)) ? null : Number(v); };
@@ -312,7 +310,7 @@ export function enteredSince(pos, { who = null, avatar = null, messages = [], an
     const mine = entries.filter(e => isSame(e, me, scopeOf(messages, entries)));
     // 明确来源只查一次事实结论；普通对象保留原来源预检和消息/人工区间契约。
     const live = e => (e.source_basis || e.recs?.length || e.menus?.length || knockLive?.(e, { phase: 'prepare' }) !== false)
-        && arrivalLive(e, messages, entries, anchors, knockLive, 'fact', floor);
+        && (arrivalState(e, messages, entries, anchors, knockLive, 'fact', floor) === 'live');
     const segs = avatar ? anchors?.[avatar]?.segments : null;
     const segLive = s => { if (floor != null && s.from >= floor) return true; const atStart = mine.filter(e => num(e.at) === s.from); return !atStart.length || atStart.some(live); };
     if (Array.isArray(segs) && segs.some(s => Number.isFinite(s?.from) && s.from > p && s.from <= messages.length && !emptySegment(s) && segLive(s))) return true;
@@ -341,11 +339,11 @@ export function contactUsed(c, messages, entries = [], opts = {}) {
     if (c.at != null && enteredSince(c.at, { who, avatar, messages, anchors: opts.anchors ?? null, arrivals: entries, knockLive: opts.knockLive, confirmFloor: opts.confirmFloor ?? null })) return true;
     if (!c.usedAt) return !!c.used;
     const u = c.usedAt;
-    if (u.arrivalId) { const e = entries.find(e => e.source_basis?.id === u.arrivalId); return !!e && arrivalLive(e, messages, entries, opts.anchors, opts.knockLive, 'fact', opts.confirmFloor ?? null); }
-    const linked = entries.filter(e => Number(e.at) === u.pos + 1 && e.fp === u.fp
+    if (u.arrivalId) { const e = entries.find(e => e.source_basis?.id === u.arrivalId); return !!e && (arrivalState(e, messages, entries, opts.anchors, opts.knockLive, 'fact', opts.confirmFloor ?? null) === 'live'); }
+    const linked = entries.filter(e => sameSource({ pos: Number(e.at) - 1, fp: e.fp }, u)
         && isSame(e, { who: u.who, avatar: u.avatar }, scopeOf(messages, entries)));
-    if (linked.length) return linked.some(e => arrivalLive(e, messages, entries, opts.anchors, opts.knockLive, 'fact', opts.confirmFloor ?? null));
-    if (messages[u.pos]?.fp !== u.fp) return false;
+    if (linked.length) return linked.some(e => (arrivalState(e, messages, entries, opts.anchors, opts.knockLive, 'fact', opts.confirmFloor ?? null) === 'live'));
+    if (!sameText(messages[u.pos]?.fp, u.fp)) return false;
     if (!u.who) return true;
     return messages.length <= u.pos + 1 || messages.slice(u.pos + 1).some(m => isHis(m, { who: u.who, avatar: u.avatar ?? null }, scopeOf(messages, entries)));
 }

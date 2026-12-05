@@ -14,12 +14,13 @@ import { sharedMatter } from './matters.mjs';
 import { narrationOf, canonicalPart, PARTS } from './timeline.mjs';
 // slot.mjs 也 import 这里（旁白那一格读名单）：两边都只在调用时用对方，循环引用没事
 import { timelineFor, playModeOf, menuDays, paceFor, supplyEligibility } from './slot.mjs';
-import { enteredSince, emptySegment, arrivalLive, confirmFloorOf } from './landing.mjs';
+import { enteredSince, emptySegment, arrivalState, confirmFloorOf } from './landing.mjs';
 import { leadReady } from './eventlead.mjs';
 import { PER_PART } from './knock.mjs';
 import { paceName, MID } from './tempo.mjs';
 import { setupKeyFor, setupKeyOfChat } from './setup-key.mjs';
 import { activeRoster, isCard } from '../extension/sync.mjs';
+import { sameText, sameSource, messageIn } from '../extension/source-valid.mjs';
 
 // 被"引子"挂上门的那几件（活动快到了替它放进口袋，eventlead.eventStep）：按套过日子的菜单（和 eventStep 同一套）判引子自己到点没，
 // 没到点标 early——门上不算到时候了。别的进口袋路径（stepPocket、改期、局势当下）一概不动（T073）
@@ -59,10 +60,10 @@ export function narratorHandoff(store, chatKey) {
     const lit = read(store, `door_lit:${chatKey}`);
     if (lit?.by !== 'narrator') return null;
     const messages = store.currentMessages(chatKey).filter(m => !m.hidden);
-    const source = messages.find(m => m.pos === lit.pos && m.fp === lit.fp);
+    const source = messageIn(messages, lit);   // 旁白交接挂版原字（主件 text）
     if (!source || (messages.at(-1)?.pos ?? 0) - lit.pos > 4) return null;
     const drafts = read(store, `door_handoffs:${chatKey}`);
-    if (drafts && !drafts.some(d => d.pos === lit.pos && d.fp === lit.fp && d.revision === lit.revision && d.who === lit.who && d.way === lit.way && (!d.avatar || d.avatar === lit.avatar))) return null;
+    if (drafts && !drafts.some(d => sameSource(d, lit) && d.revision === lit.revision && d.who === lit.who && d.way === lit.way && (!d.avatar || d.avatar === lit.avatar))) return null;
     const roster = activeRoster((store.getCast(setupKeyFor(store, chatKey)) ?? []));
     const person = resolveIdentity(roster, lit).person;
     return { ...lit, avatar: person?.avatar ?? null, reason: lit.reason || (!person ? '旁白点名的卡身份不唯一或已失效' : null) };
@@ -77,9 +78,9 @@ export function doorHandoffLive(store, chatKey, handoff) {
 export function receiveDoorHandoff(store, records, chatKey, input) {
     const messages = store.currentMessages(chatKey), last = messages.at(-1);
     const pos = input.pos ?? last?.pos, fp = input.fp ?? last?.fp;
-    if (!messages.some(m => !m.hidden && m.pos === pos && m.fp === fp)) return { ok: false, why: '原旁白来源已失效' };
+    if (messageIn(messages.filter(m => !m.hidden), { pos, fp })?.pos !== pos) return { ok: false, why: '原旁白来源已失效' };
     const drafts = read(store, `door_handoffs:${chatKey}`);
-    if (drafts && !drafts.some(d => d.pos === pos && d.fp === fp && d.revision === input.revision && d.who === input.who && d.way === (input.way ?? '') && (d.avatar ?? null) === (input.avatar ?? null))) return { ok: false, why: '原旁白稿本已撤回或换稿' };
+    if (drafts && !drafts.some(d => sameSource(d, { pos, fp }) && d.revision === input.revision && d.who === input.who && d.way === (input.way ?? '') && (d.avatar ?? null) === (input.avatar ?? null))) return { ok: false, why: '原旁白稿本已撤回或换稿' };
     const roster = activeRoster((store.getCast(setupKeyFor(store, chatKey)) ?? []));
     const identity = resolveIdentity(roster, input), person = identity.person;
     const items = doorFor(store, records, chatKey).items;
@@ -97,7 +98,7 @@ export function syncDoorHandoffs(store, records, chatKey, drafts) {
     const byPos = new Map(messages.map(m => [m.pos, m]));
     const rows = drafts.filter(d => d && Number.isInteger(d.pos) && typeof d.fp === 'string'
         && typeof d.revision === 'string' && d.revision.length <= 100
-        && byPos.has(d.pos) && !byPos.get(d.pos).hidden && !byPos.get(d.pos).is_user && byPos.get(d.pos).speaker === 'narrator' && byPos.get(d.pos).fp === d.fp)
+        && byPos.has(d.pos) && !byPos.get(d.pos).hidden && !byPos.get(d.pos).is_user && byPos.get(d.pos).speaker === 'narrator' && sameText(byPos.get(d.pos).fp, d.fp))
         .map(d => ({ pos: d.pos, fp: d.fp, revision: d.revision, who: typeof d.who === 'string' ? d.who.slice(0, 80) : null, way: typeof d.way === 'string' ? d.way.slice(0, 20) : '', avatar: typeof d.avatar === 'string' ? d.avatar : null }));
     store.setMeta(`door_handoffs:${chatKey}`, JSON.stringify(rows));
     const latest = rows.sort((a, b) => a.pos - b.pos).at(-1);
@@ -107,7 +108,7 @@ export function syncDoorHandoffs(store, records, chatKey, drafts) {
         return;
     }
     // 同一稿的拒绝也保留，守卫暂缓不消费它；不在每次同步重建或重报。
-    if (lit?.revision === latest.revision && lit?.fp === latest.fp && lit?.pos === latest.pos && lit?.who === latest.who && lit?.way === latest.way) return;
+    if (lit?.revision === latest.revision && sameSource(lit, latest) && lit?.who === latest.who && lit?.way === latest.way) return;
     receiveDoorHandoff(store, records, chatKey, latest);
 }
 const remoteWay = text => /电话|来电/.test(text ?? '') ? '电话' : /消息|短讯|短信|发来/.test(text ?? '') ? '消息' : '';
@@ -175,7 +176,7 @@ export function doorAt(input = {}) {
         const requestMessage = request && messages.find(m => m.pos === request.at);
         const follower = rel && leaderOf(rel, who, names);
         // 依附者的按钮请求须能核实原指纹；其他人的旧请求行为保留。
-        const requestLive = requestMessage && (Object.hasOwn(request, 'fp') ? !!request.fp && requestMessage.fp === request.fp : !follower && !!requestMessage.is_user);
+        const requestLive = requestMessage && (Object.hasOwn(request, 'fp') ? sameText(requestMessage.fp, request.fp) : !follower && !!requestMessage.is_user);
         const requested = request && ownIdentity(request) && requestLive && last >= request.at && last - request.at <= 8;
         if (!playerRequest && requested && request.fp) playerRequest = { ...request, type: 'button', avatar: card.avatar };
         // 只跟着别人出现的人（关系表"跟着"）：门上不单独挂他——他不单独上门、发消息、打电话，跟着的那人来了他才在（T135）。玩家点名叫他的照旧
@@ -261,7 +262,7 @@ export function cameThisPart(entries, { messages, anchors, knockLive, last, now,
     for (const e of entries) {
         if (!Number.isFinite(Number(e?.at)) || Number(e.at) > last + 1 || partsBetween(rowAt(Number(e.at)), now, parts) !== 0
             // 已到场次数是交付事实；本人首回的 prepare 不能提前占掉另一人的供给名额。
-            || !arrivalLive(e, messages, entries, anchors, knockLive, 'fact', null) || !e.who || came.some(w => same(w, e.who))) continue;
+            || !(arrivalState(e, messages, entries, anchors, knockLive, 'fact', null) === 'live') || !e.who || came.some(w => same(w, e.who))) continue;
         came.push(e.who);
     }
     return came;
@@ -305,7 +306,7 @@ export function doorFor(store, records, chatKey, { present = [], recentUser = ''
     const chat = store.requireChat(chatKey);
     const all = store.currentMessages(chatKey);
     const match = /^(\d+):(.+)$/.exec(anchor ?? '');
-    const messages = match && all[Number(match[1]) - 1]?.fp === match[2] ? all.slice(0, Number(match[1])) : all;
+    const messages = match && messageIn(all, { pos: Number(match[1]) - 1, fp: match[2] }) ? all.slice(0, Number(match[1])) : all;
     // 没给时间线就自己算：场面表判"到时候了"、"先不"过没过这个时段都要它
     timeline ??= timelineFor(store, records, chatKey, messages);
     const options = { present, recentUser, timeline, anchor };

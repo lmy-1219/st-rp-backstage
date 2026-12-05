@@ -78,6 +78,7 @@ import { createServer, VERSION } from './server.mjs';
 import { wantedProxy, proxyActive, proxyEnv } from './proxy.mjs';
 import { setupKeyFor, setupKeyOfChat, progressKeyOfChat } from './setup-key.mjs';
 import { activeRoster, inUse } from '../extension/sync.mjs';
+import { sameText } from '../extension/source-valid.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const arg = name => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
@@ -563,11 +564,11 @@ async function checkTurn({ chatKey, planId, ideas = [], others = [], changes = [
         }).filter(s => s?.fp || (Number.isInteger(s?.pos) && s.pos >= 0));
         if (!sources.length) log(`plan ${planId} turn material has no message source`);
         for (const source of sources) {
-            const m = messagesAtRequest.find(m => (!Number.isInteger(source.pos) || m.pos === source.pos) && (!source.fp || m.fp === source.fp));
+            const m = messagesAtRequest.find(m => (!Number.isInteger(source.pos) || m.pos === source.pos) && (!source.fp || store.historyOf(chatKey).sameText(m.fp, source.fp)));
             if (!m) {
                 invalidMaterial = true;
                 log(`plan ${planId} turn material source is no longer live`);
-            } else if (!evidence.some(a => a.pos === m.pos && a.fp === m.fp)) evidence.push({ pos: m.pos, fp: m.fp });
+            } else if (!evidence.some(a => store.historyOf(chatKey).sameSource(a, m))) evidence.push({ pos: m.pos, fp: m.fp, sid: m.sid ?? undefined });
         }
     };
     // 阶段事实在组装时就保留来源，200 字正文与随后 240 字整行截断都切同一序列。
@@ -589,7 +590,7 @@ async function checkTurn({ chatKey, planId, ideas = [], others = [], changes = [
         const staleReply = store.lastReadyPlan(chatKey)?.id !== planId || store.lastPlan(chatKey)?.id !== planId
             || store.planById(planId)?.node !== nodeText
             || !checkedAt
-            || ![checkedAt, ...evidence].every(a => currentMessages.some(m => m.pos === a.pos && m.fp === a.fp));
+            || ![checkedAt, ...evidence].every((h => a => h.sees(chatKey, a.pos, a.fp, a.sid, 'text'))(store.historyOf(chatKey)));   // 回包时依据那几楼的原字还在（主件 text）
         const costUsd = ((r.usage?.input ?? 0) * p.judgePriceInPerM + (r.usage?.output ?? 0) * p.judgePriceOutPerM) / 1e6;
         // 先完成有效性核对。失效回包仍记实际用量，但不再产生剧情侧副作用。
         records.logAssemble({ chatKey, speaker: '(转向检查)', model: p.judgeModel, servedModel: r.servedModel, status: 'done', usage: r.usage, costUsd, ms: Date.now() - started, raw: r.text });
@@ -609,7 +610,7 @@ async function checkTurn({ chatKey, planId, ideas = [], others = [], changes = [
         const tip = checkedAt;
         if (tip && evidence.length && v.stale?.ids.length) {
             const messages = store.currentMessages(chatKey);
-            if (messages.some(m => m.pos === tip.pos && m.fp === tip.fp)) {
+            if (store.historyOf(chatKey).sees(chatKey, tip.pos, tip.fp, tip.sid, 'text')) {
                 const key = `mind_stale:${planId}`;
                 const raw = store.getMeta(key);
                 let previous = [];
@@ -680,7 +681,7 @@ async function addToPlan({ chatKey, planId, at, basis, input: offeredInput = nul
         requirePlanAttempt(attempt);
         const current = planningInput(store, records, chatKey, { through: Math.max(input.snapshot.through, stablePlanEdge(store.currentMessages(chatKey))?.pos ?? -1) });
         if (store.lastPlan(chatKey)?.id !== planId || current.snapshot.requested !== planId || evaluationState(store, chatKey).basis !== basis || evaluationBasis(current.snapshot, current.scene) !== basis
-            || !input.context.messages.slice(-6).every(a => store.currentMessages(chatKey).some(m => m.pos === a.pos && m.fp === a.fp))) throw new Error('plan_late：短拍依据已变');
+            || !input.context.messages.slice(-6).every((h => a => h.sees(chatKey, a.pos, a.fp, a.sid, 'text'))(store.historyOf(chatKey)))) throw new Error('plan_late：短拍依据已变');
         store.updatePlanAttempt(attempt, { ...r.telemetry, stage: '解析', outputChars: r.text.length });
         const parsed = parsePlan(r.text, { ...planOptions(chatKey), mode: 'beat', sourceIds: planSourceIds(chatKey, brief, at?.pos ?? null) });
         if (!parsed.ok) { store.savePlanPartial(attempt, { partial: r.text, kind: 'format' }); throw new Error(parsed.failure); }
@@ -720,7 +721,7 @@ function prepareState({ chatKey }) {
     let read = [];
     try { read = JSON.parse(store.getMeta(readKey) ?? '[]'); } catch {}
     const seen = new Set(read);
-    const isRead = m => freshAncestorIn(m.fp, seen, p => store.getMeta(`fresh_from:${p}`));
+    const isRead = m => (m.sid && seen.has(`sid:${m.sid}`)) || freshAncestorIn(m.fp, seen, p => store.getMeta(`fresh_from:${p}`));
     const fresh = msgs.slice(-20).filter(m => !isRead(m)).slice(-8);
     if (!fresh.length || records.spentToday() >= cfg.extractor.dailyBudgetUsd) return null;
     const userName = [...msgs].reverse().find(m => m.is_user)?.name ?? null;
@@ -739,7 +740,8 @@ function prepareState({ chatKey }) {
         // 玩家的角色身上的东西只认玩家自己写的（用户 10/13：别的角色给她添的凝胶贴、脸色记成了她的样子）
         const kept = herOwnOnly(grounded(here, n => textAt.get(n)), { isUserAt: n => !!fresh.find(m => m.pos === n)?.is_user, isHer: w => !!userName && sameName(w, userName, roster), posOf: x => x.n });
         store.putStateNotes(chat.story_id, kept.map(x => ({ fp: byPos.get(x.n), who: x.who, aspect: x.aspect, text: x.text })));
-        store.setMeta(readKey, JSON.stringify([...read, ...fresh.map(m => m.fp)].slice(-400)));
+        // T168：读过的楼另记编号（sid:前缀），有号的按号认；旧档只有指纹，走主件旧读法
+    store.setMeta(readKey, JSON.stringify([...read, ...fresh.flatMap(m => m.sid ? [m.fp, `sid:${m.sid}`] : [m.fp])].slice(-400)));
         return kept;
     };
     return { s, fresh, user, apply };
@@ -821,7 +823,7 @@ async function runGlance({ chatKey }) {
 // 最后一场还没收尾的先不存；同一处隔 EP_RETRY 条才再试（一场戏聊得很长时，别每来一条就花一次钱）。
 const EP_MIN = 10, EP_KEEP = 4, EP_MAX = 36, EP_ROUNDS = 4, EP_RETRY = 6;
 const episodeBusy = new Set();
-export const episodeRetryDue = ({ last, from, fp, end, to, force = false }) => force || last?.from !== from || last?.fp !== fp ||
+export const episodeRetryDue = ({ last, from, fp, end, to, force = false }) => force || last?.from !== from || !sameText(last?.fp, fp) ||
     end - (Number.isFinite(last?.end) ? last.end : last?.to ?? -Infinity) >= EP_RETRY;
 // 有卡的人进场（N-292，用户 10/6）：扩展点了"进场"以后调。由头（来联系挑中的、口袋里的事、玩家点的名）＋他和玩家的关系＋到场前那几条
 // → 便宜模型（兴头那一档）理出"怎么来的、为什么来、到场那一刻看得见什么"，记下，他进场后头两回开口时给他（slot.extrasFor）。
@@ -848,19 +850,19 @@ async function leave({ chatKey, who, avatar = null, anchor = null, how = null, m
     if (!avatar || !roster.some(p=>p.avatar===avatar)) return {ok:false,why:'离场身份未能唯一匹配，请确认卡文件'};
     const matches = p => p?.avatar ? p.avatar===avatar : named.length===1 && named[0].avatar===avatar && p?.who===who;
     const msgs = store.currentMessages(chatKey).filter(m => !m.hidden);
-    const last = anchor ? msgs.find(m=>m.pos===anchor.at&&m.fp===anchor.fp) : msgs.at(-1);
+    const last = anchor ? msgs.find(m=>m.pos===anchor.at&&store.historyOf(chatKey).sameText(m.fp,anchor.fp)) : msgs.at(-1);
     if (!last) return { ok: true };
     if (manual) {
         const plans = JSON.parse(store.getMeta(`away_plan:${chatKey}`) ?? '{}') ?? {};
         const key = avatar ?? `name:${who}`;
-        plans[key] = { ...(plans[key] ?? { who, avatar, at: last.pos + 1, fp: last.fp, how }), manual: true, manualAt: { pos: last.pos, fp: last.fp } };
+        plans[key] = { ...(plans[key] ?? { who, avatar, at: last.pos + 1, fp: last.fp, how }), manual: true, manualAt: { pos: last.pos, fp: last.fp, sid: store.historyOf(chatKey).sidFor(last.pos, last.fp) ?? undefined } };
         store.setMeta(`away_plan:${chatKey}`, JSON.stringify(plans));
     }
     // 扩展点的"离场"和同步后看区间关上了（slot.advanceWorld ⑦）会前后脚都来：同一条消息上已经记过他的去向、或正在记，就不再问模型
     const key = `${chatKey}\u0001${avatar}\u0001${last.fp}\u0001${store.awayTailCutRevision(chatKey, last.pos)}`;
     if (leaving.has(key)) return leaving.get(key);
     try {
-        const had = Object.values(JSON.parse(store.getMeta(`away_plan:${chatKey}`) ?? '{}') ?? {}).find(p => matches(p) && p.fp === last.fp && p.at === last.pos + 1);
+        const had = Object.values(JSON.parse(store.getMeta(`away_plan:${chatKey}`) ?? '{}') ?? {}).find(p => matches(p) && store.historyOf(chatKey).sameSource({ pos: Number(p.at) - 1, fp: p.fp }, last));
         if (had && (!manual || had.errands)) return { ok: true, idempotent: true, ...had };
     } catch {}
     const work = leaveNow({ chat, chatKey, who, avatar, msgs: msgs.filter(m=>m.pos<=last.pos), last, how });
@@ -904,8 +906,10 @@ async function leaveNow({ chat, chatKey, who, avatar, msgs, last, how = null }) 
     }
     // 理去向期间原文可能已撤回、角色也可能又离场；迟到的结果不能盖回去。
     try { plans=JSON.parse(store.getMeta(`away_plan:${chatKey}`) ?? '{}') ?? {}; } catch { plans={}; }
-    if (!store.currentMessages(chatKey).some(m=>!m.hidden&&m.fp===last.fp&&m.pos===last.pos)
-        || plans[planKey]?.fp!==minimal.fp || store.awayTailCutRevision(chatKey, through) !== tailCutRevision) {
+    // 离场那一楼这一版的字还在（主件 text），记下的去向还是这一份（同样的字）
+    const now = store.historyOf(chatKey);
+    if (now.where({ origin: chatKey, pos: last.pos, fp: last.fp, sid: last.sid, anchor: 'text' }) !== last.pos || store.currentMessages(chatKey)[last.pos]?.hidden
+        || !now.sameText(plans[planKey]?.fp, minimal.fp) || store.awayTailCutRevision(chatKey, through) !== tailCutRevision) {
         log(`leave ${chatKey} ${who}: 离场来源或去向已变化，忽略迟到回包`);
         return {ok:true,revoked:true};
     }
@@ -956,7 +960,7 @@ async function settleAway({ chatKey, who, avatar = null, reason = '换时段', u
     const firm = { ...tl, today: tl.firmToday, part: tl.firmPart, rows: tl.firmRows, dayOf: tl.firmDayOf };
     let settled = null;
     try { settled = JSON.parse(store.getMeta(`settled:${chatKey}:${who}`) ?? 'null'); } catch {}
-    if (!unanswered && !fallback && settled && settled.fp && messages.some(m => m.pos === settled.pos && m.fp === settled.fp)
+    if (!unanswered && !fallback && settled && settled.fp && store.historyOf(chatKey).sees(chatKey, settled.pos, settled.fp, settled.sid, 'text')
         && settled.day === firm.today && settled.part === firm.part) return skip('这一格时间已经结算过', { ok: true, skipped: true, idempotent: true });
     const busyKey = `${chatKey}\u0001${who}`;
     if (settling.has(busyKey)) return skip('正在结算', { ok: true, skipped: true, busy: true });
@@ -987,7 +991,7 @@ async function settleOnce({ chat, chatKey, messages, last, tl, who, avatar, unan
     const left = person?.since ?? plan?.at ?? null;
     let previous = null;
     try { previous = JSON.parse(store.getMeta(`settled:${chatKey}:${who}`) ?? 'null'); } catch {}
-    if (previous && !messages.some(m => m.pos === previous.pos && m.fp === previous.fp)) previous = null;
+    if (previous && !store.historyOf(chatKey).sees(chatKey, previous.pos, previous.fp, previous.sid, 'text')) previous = null;   // 上回结算挂版原字
     const times = settlementTimes(tl, { departure: left, previous });
     const span = times.away;
     const worldTime = times.world;
@@ -1026,6 +1030,7 @@ async function settleOnce({ chat, chatKey, messages, last, tl, who, avatar, unan
         const got = parseSettle(r.text); if (!got) return skip('回包读不出，原样不动', { ok: false });
         if (!timeBasisLive(store, records, chatKey, timeBasis)) return skip('结算期间时间依据变了，作废这回', { ok: false, stale: true });
         const fp = last.fp, source = { pos: last.pos, fp, day: tl.today, timeBasis };
+    const sid = last.sid ?? undefined;   // T168：结算写下的联系带那一楼的编号（同步读出的消息自带），旧档没有就走主件旧读法
         const addSettle = data => records.addDerived({ ...data, known: [...(data.known ?? []), { basis: source }] });
         // 他按自己的打算办到哪：落成他自己的一条（照去办的落法），下次露面那一格里带着（slot 的主角团那一块）；
         // 这一格时间记一笔推过了——结算没写"打算"也算推过，别再花一回
@@ -1061,7 +1066,7 @@ async function settleOnce({ chat, chatKey, messages, last, tl, who, avatar, unan
         const nextContactStep = () => ++contactStep;
         if (got.contact?.way !== '不' && justLeft) addSettle({ storyId: chat.story_id, fp, type: '心里', text: `${who}想过要${got.contact.way === '上门' ? '过去一趟' : got.contact.way === '电话' ? '打个电话' : '发条消息'}（${String(got.contact.text ?? '').slice(0, 80)}），${neverHere ? '先按下了' : '想想刚分开没多久，先按下了'}`, holder: avatar ?? `name:${who}`, holderName: who, audience: [who], about: who });
         else if (bodyHold) addSettle({ storyId: chat.story_id, fp, type: '心里', text: heldContactText({ who, way: got.contact.way, userName, gate }), holder: avatar ?? `name:${who}`, holderName: who, audience: [who], about: who });
-        else if (got.contact?.way !== '不') store.setMeta(`settled_contact:${chatKey}:${who}`, JSON.stringify({ way: got.contact.way, text: got.contact.text, at: last.pos, fp, basisDay: tl.today, timeBasis, step: nextContactStep(), used: false, ...(fallback ? { from: 'fallback' } : origin ? { origin } : {}) }));
+        else if (got.contact?.way !== '不') store.setMeta(`settled_contact:${chatKey}:${who}`, JSON.stringify({ way: got.contact.way, text: got.contact.text, at: last.pos, fp, sid, basisDay: tl.today, timeBasis, step: nextContactStep(), used: false, ...(fallback ? { from: 'fallback' } : origin ? { origin } : {}) }));
         // 没人接的那一回（waiting.mjs）：再找（发消息、打电话、找上门）→ 门上换成这一回的；放下 → 门上那一项收起（挂在这一条上，删回去就回来）
         if (unans.length) {
             const u = unans[0];
@@ -1076,7 +1081,7 @@ async function settleOnce({ chat, chatKey, messages, last, tl, who, avatar, unan
                 let earlier = null;
                 if (src?.type === 'pocket') { const m = store.menuOf(chatKey).find(x => x.id === Number(src.id)); if (m) earlier = { way: u.how === '打来电话' ? '电话' : '消息', title: m.title ?? '', surface: m.surface ?? '', respond: m.respond ?? '' }; }
                 if (src?.type === 'contact') { try { earlier = JSON.parse(store.getMeta(`settled_contact:${chatKey}:${who}`) ?? 'null')?.earlier ?? null; } catch {} }
-                store.setMeta(`settled_contact:${chatKey}:${who}`, JSON.stringify({ way, text: (got.contact?.way !== '不' && got.contact?.text) || note, at: last.pos, fp, basisDay: tl.today, timeBasis, step: nextContactStep(), used: false, from: 'unanswered', ...(origin ? { origin } : {}), ...(pull ? { pull } : {}), ...(earlier?.surface ? { earlier } : {}) }));
+                store.setMeta(`settled_contact:${chatKey}:${who}`, JSON.stringify({ way, text: (got.contact?.way !== '不' && got.contact?.text) || note, at: last.pos, fp, sid, basisDay: tl.today, timeBasis, step: nextContactStep(), used: false, from: 'unanswered', ...(origin ? { origin } : {}), ...(pull ? { pull } : {}), ...(earlier?.surface ? { earlier } : {}) }));
                 addSettle({ storyId: chat.story_id, fp, type: '心里', text: `${who}找过${userName}没人接，又${way === '上门' ? '找上门去' : way === '电话' ? '打了电话' : '发了一条'}：${note}`.slice(0, 200), holder: avatar ?? `name:${who}`, holderName: who, audience: [who], about: who });
             } else if (result === '放下') {
                 const src = unanswered.item?.source;
@@ -1103,10 +1108,10 @@ async function askAway({ chatKey, pos, fp, asker, askerAvatar, target, targetAva
     if (!cfg.offstage?.enabled || !cfg.offstage?.ask || !s?.baseUrl || !s.apiKey || !s.model || records.spentToday() >= cfg.extractor.dailyBudgetUsd) return { ok: true, skipped: true };
     const chat = store.requireChat(chatKey);
     const messages = store.currentMessages(chatKey);
-    if (!messages.some(m => m.pos === pos && m.fp === fp)) return { ok: true, skipped: true };
+    if (!store.historyOf(chatKey).sees(chatKey, pos, fp, null, 'text')) return { ok: true, skipped: true };
     const visible = records.visible(chatKey);
     const head = `${asker}（${way}）问${target}：`;
-    if (visible.some(r => r.fp === fp && String(r.text).startsWith(head))) return { ok: true, skipped: true, idempotent: true };
+    if (visible.some(r => store.historyOf(chatKey).sameText(r.fp, fp) && String(r.text).startsWith(head))) return { ok: true, skipped: true, idempotent: true };
     const roster = store.getCast(setupKeyOfChat(store, chat)) ?? [], names = roster.map(e => e.name);
     const rawRel = store.relationsOf(setupKeyOfChat(store, chat));
     const rel = rawRel ? normalizeRelations(rawRel) : null;
@@ -1142,7 +1147,8 @@ async function informAway({ chatKey, candidates }) {
     if (!cfg.offstage?.enabled || !s?.baseUrl || !s.apiKey || !s.model || records.spentToday() >= cfg.extractor.dailyBudgetUsd) return { ok: true, skipped: true };
     const chat = store.requireChat(chatKey);
     const live = records.visible(chatKey);
-    const batch = candidates.filter(c => live.some(r => r.id === c.source && r.fp === c.fp && !r.closed_by && !r.superseded_by));
+    const same = store.historyOf(chatKey).sameText;
+    const batch = candidates.filter(c => live.some(r => r.id === c.source && same(r.fp, c.fp) && !r.closed_by && !r.superseded_by));
     if (!batch.length) return { ok: true, skipped: true };
     const started = Date.now();
     try {
@@ -1154,7 +1160,7 @@ async function informAway({ chatKey, candidates }) {
         const current = records.visible(chatKey);
         const counts = new Map();
         for (const d of made) {
-            if (!current.some(x => x.id === d.source && x.fp === d.fp && !x.closed_by && !x.superseded_by)) continue;
+            if (!current.some(x => x.id === d.source && same(x.fp, d.fp) && !x.closed_by && !x.superseded_by)) continue;
             records.addDerived({ storyId: chat.story_id, ...d });
             counts.set(d.holderName, (counts.get(d.holderName) ?? 0) + 1);
         }
@@ -1201,10 +1207,10 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
     const all = store.currentMessages(chatKey);
     const msgs = anchor ? all.filter(m => m.pos < Number(anchor.at)) : all;
     const tip = msgs.at(-1);
-    if (anchor && (!tip || tip.fp !== anchor.fp)) return { ok: false, why: '叩门挂的那条没了' };
+    if (anchor && (!tip || !store.historyOf(chatKey).sameText(tip.fp, anchor.fp))) return { ok: false, why: '叩门挂的那条没了' };
     const pendingArrival = knock ? pendingKnock(store, chatKey) : null;
     const playerKnock = pendingArrival?.avatar === avatar ? pendingArrival : knock
-        ? knocksOf(store, chatKey).findLast(k => k.avatar === avatar && k.at === anchor?.at && k.fp === anchor?.fp) : null;
+        ? knocksOf(store, chatKey).findLast(k => k.avatar === avatar && store.historyOf(chatKey).sameSource({ pos: k.at, fp: k.fp }, { pos: anchor?.at, fp: anchor?.fp })) : null;
     if (mode === 'remote' && unrequestedFollower(store, chatKey, { who, avatar, source: playerKnock?.source, playerRequest: playerKnock?.playerRequest }, { through: tip?.pos ?? -1 })) return { ok: true, skipped: 'follower' };
     // 刚移出就原地拉回来（用户 10/14："不小心把人移出群聊，再原地拉回来就接不上戏了"）：他没走开——不理进场那份、不编"这段时间"、不当他从外头来；
     // 跟着别人出现的人（关系表"跟着"），带他的人眼下就在群里，也一样（他只能跟着那人，不会自己上门）
@@ -1221,7 +1227,7 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
     // 先理好的那份认人、认那一条、也认方式（"你去找他"和"他过来"理出来的不一样）
     // 叩门提前理的那份（knock）：隔了几条也认——怎么来的、为什么来、看得见什么几条之内不会变，省得时机到了再等几十秒
     const briefNear = brief?.knock && Number.isFinite(Number(brief.pos)) && (tip?.pos ?? 0) >= Number(brief.pos) && (tip?.pos ?? 0) - Number(brief.pos) <= 6;
-    if (brief && !((brief.avatar ? brief.avatar === avatar : identities.filter(e=>e.name===brief.who).length===1 && brief.who===who) && (brief.mode ?? 'come') === mode && (brief.way??'')===way && (!brief.origin||brief.origin===origin) && (!brief.sourceVersion||brief.sourceVersion===version) && (brief.fp === (briefTip?.fp ?? '') || briefNear))) brief = null;
+    if (brief && !((brief.avatar ? brief.avatar === avatar : identities.filter(e=>e.name===brief.who).length===1 && brief.who===who) && (brief.mode ?? 'come') === mode && (brief.way??'')===way && (!brief.origin||brief.origin===origin) && (!brief.sourceVersion||brief.sourceVersion===version) && (sameText(brief.fp, briefTip?.fp) || !brief.fp && !briefTip?.fp || briefNear))) brief = null;
     if (prepare && (brief || arriving.has(key))) return { ok: true, prepared: true };
     if (!prepare && !brief && arriving.has(key)) { await arriving.get(key).catch(() => {}); return arrive({ chatKey, who, avatar, mode, way, anchor, knock, handoff }); }
     let offer = null;
@@ -1237,7 +1243,7 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
     if (playModeOf(store,chatKey,getConfig()) === 'memory' && ['pocket','settle','reach'].includes(offer?.from)) offer=null;
     if (!offer && mode !== 'come') offer = { who, avatar, why: '', way: '', from: 'user', lines: [] };
     // 旧元数据没有当前来源版本，只能保留由头；方式须由本次请求/有效交接或当前简报重建。
-    const offerWayLive = offer?.fp === briefTip?.fp && offer?.sourceVersion === version;
+    const offerWayLive = store.historyOf(chatKey).sameText(offer?.fp, briefTip?.fp) && offer?.sourceVersion === version;
     if (offer?.way && !offerWayLive) offer = { ...offer, way: '' };
     // 玩家去找他：他在原地；远程：说好了是消息还是电话，模型答"上门"也不算
     if (offer && mode === 'go') offer = { ...offer, why: [`玩家去找${who}`, offer.lines?.[0], offer.from === 'settle' ? '' : offer.why].filter(Boolean).join('；'), way: '' };
@@ -1312,8 +1318,9 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
     const offeredHow = /电话/.test(offeredWay) ? '电话' : /消息/.test(offeredWay) ? '消息'
         : /^(他过来|去找他|找上门|上门|当面)$/.test(offeredWay) ? '上门' : '';
     const pending = knock ? pendingKnock(store, chatKey) : null;
-    const linked = pending?.who === who && pending.at === at && pending.fp === tip?.fp ? pending
-        : knock ? [...knocksOf(store, chatKey)].reverse().find(k => k.at === at && k.fp === tip?.fp && k.who === who) : null;
+    const same = store.historyOf(chatKey).sameSource, here = { pos: at, fp: tip?.fp };
+    const linked = pending?.who === who && same({ pos: pending.at, fp: pending.fp }, here) ? pending
+        : knock ? [...knocksOf(store, chatKey)].reverse().find(k => same({ pos: k.at, fp: k.fp }, here) && k.who === who) : null;
     const basisDay = linked?.basisDay ?? store.confirmedDayAt?.(chatKey, tip?.pos) ?? storyContext(store, records, chatKey).today;
     const step = linked?.sourceStep ?? (offer?.source ? sourceStep(store, chatKey, { source: offer.source, who, at, fp: tip?.fp }) : null);
     const groundedWhy = offer?.from === 'settle' && offer?.why ? `他这回来是为了说：${offer.why}` : offer?.why || offer?.sent?.surface || '';
@@ -1374,7 +1381,7 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
         }
     } catch (error) { log(`arrive ${chatKey} ${who}: pull failed ${error.message}`); }
     // 保留本次产物 ID 供保存回执补交付依据；原始 fp/status 不变。
-    if (recs.length || menus.length) try { const list = JSON.parse(store.getRawMeta(`arrivals:${chatKey}`) ?? '[]') ?? []; const mine = list.findLast(e => e.who === entry.who && e.at === entry.at && e.fp === entry.fp); if (mine) { if (recs.length) mine.recs = recs; if (menus.length) mine.menus = menus; store.setMeta(`arrivals:${chatKey}`, JSON.stringify(list)); } } catch {}
+    if (recs.length || menus.length) try { const list = JSON.parse(store.getRawMeta(`arrivals:${chatKey}`) ?? '[]') ?? []; const mine = list.findLast(e => e.who === entry.who && store.historyOf(chatKey).sameSource({ pos: e.at, fp: e.fp, sid: e.sid }, { pos: entry.at, fp: entry.fp, sid: entry.sid })); if (mine) { if (recs.length) mine.recs = recs; if (menus.length) mine.menus = menus; store.setMeta(`arrivals:${chatKey}`, JSON.stringify(list)); } } catch {}
     log(`arrive ${chatKey} ${who}: ${arr.how || '-'} (点的：${({ go: '你去找他', come: '让他过来', remote: way ? `他${/电话/.test(way) ? '打电话' : '发消息'}` : '他发消息' })[mode] ?? mode}) ${got ? 'brief' : 'no brief'}`);
     return { ok: true, ...arr };
 }
@@ -2284,7 +2291,7 @@ async function autoTurn({ chatKey, present = [], recentUser = '', peek = false }
     if(found.length) markLeft(store,chatKey,found);
     for(const l of found) leave({chatKey,who:l.who,avatar:l.avatar,anchor:l,how:l.how}).catch(error=>log(`leave plan failed: ${error.message}`));
     const left=takePendingLeft(store,chatKey);
-    const old=left.filter(e=>!found.some(f=>f.at===e.at&&f.fp===e.fp&&f.avatar===e.avatar));
+    const old=left.filter(e=>!found.some(f=>store.historyOf(chatKey).sameSource({pos:f.at,fp:f.fp},{pos:e.at,fp:e.fp})&&f.avatar===e.avatar));
     const pendingState=old.map(e=>`${e.id}:${e.version}:${e.action}:${e.state}`).sort().join('|');
     if(pendingLeftLog.get(chatKey)!==pendingState){pendingLeftLog.set(chatKey,pendingState);if(old.length)log(`auto ${chatKey}: 旧待落实 ${old.length} 件`);}
     const t = turnFor(store, records, chatKey, { present, recentUser, config: cfg });
@@ -2300,7 +2307,7 @@ async function autoTurn({ chatKey, present = [], recentUser = '', peek = false }
             try {
                 const result = await arrive({ chatKey, who: k.who, avatar: k.avatar, mode: k.mode, way: k.way, anchor: { at: k.at, fp: k.fp }, knock: true, handoff: k.handoff ?? null });
                 if (!result.ok) { knock = null; t.complete = false; t.why = result.why; }
-                else if (t.pendingContact?.avatar === k.avatar && k.playerRequest?.fp === t.pendingContact.request.fp) {
+                else if (t.pendingContact?.avatar === k.avatar && store.historyOf(chatKey).sameText(k.playerRequest?.fp, t.pendingContact.request.fp)) {
                     t.pendingContact = null; t.complete = true; t.why = '';
                 }
             } catch (error) { knock = null; t.complete = false; t.why = `建立联系失败：${error.message}`; log(`auto ${chatKey}: arrive for knock failed ${error.message}`); }
@@ -2353,7 +2360,7 @@ function fallbackTick({ chatKey, present = [], answering = false }) {
                     // 冷却从挂上这一下算；没调模型就没跑成的（时间几条内都没确认、闸门拦下）撤掉这一笔，下一轮再试——调过模型的（回包读不出、依据变了）冷却照算，免得每轮花钱
                     save({ from: null, runs: { ...next.runs, [pick.avatar]: { pos: tip.pos, fp: tip.fp } } });
                     log(`auto ${chatKey}: 门上 ${count} 句没人，兜底替${pick.who}结算（牵连 ${pick.score}：${Object.entries(pick.parts).filter(([, v]) => v).map(([k, v]) => `${k}${v}`).join('、')}）`);
-                    const undo = () => { try { const cur = JSON.parse(store.getMeta(`fallback_wait:${chatKey}`) ?? '{}') ?? {}; if (cur.runs?.[pick.avatar]?.fp === tip.fp) { delete cur.runs[pick.avatar]; store.setMeta(`fallback_wait:${chatKey}`, JSON.stringify(cur)); } } catch {} };
+                    const undo = () => { try { const cur = JSON.parse(store.getMeta(`fallback_wait:${chatKey}`) ?? '{}') ?? {}; if (store.historyOf(chatKey).sameText(cur.runs?.[pick.avatar]?.fp, tip.fp)) { delete cur.runs[pick.avatar]; store.setMeta(`fallback_wait:${chatKey}`, JSON.stringify(cur)); } } catch {} };
                     Promise.resolve(settleAway({ chatKey, who: pick.who, avatar: pick.avatar, reason: '兜底', fallback: { turns: count } }))
                         .then(r => { if (r?.skipped || r?.reason === '时间未确认') undo(); log(`auto ${chatKey}: 兜底结算${pick.who}：${r?.ok === false ? `没成（${r.reason ?? (r.stale ? '依据变了' : '回包读不出')}）` : r?.skipped ? '没跑' : r?.contact?.way && r.contact.way !== '不' ? `要${r.contact.way}` : '先不找'}`); }, error => { undo(); log(`auto ${chatKey}: 兜底结算失败 ${error.message}`); });
                 }

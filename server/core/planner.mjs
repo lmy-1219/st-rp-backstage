@@ -23,6 +23,7 @@ import { paceOf, paceNote, spreadLine } from './tempo.mjs';
 import { dateIn, dayNumber } from './timeline.mjs';
 import { sameName } from './setup.mjs';
 import { MENU_EVIDENCE_PROTOCOL, OFFER_HOLD_SPAN, menuEvidenceVersion, menuRecordVersion, menuBoundaryEvidence, citedMenuProof, menuLinkedRecords } from './menu-evidence.mjs';
+import { sameText, messageIn } from '../extension/source-valid.mjs';
 
 // 【怎么排才好看】（章程 J1；T076 收成九条：八条口味＋一条底线）。基调和类别是和玩家的约定。
 // 用户 10/12：开局单的基调写的是日常、喜剧、热血，规划却连着几份排伤病；开局单写好要来的主线在"往后"里推了六份没排进来。
@@ -407,7 +408,7 @@ export function verificationSnapshot(store, records, chatKey, planId, through = 
     // 历史段只补这些对象的材料，不把旧段截掉或没有发送的普通近况完整重送。
     const visible = records.visible(chatKey, { through }).filter(r => r.pos <= through
         && partsSources(recordParts(r)).filter(s => s?.fp || Number.isInteger(s?.pos)).every(s => messages.some(m =>
-            (!Number.isInteger(s.pos) || s.pos === m.pos) && (!s.fp || s.fp === m.fp))));
+            (!Number.isInteger(s.pos) || s.pos === m.pos) && (!s.fp || sameText(s.fp, m.fp)))));
     const history = visible.filter(r => ids.has(r.id) || people.has(r.holder_name) || r.audience?.some(n => people.has(n)) || menu.some(m => r.matter?.menu === m.id)).slice(-60);
     // 新近变化仍能触发旧转向检查；是否额外补进历史段与是否触发检查分别决定。
     const recent = visible.filter(r => r.pos > (plan?.anchor_pos ?? -1) && ['想法', '说', '做', '钱', '关系', '改变'].includes(r.type)).slice(-60);
@@ -472,7 +473,7 @@ export function verificationAgenda(snapshot, scene, state = {}, nowMs = Date.now
 export const verificationSettled = (row, max = 3) => !!row?.tally && (!row.tally.unknown || (row.tally.failures ?? 0) >= max);
 // 缺料补拍（核验没结论时越过核验）两次之间至少隔几楼：配置 planner.stuckBeatGap（默认、范围见 RETRY_AUTO.stuckGap）；每楼都补会把每轮都变成一次规划调用。
 const liveMark = (mark, messages) => !!mark && Number.isInteger(mark.pos)
-    && (!Array.isArray(messages) || !messages.length || messages.some(m => m.pos === mark.pos && (!mark.fp || m.fp === mark.fp)));
+    && (!Array.isArray(messages) || !messages.length || (mark.fp ? !!messageIn(messages, mark) : messages.some(m => m.pos === mark.pos)));
 export function firstVerificationDue(agenda, state, basis) {
     // 无逐项账的旧状态仍兼容 checked；有账后由同依据的尝试记录决定，不能挡下一批。
     if (state.checked === basis && !Object.keys(state.verification ?? {}).length) return false;

@@ -11,6 +11,7 @@ import { confirmedSync, presentAvatars, historyAnchors as pickHistoryAnchors, wr
 import { captureManualLeave, captureSegmentOpen, manualLeaveCardMatches, manualLeaveWriter, segmentOpenArrivalFailure, segmentOpenFailure, writeSegmentOpen } from './presence-write.mjs';
 import { undoBoardSegmentEdit, frozenBoardAvatars, readBoardMarks, boardDecision, boardEditFor, boardRecordMatches, sequenceRevision } from './sync.mjs';
 import { failureView, setStage, stageHtml, cardChoiceHtml } from './lifecycle.mjs';
+import { fillIds, needsIds, uniqueIds, sameText } from './source-valid.mjs';
 
 const MODULE = 'rp_emergence';
 const KEYS = { rule: 'rp_emergence_rule', slot: 'rp_emergence_slot', mid: 'rp_emergence_mid', recall: 'rp_emergence_recall', world: 'rp_emergence_world' };
@@ -1907,6 +1908,25 @@ function watchSetup(chatKey, tries = 0) {
 function chatIds(c) {
     return { stChatId: c.chatId ?? c.getCurrentChatId?.() ?? null, groupId: c.groupId ?? null };
 }
+// 这一楼该用的编号：已有且本窗唯一就用它；没有或重号（复制件后到）就给新号（同 fillIds 口径）
+const floorId = (chat, pos) => uniqueIds(chat.map(m => m?.extra?.rpeSourceId))[pos] ?? crypto.randomUUID();
+// T168 补号（U-347 ①）：每次同步前给本窗没号的楼和旧版本补 rpeSourceId，写进聊天文件。只写这一个字段，正文、send_date、swipes 都不动。
+// 补之前先确认 ST 自带的聊天备份里有现在这份（ST 每存一次聊天就留一份）；找不到就不补，不挡同步，面板提示一句。
+// 不挡这一次同步：同步时排一步（稍后、同一时刻只跑一份）；补了就存档，下一次同步自然把编号带给后台（不另发同步）。
+const IDS_DELAY = 2000;
+function fillChatIds(c, here) {
+    if (state.idsFlight || !needsIds(c.chat) || activeGeneration({ readOnly: true }) || !localHead(c)) return;
+    state.idsFlight = (async () => {
+        const ids = chatIds(c), last = c.chat.at(-1), count = c.chat.length;
+        const name = ids.groupId != null ? ids.stChatId : c.characters?.[c.characterId]?.avatar?.replace(/\.png$/i, '');
+        const backup = await api('chat-backup', { chatKey: state.chatKey, name, count, lastDate: last?.send_date ?? null, integrity: c.chatMetadata?.integrity ?? null })
+            .catch(() => ({ found: false }));
+        if (!here() || !localHead(c) || c.chat.length !== count || c.chat.at(-1) !== last || activeGeneration({ readOnly: true })) return;
+        if (!backup?.found) { state.idsHint = '这个窗还有消息没补隐藏编号：没找到酒馆自带的这份聊天备份，先不补。酒馆下次存档留了备份后会自动补上。'; return; }
+        state.idsHint = null;
+        if (fillIds(c.chat, () => crypto.randomUUID())) await c.saveChat?.();
+    })().catch(error => console.warn('[RP：幕后] 补隐藏编号没做完', error?.message)).finally(() => { state.idsFlight = null; });
+}
 const groupById = (id, c = ctx()) => id == null ? null : c.groups?.find(g => g.id == id) ?? null;
 function currentGroup(c) {
     return groupById(c.groupId, c);
@@ -2271,6 +2291,7 @@ async function syncOnce(force = false, light = false) {
                 && !unclaimedBranch(c) && localHead(c)) await restoreWindowManualMutes(c, here);
             if (!here()) return false;
             if (typeof reconcileBoardState === 'function') await reconcileBoardState();
+            if (typeof fillChatIds === 'function' && here()) setTimeout(() => { if (here()) fillChatIds(c, here); }, IDS_DELAY);
             if (settle && typeof settleCutMutes === 'function' && here() && localHead(c))
                 await settleCutMutes(c, pendingMutes, here);
             if (!active()) return false;
@@ -2285,7 +2306,8 @@ async function syncOnce(force = false, light = false) {
             const reviews = Object.values(c.chatMetadata?.rpeBoardApplied ?? {}).filter(r => {
                 const row = c.chat[r.pos], mark = row?.extra?.rp_board?.people?.[r.review?.markKey];
                 return mark && boardRecordMatches({ status: mark.status ?? mark, decision: mark.rpeDecision?.id }, r)
-                    && fingerprintMessage(row, speakerOf(row, fallbackAvatar(c))) === r.fp;
+                    && (mark.rpeDecision?.sid ? mark.rpeDecision.sid === row.extra?.rpeSourceId
+                        : sameText(fingerprintMessage(row, speakerOf(row, fallbackAvatar(c))), r.fp));
             });
             const ignoredMarks = new Map([...Map.groupBy(reviews, r => r.pos)].map(([pos, records]) => [pos, new Set(records.map(r => r.review.markKey))]));
             const { seq, bodies, pending, doorHandoffs } = buildSequence(c.chat, fallbackAvatar(c), generating, state.boardCast ?? [], ignoredMarks);
@@ -2334,7 +2356,6 @@ async function syncOnce(force = false, light = false) {
             if (state.pendingSyncEpoch === epoch) state.pendingSyncEpoch = null;
             // 记下后台这次认得的序列：生成前用它判断锚点那条是不是已经同步过（anchorCovered）
             state.synced = { chatKey, epoch, seq, hasAnchorProjection: result.hasAnchorProjection };
-            state.boardEditBase = { synced: state.synced, rows: candidate.rows, edits: new Map() };
             // 首次接入或截断后用已提交的场面对齐群静音。
             if (result.added || result.removed || result.edited || result.repaired) changed = true;
             if (claimed) { force = false; continue; }
@@ -3379,8 +3400,9 @@ function mountPanel() {
         $('[data-action="sync"]').hidden = !state.chatKey;
         $('[data-action="confirm"]').hidden = !state.collapsed;
         const warn = $('[data-role="warn"]');
-        warn.hidden = !state.collapsed;
+        warn.hidden = !state.collapsed && !state.idsHint;
         if (state.collapsed) warn.textContent = `这次读到的聊天只有 ${state.collapsed.after} 条，比后台记的 ${state.collapsed.before} 条少了很多。可能是聊天文件出了问题，后台先没跟着删。如果确实是你删的，点"确认"。`;
+        else if (state.idsHint) warn.textContent = state.idsHint;
         $('[data-role="status"]').textContent = !s.enabled ? '已关闭。'
             : !state.chatKey ? '这个窗口没有接入。'
             : !st ? (state.syncing ? '同步中……' : '已接入。')
@@ -4877,7 +4899,7 @@ async function applyAutoClose(l,why,chatKey,valid = () => true) {
     guard();
     if(l.action!=='undo') {
         if(!Number.isInteger(at)||!c.chat[at]) throw Error('来源条号无效');
-        if(l.id&&fingerprintMessage(c.chat[at],speakerOf(c.chat[at],fallbackAvatar(c)))!==l.fp) throw Error('来源消息已改变');
+        if(l.id&&!sameText(fingerprintMessage(c.chat[at],speakerOf(c.chat[at],fallbackAvatar(c))),l.fp)) throw Error('来源消息已改变');
         const decision=classify({kind:'close',segments:((typeof windowAnchors==='function'?windowAnchors(c):c.chatMetadata?.contextIsolation?.anchors)?.[ch.avatar]?.segments)??[],at,
             disabled:!!group.disabled_members?.includes(ch.avatar),
             resident:residentFromStart(c,{avatar:ch.avatar,name:ch.name,firstSnapshot:state.firstMemberSnapshot})});
@@ -4905,7 +4927,7 @@ async function applyAutoClose(l,why,chatKey,valid = () => true) {
         close:async()=>{
             guard();
             if(!Number.isInteger(at)||!c.chat[at]) throw Error('来源条号无效');
-            if(l.id&&fingerprintMessage(c.chat[at],speakerOf(c.chat[at],fallbackAvatar(c)))!==l.fp) throw Error('来源消息已改变');
+            if(l.id&&!sameText(fingerprintMessage(c.chat[at],speakerOf(c.chat[at],fallbackAvatar(c))),l.fp)) throw Error('来源消息已改变');
             const r=await closeSegment(c,{avatar:ch.avatar,name:ch.name,at,
                 resident:residentFromStart(c,{avatar:ch.avatar,name:ch.name,firstSnapshot:state.firstMemberSnapshot}),
                 disabled:!!currentGroup(c)?.disabled_members?.includes(ch.avatar)});
@@ -5006,7 +5028,7 @@ async function pickPresence() {
         guard();
         const x=issues[i],at=chosen.get(i),source=x.event;
         if(!Number.isInteger(at)||at<0||at>=c.chat.length)throw Error('离场条号无效');
-        if(fingerprintMessage(c.chat[source.at],speakerOf(c.chat[source.at],fallbackAvatar(c)))!==source.fp)throw Error('来源消息已改变');
+        if(!sameText(fingerprintMessage(c.chat[source.at],speakerOf(c.chat[source.at],fallbackAvatar(c))),source.fp))throw Error('来源消息已改变');
         const now=c.chatMetadata?.contextIsolation?.anchors?.[x.ch.avatar]?.segments??[];
         if(JSON.stringify(now)!==JSON.stringify(x.segs))throw Error('在场区间已改变，请重新核对');
         const anchor=c.chatMetadata?.contextIsolation?.anchors?.[x.ch.avatar];if(anchor)anchor.rpeManualRevision=crypto.randomUUID();
@@ -5037,30 +5059,6 @@ async function stripDoorMark(id, event = 'read') {
     await c.saveChat();
 }
 
-function followBoardEdit(pos) {
-    const c = ctx(), m = c.chat?.[pos], { synced, boardEditBase: base } = state;
-    const old = base?.edits.get(pos) ?? synced?.seq[pos], people = m?.extra?.rp_board?.people;
-    const journal = c.chatMetadata?.rpeBoardApplied;
-    if (!people || !journal || !old || base?.synced !== synced || base?.rows[pos] !== m || synced.epoch !== state.epoch || synced.chatKey !== state.chatKey
-        || !settings().enabled || !localHead(c) || old.h || m.hidden || m.is_system || !String(m.mes ?? '').trim()) return;
-    const speaker = speakerOf(m, fallbackAvatar(c)), f = fingerprintMessage(m, speaker);
-    const { w, swipes, pending } = sequenceRevision(m, speaker, f, activeGeneration({ readOnly: true }), c.chat.at(-1));
-    if (pending || f === old.f || w !== old.w || w !== (m.swipe_id ?? 0) || old.d !== (m.send_date?.toString() ?? null)
-        || [old.swipes, swipes].some(table => table?.includes(old.f) && table.includes(f))) return;
-    // ST 在 MESSAGE_EDITED 之后保存聊天。原楼纠正和已应用的投影一起换指纹。
-    for (const [avatar, mark] of Object.entries(people)) {
-        const decision = mark?.rpeDecision;
-        const key = `${avatar}:${pos}:${old.f}`, next = `${avatar}:${pos}:${f}`, record = journal[key];
-        if (!decision?.id || decision.fp !== old.f || decision.sw !== w || journal[next]
-            || record?.pos !== pos || record.avatar !== avatar || !boardRecordMatches({ status: mark.status, decision: decision.id }, record)) continue;
-        decision.fp = f;
-        journal[next] = { ...record, fp: f };
-        delete journal[key];
-        for (const entry of Object.values(journal)) if (entry.takesOver?.includes(key))
-            entry.takesOver = entry.takesOver.map(id => id === key ? next : id);
-    }
-    base.edits.set(pos, { f, w, swipes, d: old.d });
-}
 
 const { eventSource, eventTypes } = ctx();
 const on = (name, fn) => { if (eventTypes[name]) eventSource.on(eventTypes[name], fn); };
@@ -5134,7 +5132,6 @@ for (const name of ['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_EDITED', 'MESSA
     });
 }
 on('OAI_PRESET_CHANGED_AFTER', restoreCameraPrompts);
-on('MESSAGE_EDITED', id => followBoardEdit(Number(id)));
 for (const name of ['GENERATION_ENDED', 'GENERATION_STOPPED']) on(name, () => {
     clearPrompts();
     if (state.generation?.epoch === state.epoch || state.pendingSyncEpoch === state.epoch) { state.generation = null; scheduleSync(0); }
@@ -5870,12 +5867,12 @@ async function publishPanelArrivals(shadows) {
         for (const s of shadows) try {
             if (!atTip(s) || s.anchor.rpeManualRevision !== s.revision
                 || s.message.send_date !== s.sentAt
-                || fingerprintMessage(s.message, speakerOf(s.message)) !== s.fp) continue;
+                || !sameText(fingerprintMessage(s.message, speakerOf(s.message)), s.fp)) continue;
             const { anchor, segment, message, ack, chatKey, chat, metadata, avatar, way } = s;
             const trigger = ack.source_basis?.trigger, at = chat.length - 1;
             if (trigger?.revision !== s.doorRevision) continue;
-            if (ack.at != null && ack.at !== at + 1 || ack.fp != null && ack.fp !== s.fp
-                || trigger && (trigger.pos != null && trigger.pos !== at || trigger.fp != null && trigger.fp !== s.fp
+            if (ack.at != null && ack.at !== at + 1 || ack.fp != null && !sameText(ack.fp, s.fp)
+                || trigger && (trigger.pos != null && trigger.pos !== at || trigger.fp != null && !sameText(trigger.fp, s.fp)
                     || trigger.sw != null && trigger.sw !== (s.slot ?? 0)
                     || trigger.sentAt != null && trigger.sentAt !== String(message.send_date ?? ''))) continue;
             const generating = activeGeneration({ readOnly: true });
@@ -6291,7 +6288,7 @@ function drawDays() {
     for (const l of dayLabels) {
         const m = c.chat?.[l.pos];
         const at = document.querySelector(`#chat .mes[mesid="${l.pos}"] .timestamp`);
-        if (!m || !at || fingerprintMessage(m, speakerOf(m, fallbackAvatar(c))) !== l.fp) continue;   // 还没同步过去的、对不上的不标
+        if (!m || !at || !sameText(fingerprintMessage(m, speakerOf(m, fallbackAvatar(c))), l.fp)) continue;   // 还没同步过去的、对不上的不标
         const tag = document.createElement('small');
         tag.className = 'rpe_daylabel';
         tag.textContent = `${l.label}${l.mark ? ' ✎' : ''}`;
@@ -6311,7 +6308,7 @@ function drawBoards() {
     for (const l of boardLabels) {
         const m = c.chat?.[l.pos];
         const at = document.querySelector(`#chat .mes[mesid="${l.pos}"] .timestamp`);
-        if (!m || !at || fingerprintMessage(m, speakerOf(m, fallbackAvatar(c))) !== l.fp) continue;
+        if (!m || !at || !sameText(fingerprintMessage(m, speakerOf(m, fallbackAvatar(c))), l.fp)) continue;
         const tag = document.createElement('small');
         tag.className = 'rpe_boardlabel';
         tag.textContent = boardLabelText(l, !!m.extra?.rp_board);
@@ -6358,6 +6355,8 @@ async function pickBoard(id) {
         <button type="button" class="menu_button" data-role="rpe-board-reset" title="撤销本条纠正，建议确认识别无误再用。">清除此条场面纠正</button>
         <p><small>你定的算数，排在后台自己认的前面；从这条往后，直到之后又有人走了、来了、换了地方。存在这条消息里，跟着聊天文件走，也同步给后台。</small></p>`;
     const epoch = state.epoch, fp = c.groupId && fingerprintMessage(m, speakerOf(m)), sw = m.swipe_id ?? 0;
+    // 纠正挂这一楼的编号（T168）：这一楼没号或和别楼重号就照补号的口径补上，和纠正一起存（只写 extra.rpeSourceId）
+    const sid = fp ? floorId(c.chat, id) : null;
     const touched = new Set();
     let picked = null, clear = false;
     const ok = await c.callGenericPopup(html, c.POPUP_TYPE.CONFIRM, '', {
@@ -6384,7 +6383,7 @@ async function pickBoard(id) {
             for (const card of cards) {
                 const { avatar } = card, value = people[avatar];
                 if (fp && value && (touched.has(avatar) || selected[avatar] && selected[avatar] !== statusValue(card)))
-                    people[avatar] = { ...value, rpeDecision: { id: crypto.randomUUID(), fp, sw, window: JSON.stringify(state.loadedWindow.ids) } };
+                    people[avatar] = { ...value, rpeDecision: { id: crypto.randomUUID(), fp, sw, ...(sid ? { sid } : {}), window: JSON.stringify(state.loadedWindow.ids) } };
             }
             picked = { place: dlg.querySelector('[data-role="rpe-board-place"]')?.value?.trim() ?? '', people };
             return true;
@@ -6392,8 +6391,8 @@ async function pickBoard(id) {
     });
     if (!ok || !picked || ctx().chat?.[id] !== m || !localTarget(c)) return;
     if (state.epoch !== epoch || m.extra?.rp_board !== originalMark
-        || fp && fingerprintMessage(m, speakerOf(m)) !== fp || (m.swipe_id ?? 0) !== sw) return;
-    const previous = m.extra, extra = { ...previous };
+        || fp && !sameText(fingerprintMessage(m, speakerOf(m)), fp) || (m.swipe_id ?? 0) !== sw) return;
+    const previous = m.extra, extra = { ...previous, ...(sid ? { rpeSourceId: sid } : {}) };
     const mark = { ...(picked.place ? { place: picked.place } : {}), ...(Object.keys(picked.people).length ? { people: picked.people } : {}) };
     if (Object.keys(mark).length) extra.rp_board = mark; else delete extra.rp_board;
     state.permissionChanges = (state.permissionChanges ?? 0) + 1;
@@ -6425,7 +6424,7 @@ async function abandonBoardCorrection(id) {
     if (!here() || c.chatMetadata?.rpeBoardApplied !== journal || journal[id] !== record) return;
     const group = currentGroup(c), m = c.chat[record.pos], extra = m?.extra, mark = extra?.rp_board;
     const current = group && readBoardMarks(c, state, group, fallbackAvatar(c), [record.pos]).get(id);
-    if (current?.avatar === record.avatar && current.fp === record.fp && current.status === record.status) {
+    if (current?.avatar === record.avatar && sameText(current.fp, record.fp) && current.status === record.status) {
         const key = current.markKey;
         const { people, ...remaining } = mark, others = { ...people }; delete others[key];
         if (Object.keys(others).length) remaining.people = others;
@@ -6509,7 +6508,7 @@ async function reconcileBoardState() {
         c.chat.forEach(messageId);
         if(!r.owner){
             // 旧记录只迁移所有权，丢弃 before/after；已经标 undone 的记录也不能豁免对账。
-            const fp=e.q.execution?.preparation?.fp,found=sequence.filter(m=>m.fp===fp);
+            const fp=e.q.execution?.preparation?.fp,found=sequence.filter(m=>sameText(m.fp,fp));
             const pos=found.length===1?found[0].pos:-1;
             const added=(r.after??[]).filter(s=>!(r.before??[]).some(b=>JSON.stringify(b)===JSON.stringify(s)));
             e.preparation=r={owner:{source:pos>=0?messageId(c.chat[pos]):null,
@@ -6552,9 +6551,9 @@ async function reconcileBoardState() {
             const afterSource=(m,pos)=>!r.owner.unverified&&messageId(m)!==r.owner.source
                 &&(sourceAt>=0?pos>sourceAt:pos>floor&&!earlier.has(messageId(m)));
             const replyAt=c.chat.findIndex((m,pos)=>afterSource(m,pos)&&!m.is_user&&!m.is_system
-                &&speakerOf(m,fallbackAvatar(c))===e.avatar&&ownReplies.some(s=>s.pos===pos&&s.fp===sequence[pos].fp));
+                &&speakerOf(m,fallbackAvatar(c))===e.avatar&&ownReplies.some(s=>s.pos===pos&&sameText(s.fp,sequence[pos].fp)));
             const cameAt=c.chat.findIndex((m,pos)=>afterSource(m,pos)&&!m.is_system
-                &&laterCame.some(source=>source.pos===pos&&source.fp===fingerprintMessage(m,speakerOf(m,fallbackAvatar(c)))));
+                &&laterCame.some(source=>source.pos===pos&&sameText(source.fp,fingerprintMessage(m,speakerOf(m,fallbackAvatar(c))))));
             const evidence=[replyAt,cameAt].filter(pos=>pos>=0);
             const at=live&&sourceAt>=0?sourceAt+(r.owner.edge==='after'?1:0):evidence.length?Math.min(...evidence):null;
             const muteSupported=automatic.some(x=>x.e.avatar===e.avatar&&x.live&&x.r.muteOwned&&!x.r.muteRelinquished);
@@ -6736,7 +6735,7 @@ async function saveDayMark({ c, m, id, mark, picked, chatKey, epoch, fingerprint
         guard();
         stage = '后台同源回读';
         const read = await api('timeline', { chatKey }); guard();
-        const row = read.rows?.find(r => r.pos === id && r.fp === fingerprint);
+        const row = read.rows?.find(r => r.pos === id && sameText(r.fp, fingerprint));
         if (read.chatKey !== chatKey || !row || String(row.mark ?? '') !== mark) throw Error('后台未核到同一楼的精确标记');
         stage = '结构化时间核验';
         if (!Number.isInteger(row.day) || row.ordinal !== row.day + read.baseDay) throw Error('后台日值无效');

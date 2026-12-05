@@ -59,7 +59,7 @@ import { pendingFor } from './pending.mjs';
 import { doorFor, doorLines } from './door.mjs';
 import { stepWaits, dropTry } from './waiting.mjs';
 import { enteredSince, emptySegment, confirmFloorOf, presenceOpts, presentIn } from './landing.mjs';
-import { arrivalLive, sourceProjection } from './landing.mjs';
+import { arrivalState, sourceProjection } from './landing.mjs';
 import { settleMatters, mattersFor, sharedMatter, matterLines, matterBrief, PURSUE, closeLed, closeIntents, handOf, stageLines, LEAD, INTENT, closeDue, lapseMatters, gapSteps } from './matters.mjs';
 import { optionsFor } from './options.mjs';
 import { findSkip, liveSkips, settleSkip, skipDays, skipPromptLines, firstAfterSkip, skipLines, SKIP_MISSED, skipEvents, skipSize, sceneSkip, sceneSkipLines, SKIP_WINDOW } from './skip.mjs';
@@ -75,6 +75,7 @@ import { withTaste } from './taste.mjs';
 import { datedEvent } from './eventlead.mjs';
 import { setupKeyFor, setupKeyOfChat, progressKeyFor, progressKeyOfChat } from './setup-key.mjs';
 import { activeRoster, inUse, isCard } from '../extension/sync.mjs';
+import { sameText, messageIn, sameSource } from '../extension/source-valid.mjs';
 // 测试里按函数名拆 core 源码运行的宿主，依赖表是把 slot.mjs 的导出整个展开；这两个跟着导出，宿主才拿得到（T154g1）
 export { setupKeyFor, setupKeyOfChat };
 
@@ -274,9 +275,9 @@ function recallKeyFor(store, records, chatKey, speaker, recentUser, rev, timeKey
             || d.input !== input || !d.access.valid() || d.text !== String(recentUser ?? '').trim() || Date.now() - entry.at > AHEAD_TTL_MS
             || messages.length !== d.messages.length + 1 || !last?.is_user || !last.sent_at
             || String(last.text ?? '').trim() !== d.text || basis?.version !== d.basis?.version
-            || !d.basis?.sentAt || messages[d.basis.pos]?.fp !== d.basis.fp || messages[d.basis.pos]?.sent_at !== d.basis.sentAt
+            || !d.basis?.sentAt || messageIn(messages, d.basis)?.sent_at !== d.basis.sentAt
             || recallBasisFor(store, records, chatKey, messages.slice(0, d.messages.length), bases)?.version !== d.basis.version
-            || !d.messages.every((m, i) => m.fp === messages[i]?.fp && m.sent_at === messages[i]?.sent_at)) continue;
+            || !d.messages.every((m, i) => sameText(m.fp, messages[i]?.fp) && m.sent_at === messages[i]?.sent_at)) continue;
         const instance = JSON.stringify([last.pos, last.fp, last.sent_at]);
         if (d.sent && d.sent !== instance) continue;
         d.sent = instance;
@@ -314,7 +315,7 @@ function turnInput(store, chatKey, speaker, anchor, recentUser = '', recent = []
     const match = /^(\d+):(.+)$/.exec(anchor ?? '');
     const end = match ? Number(match[1]) - 1 : Infinity;
     const upto = anchor === 'start' ? [] : messages.filter(m => m.pos <= end);
-    const confirmed = !anchor || upto.at(-1)?.pos === end && upto.at(-1)?.fp === match?.[2];
+    const confirmed = !anchor || upto.at(-1)?.pos === end && sameText(upto.at(-1)?.fp, match?.[2]);
     const roster = [...new Map([...(store.getCast?.(setupKeyFor(store, chatKey)) ?? []), ...memberList(store, chatKey)].map(m => [m.avatar, m])).values()];
     const sees = message => !message.hidden && visibleTo({ message, viewer: speaker === CAMERA ? CAMERA : { avatar: speaker }, roster });
     const matches = m => String(m.text ?? '').slice(-4000).trim() === recentUser.trim();
@@ -482,7 +483,7 @@ export function intimateProgressFor(store, records, chatKey, context = null) {
             .sort((a,b) => a.pos - b.pos || a.id - b.id).slice(-8);
         const pushes = new Set(), refusals = new Set();
         for (const r of s.visible) {
-            const source = s.messages.find(m => m.fp === r.fp);
+            const source = s.messages.find(m => sameText(m.fp, r.fp));
             if (!source?.is_user || !line.谁.includes(source.name) || r.fabricated || r.superseded_by || r.closed_by || !['现在','过去'].includes(r.tense)) continue;
             const other = line.谁.find(n => n !== source.name), text = String(r.text).replace(/[“”「」"']/g, '');
             // 两个完整名字和已发生的动作必须明确；不把拒绝别的事、假设或否定句算进来。
@@ -1108,7 +1109,7 @@ async function memorySlot(store, records, { chatKey, speaker, speakerName, ancho
         const faces = cameraFaces({ roster, board, rel });
         const player = [...messages].reverse().find(m => m.is_user)?.name ?? null;
         const old = visible.filter(r => !guard || guard.keep(r));
-        const privateAt = r => messages.some(m => isPrivate(m) && (m.fp === r.fp || m.pos === r.pos));
+        const privateAt = r => messages.some(m => isPrivate(m) && (sameText(m.fp, r.fp) || m.pos === r.pos));
         // 地点兜底只放共同可用的公开记录；私信/心里/余波留在各人的格里。
         const publicRows = old.filter(r => recordKnownTo(r, player, same) && faces.every(e => recordKnownTo(r, e.name, same))
             && !['心里', '余波'].includes(r.type) && !privateAt(r));
@@ -1264,7 +1265,7 @@ function awayDue(store, chatKey, { speaker, name, userName = null, camera = fals
 
 // 结算认"他在 pos 这条之后进场"的那份进场记录。T150f：只问"他来过、怎么来的"，不问"他在不在"，确认楼不挡（挡了结算里 arrivedAt 恒为空，当面进场的来意记不下来）
 export function arrivalAtPos(arrivals, messages, pos, who, rosterNames, knockLive) {
-    return (Array.isArray(arrivals) ? arrivals : []).findLast(x => x && Number(x.at) === pos + 1 && x.fp === messages.find(m => m.pos === pos)?.fp && sameName(x.who, who, rosterNames) && knockLive?.(x, { phase: 'prepare' }) !== false && arrivalLive(x, messages, arrivals, null, knockLive, 'fact', null)) ?? null;
+    return (Array.isArray(arrivals) ? arrivals : []).findLast(x => x && Number(x.at) === pos + 1 && !!messageIn(messages, { pos, fp: x.fp }) && sameName(x.who, who, rosterNames) && knockLive?.(x, { phase: 'prepare' }) !== false && (arrivalState(x, messages, arrivals, null, knockLive, 'fact', null) === 'live')) ?? null;
 }
 
 // 场记的参与口径只从当前锚点的同一身份投影取得；旧进场不能替未知场面补成在场。
@@ -1285,8 +1286,8 @@ export function slotScene(store, records, { chatKey, speaker, speakerName, ancho
     // T150f：确认楼起的进场记录不再有资格说"他在场"，但他怎么来的、来意只记在它上面：新记录说他从这一楼起在场（面板那行的 since 就是它），这条照常取
     const floor = confirmFloorOf(store, chatKey);
     const valid = e => same(e) && store.knockLiveFor?.(chatKey)?.(e, { phase: 'prepare' }) !== false
-        && (arrivalLive(e, messages, entries, anchors, store.knockLiveFor?.(chatKey), 'prepare', floor)
-            || (floor != null && ['present', 'remote'].includes(row?.status) && Number(e.at) === Number(row.since) && arrivalLive(e, messages, entries, anchors, store.knockLiveFor?.(chatKey), 'prepare', null)));
+        && ((arrivalState(e, messages, entries, anchors, store.knockLiveFor?.(chatKey), 'prepare', floor) === 'live')
+            || (floor != null && ['present', 'remote'].includes(row?.status) && Number(e.at) === Number(row.since) && (arrivalState(e, messages, entries, anchors, store.knockLiveFor?.(chatKey), 'prepare', null) === 'live')));
     const arrival = [...entries, ...(meta ? [meta] : [])].filter(valid).sort((a,b) => a.at - b.at).at(-1) ?? null;
     const arr = arrival ? { ...arrival, ...arrival.brief } : null;
     const spoke = arr && person ? messages.filter(m => m.pos >= arr.at && messageIsPerson(m, person, roster)).length : 0;
@@ -1471,7 +1472,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
         let rp = null;
         try { rp = JSON.parse(store.getMeta?.(`offstage_reply:${chatKey}:${name}`) ?? 'null'); } catch {}
         // 他在回话写下之后开过口，就不再带——按眼下的消息认，他那条删了又带上（不看存下的 used，方案 删消息等于没发生过）
-        if (rp && messages.some(m => m.pos === rp.pos && m.fp === rp.fp) && !messages.some(m => m.pos > (rp.at ?? rp.pos) && !m.is_user && m.name === name)) add(0, replyLines(rp, { name }), 'now', 'moment');
+        if (rp && messageIn(messages, rp) && !messages.some(m => m.pos > (rp.at ?? rp.pos) && !m.is_user && m.name === name)) add(0, replyLines(rp, { name }), 'now', 'moment');
         // "此刻能做的"（options.mjs）要知道他是隔着电话、消息，刚到，还是就在这儿：场面表认的为准，没有就看他这次进场
         stance = scene.stance;
         // 三选一：已经当面碰上了／刚接通、刚到（头两回）／人不在这儿（之后每回）
@@ -1696,8 +1697,9 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
         // 老数据只有 used: true，照旧算用过
         const impAnchor = (anchor ? uptoAnchor(messages, anchor) : messages).at(-1) ?? null;
         const spent = !!imp?.used && (typeof imp.usedAt !== 'object' || !imp.usedAt ? true
-            : messages[imp.usedAt.pos]?.fp === imp.usedAt.fp && !!messages[imp.usedAt.pos + 1] && !messages[imp.usedAt.pos + 1].is_user && sameName(messages[imp.usedAt.pos + 1].name, imp.usedBy, rosterNames));
-        const alive = imp && !spent && messages.some(m => m.pos === imp.at?.pos && (m.fp === imp.at?.fp || !!store.sameMessage?.(m.fp, imp.at?.fp))) && lastPos - imp.at.pos <= IMPULSE_LIFE;
+            : sameText(messages[imp.usedAt.pos]?.fp, imp.usedAt.fp) && !!messages[imp.usedAt.pos + 1] && !messages[imp.usedAt.pos + 1].is_user && sameName(messages[imp.usedAt.pos + 1].name, imp.usedBy, rosterNames));
+        // 兴头挂在那一楼上（旧读法含改稿链：去复读换过字照认），问主件 version
+        const alive = imp && !spent && !!imp.at && (store.historyOf?.(chatKey).sees(chatKey, imp.at.pos, imp.at.fp, imp.at.sid) ?? messages.some(m => m.pos === imp.at.pos && sameText(m.fp, imp.at.fp))) && lastPos - imp.at.pos <= IMPULSE_LIFE;
         // 念头和就地的（冒一句、问你、斗嘴、顺手、亲近）只给起头的那个人；来邀、街上的事给哪个开口的都行
         const own = imp && (imp.kind === '念头' || IN_PLACE.has(imp.kind));
         // 发消息、打电话来的人不拿兴头：那是给在这儿的人的（试玩 10/7："往干燥暖和的后座里挤"给了在路口打电话的人，他就自己钻进了车里）
@@ -2082,7 +2084,7 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
         let kept = [];
         try { kept = liveSkips(JSON.parse(store.getMeta?.(`skips:${chatKey}`) ?? '[]'), messages, dayOf).filter(s => !s.timeBasis || timeBasisLive(store, records, chatKey, s.timeBasis)); } catch {}
         const found = findSkip({ messages, timeRecs, marks, dayOf });
-        if (found && !kept.some(s => s.pos === found.pos && s.fp === found.fp && s.fromDay === found.fromDay && s.toDay === found.toDay)) {
+        if (found && !kept.some(s => sameSource(s, found) && s.fromDay === found.fromDay && s.toDay === found.toDay)) {
             skipNew = { ...found, timeBasis: timeBasisFor(store, records, chatKey, messages.filter(m => m.pos <= found.crossPos)), seen: { pos: lastPos, fp: last.fp } };
             if (store.menuOf && planner?.record !== false) {
                 const menu = menuDays(store, store.menuOf(chatKey), dayOf);
@@ -2221,7 +2223,7 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
             const since = first ? Math.max(0, ...all.filter(r => r.pos < lastPos - 20).map(r => r.id)) : Number(store.getMeta?.(key) ?? 0) || 0;
             const player = [userName, ...(rel && userName ? (p => (p ? [p.名, ...p.又名] : []))(personOf(rel, userName, rosterNames)) : [])].filter(Boolean);
             const made = [...offstageFacts({ visible: all, since, roster, rel, player, userName }), ...reachDeliveries({ visible: all, since, roster })];
-            for (const d of made) if (!all.some(r => r.fp === d.fp && r.holder_name === d.holderName && r.text === d.text)) records.addDerived({ storyId, ...d });
+            for (const d of made) if (!all.some(r => sameText(r.fp, d.fp) && r.holder_name === d.holderName && r.text === d.text)) records.addDerived({ storyId, ...d });
             const maxId = Math.max(since, ...all.map(r => r.id));
             if (first || maxId > since) store.setMeta?.(key, String(maxId));
             // 第一次把仍开着的旧约定也看一遍；往后按记录号前进。同一条、同一人只问一次。
@@ -2239,7 +2241,7 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
                 const offstageKey = `offstage_seen:${chatKey}`;
                 let seen = null;
                 try { seen = JSON.parse(store.getMeta?.(offstageKey) ?? 'null'); } catch {}
-                const markerValid = !!seen && messages.some(m => m.pos === seen.pos && m.fp === seen.fp);
+                const markerValid = !!seen && !!messageIn(messages, seen);
                 const fresh = messages.slice(-2).filter(m => !m.is_user && !(markerValid && m.pos <= seen.pos));
                 if (fresh.length) {
                     const absent = who => { const bp = board?.people?.find(p => sameName(p.name, who, rosterNames)); return bp ? !['present', 'remote'].includes(bp.status) : !here.some(n => sameName(n, who, rosterNames)); };
@@ -2287,7 +2289,7 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
         const earlier = valid ? time.firmRows.find(r => r.pos === previous.pos) : null;
         const before = valid ? { day: previous.day ?? earlier?.day ?? time.firmToday, part: previous.part ?? earlier?.part ?? time.firmPart } : time.firmRows.at(-2);
         const changed = before && (before.day !== time.firmToday || before.part !== time.firmPart);
-        const returned = absences.some(a => a.ended_at && a.days > 0 && messages.some(m => m.fp === a.from_fp && m.pos <= lastPos && (!valid || m.pos > previous.pos)));
+        const returned = absences.some(a => a.ended_at && a.days > 0 && messages.some(m => sameText(m.fp, a.from_fp) && m.pos <= lastPos && (!valid || m.pos > previous.pos)));
         if (changed || returned) {
             const pending = pendingFor(store, records, chatKey, { present, timeline: { ...time, today: time.firmToday, part: time.firmPart, rows: time.firmRows, dayOf: time.firmDayOf } });
             // 主角团的人（用户 10/12，N-363）：最新一份规划里有他的"下一步"、这一格时间还没替他推过，没有待办也结算一次——镜头外接着办（crew.crewPushDue）；
@@ -2524,7 +2526,7 @@ export function beatBrief(store, records, chatKey, input = planningInput(store, 
     const facts = snapshot.facts.map(f => JSON.stringify({ 编号: f.id, 原前史序号: f.index, 开局单版本: f.setupVersion, 原文: f.text, 作用范围: f.scope, 谁知道: f.knownBy }));
     const active = activeIntimate(intimateSetup(store, chatKey));
     const intimate = promptOptionsFor(store, chatKey).tier !== 'SFW' && active.length;
-    const signals = (evaluationState(store, chatKey).pending ?? []).filter(s => !s.at || context.messages.some(m => m.pos === s.at.pos && m.fp === s.at.fp));
+    const signals = (evaluationState(store, chatKey).pending ?? []).filter(s => !s.at || !!messageIn(context.messages, s.at));
     return ['【正在演的这一场和刚发生的结果】', JSON.stringify({ 在哪: scene.place, 谁在场: scene.here, 现在: scene.part, 剧情日: scene.today }),
         ...context.messages.slice(-6).map(m => JSON.stringify({ 位置: m.pos, 指纹: m.fp, 谁: m.name, 原文: m.text })),
         ...lines(context.visible.filter(r => ['做', '说', '了结', '改变', '关系', '消息'].includes(r.type)).slice(-16).map(record)), ...lines(facts), ...lines((scene.world ?? []).map(r => JSON.stringify(r))),
@@ -2543,7 +2545,7 @@ function closeClock(store, chatKey, { messages, dayOf, today }) {
     const close = paceFor(store, chatKey).close;
     let restart = {};
     try { restart = JSON.parse(store.getMeta?.(`matter_restart:${chatKey}`) ?? '{}') ?? {}; } catch {}
-    const at = id => { const x = restart[id]; return x && messages.some(m => m.pos === x.pos && m.fp === x.fp) ? x.pos : null; };
+    const at = id => { const x = restart[id]; return x && messageIn(messages, x) ? x.pos : null; };
     return r => closeDue(r, { messages, dayOf, today, close, restart: at(r.id) });
 }
 
@@ -2562,7 +2564,9 @@ function settleGaps(store, records, chatKey, { storyId, messages, last }) {
     const visible = records.visible(chatKey);
     const steps = gapSteps(gaps, { visible, menu: store.menuOf?.(chatKey) ?? [], done: new Set(done), contOf });
     if (!steps.length) return [];
-    const anchor = messages.find(m => m.pos === plan.anchor_pos && m.fp === plan.anchor_fp) ?? last;
+    // 规划挂楼（T168）：要它的那一楼按主件找，改稿、左滑换版仍是那一楼
+    const anchorAt = store.historyOf?.(chatKey).where({ origin: plan.chat_key ?? chatKey, pos: plan.anchor_pos, fp: plan.anchor_fp, sid: plan.anchor_sid, anchor: 'floor' });
+    const anchor = (anchorAt != null && messages.find(m => m.pos === anchorAt)) || last;
     let restart = {};
     try { restart = JSON.parse(store.getMeta?.(`matter_restart:${chatKey}`) ?? '{}') ?? {}; } catch {}
     for (const st of steps) {
@@ -2691,7 +2695,8 @@ export function verdictOf(store, chatKey, planId) {
     try { v = JSON.parse(store.getMeta?.(`node_verdict:${planId}`) ?? 'null'); } catch {}
     if (!v?.at) return v;
     const cur = store.currentMessages(chatKey)[v.at.pos]?.fp;
-    return cur === v.at.fp || (cur && store.sameMessage?.(cur, v.at.fp)) ? v : null;
+    // 判定依据那一楼：问主件（旧读法含改稿链），没有后台读口时只比字
+    return (store.historyOf ? store.historyOf(chatKey).sees(chatKey, v.at.pos, v.at.fp, v.at.sid) : sameText(cur, v.at.fp) || (cur && store.sameMessage?.(cur, v.at.fp))) ? v : null;
 }
 
 // 这份规划之后发生的、三天以上、推好了、还没为它重新规划过的那次离开。
@@ -2707,7 +2712,7 @@ function backFrom(store, chatKey, plan) {
 export function uptoAnchor(messages, anchor) {
     const fp = /^\d+:(.+)$/.exec(String(anchor ?? ''))?.[1];
     if (!fp) return messages;
-    for (let i = messages.length - 1; i >= 0; i--) if (messages[i].fp === fp) return messages.slice(0, i + 1);
+    for (let i = messages.length - 1; i >= 0; i--) if (sameText(messages[i].fp, fp)) return messages.slice(0, i + 1);
     return messages;
 }
 
@@ -2757,7 +2762,7 @@ export function varyFor(store, { chatKey, speaker, name, userName = null, messag
     if (fresh?.enabled === true && fresh?.ways && fresh.bound?.({ chatKey, speaker }) === true) {
         let saved = null;
         try { saved = JSON.parse(store.getMeta?.(`fresh_ways:${chatKey}:${speaker}`) ?? 'null'); } catch {}
-        if (saved?.ways?.length && messages.slice(-8).some(m => m.fp === saved.fp || (saved.after && m.fp === saved.after))) ways = saved.ways.map(wayOnly).filter(w => w && keepWay(w));
+        if (saved?.ways?.length && messages.slice(-8).some(m => sameText(m.fp, saved.fp) || sameText(m.fp, saved.after))) ways = saved.ways.map(wayOnly).filter(w => w && keepWay(w));
     }
     // 一个人别一个话头刷屏（用户 10/12，方案 叙事节奏与防棘轮）：他最近三条里有两条以上把话头拐到她的身子上——
     // 和用滥的路数一起点出来，接上"这些意思他已经说过好几回……接眼前新的事"。她说已经好了也一样
@@ -2961,7 +2966,7 @@ export function timeBasisFor(store, records, chatKey, messages = store.currentMe
 }
 export function timeBasisLive(store, records, chatKey, basis) {
     const messages = store.currentMessages(chatKey);
-    if (!basis?.sentAt || !messages.some(m => m.pos === basis.pos && m.fp === basis.fp && m.sent_at === basis.sentAt)) return false;
+    if (!basis?.sentAt || messageIn(messages, basis)?.sent_at !== basis.sentAt) return false;
     const current = timeBasisFor(store, records, chatKey, messages.filter(m => m.pos <= basis.pos));
     return current?.day === basis.day && current?.version === basis.version;
 }
@@ -3032,7 +3037,7 @@ export function toldHere(told, id, stage, messages, basisLive = () => true) {
     const live = new Set(messages.map(m => m.fp));
     return (told[id] ?? []).some(t => t === stage || (typeof t === 'object' && t?.stage === stage && live.has(t.fp) && basisLive(t.pos, t.basisDay)) || (String(t).startsWith(`${stage}@`) && live.has(String(t).slice(stage.length + 1))));
 }
-export const liveLongTold = (told, fpAt, basisLive = () => true) => told.filter(t => t && fpAt.get(t.pos) === t.fp && basisLive(t.pos, t.basisDay));
+export const liveLongTold = (told, fpAt, basisLive = () => true) => told.filter(t => t && sameText(fpAt.get(t.pos), t.fp) && basisLive(t.pos, t.basisDay));
 const givenPos = e => typeof e === 'number' ? e : e?.pos;
 export const givenHere = (given, messages, lastPos, same = (a, b) => a === b, basisLive = () => true) => Object.fromEntries(Object.entries(given).map(([k, entries]) => [k, (entries ?? []).filter(e => typeof e === 'number' ? e <= lastPos : messages.some(m => m.pos === e.pos && same(m.fp, e.fp)) && basisLive(e.pos, e.basisDay))]));
 // 约定被了结在哪条上（idea_ref → 那条了结）。程序自己记的"就这么过去了"要按眼下的天数再核一遍：记它的时候天数算错了的不算
@@ -3321,8 +3326,8 @@ function menuFor(store, chatKey, { records = null, isCarded = () => false, scene
         let last = null;
         try { last = JSON.parse(store.getMeta?.(`errand:${chatKey}:${m.id}`) ?? 'null'); } catch {}
         if (Number.isFinite(last)) return at - last >= ERRAND_GAP;
-        if (!last || !uptoMsgs.some(x => x.pos === last.pos && x.fp === last.fp)) return true;
-        if (last.pos === anchorMsg?.pos && last.fp === anchorMsg?.fp) return true;
+        if (!last || !messageIn(uptoMsgs, last)) return true;
+        if (anchorMsg && sameSource(last, anchorMsg)) return true;
         return at - last.pos >= ERRAND_GAP;
     };
     // 到场前的本人想法和已收到的记录，按实际去的人独立于牵头人取。
@@ -3754,7 +3759,8 @@ export function nodeCheckTaken(store, records, chatKey, planId) {
     // 大跳当换幕（D-297，T149a）：这一份规划是跳之前排的、交代跳的那条还在，就顺带问原目标还成立否（不另加触发）
     let jump = null;
     try { jump = JSON.parse(store.getMeta?.(`skip_scene:${chatKey}`) ?? 'null'); } catch {}
-    const live = jump && jump.planId === planId && store.currentMessages(chatKey).some(m => m.pos === jump.pos && m.fp === jump.fp);
+    // 交代跳的那条从正文推出，挂版且原字不变（主件 text）
+    const live = jump && jump.planId === planId && !!store.historyOf?.(chatKey).sees(chatKey, jump.pos, jump.fp, jump.sid, 'text');
     return { continued, queued, ...(live ? { sceneSkip: sceneSkipLines(jump, scaleFor(store, chatKey)) } : {}) };
 }
 
@@ -3807,7 +3813,7 @@ export function writeNodeVerdict(store, chatKey, planId, verdict, at) {
     if (!priority[verdict?.result] || !String(verdict.why ?? '').trim()) return false;
     if (store.lastReadyPlan(chatKey)?.id !== planId || store.lastPlan(chatKey)?.id !== planId) return false;
     const messages = store.currentMessages(chatKey);
-    const live = a => a?.fp && Number.isInteger(a.pos) && messages.some(m => m.pos === a.pos && m.fp === a.fp);
+    const live = a => a?.fp && Number.isInteger(a.pos) && !!messageIn(messages, a);
     if (!live(at)) return false;
     const old = verdictOf(store, chatKey, planId);
     if (old && live(old.at) && (old.at.pos > at.pos || (old.at.pos === at.pos && (priority[old.result] ?? 0) >= priority[verdict.result]))) return false;
@@ -3818,7 +3824,7 @@ export function writeNodeVerdict(store, chatKey, planId, verdict, at) {
 // 写入前重新取菜单、约定、叠场和过期状态，拒绝已经变化的回包。
 export function advanceImpulse(store, records, chatKey, id, at, { expected = null, knownWhy = '' } = {}) {
     const s = storyContext(store, records, chatKey);
-    if (!at?.fp || !s.messages.some(m => m.pos === at.pos && m.fp === at.fp)) return null;
+    if (!at?.fp || !messageIn(s.messages, at)) return null;
     if (expected) {
         if (store.lastReadyPlan(chatKey)?.id !== expected.planId || store.lastPlan(chatKey)?.id !== expected.planId) return null;
         if (JSON.stringify(s.messages.map(m => [m.pos, m.fp])) !== JSON.stringify(expected.messages)) return null;
@@ -3854,7 +3860,7 @@ export function driveMaterial(store, records, chatKey, { seeds = [], prices = nu
     const linksOf = r => [r?.matter?.menu != null ? `menu:${r.matter.menu}` : null].filter(Boolean);
     const owner = r => [r.holder_name ?? s.roster.find(p => p.avatar === r.holder)?.name].filter(Boolean);
     const live = s.visible.filter(r => !r.superseded_by && !r.closed_by);
-    const selected = meta(`world_used:${progressKeyOfChat(store, s.chat)}`, []).filter(r => typeof r === 'object' && s.messages.some(m => m.pos === r.pos && m.fp === r.fp) && s.dayOf(r.pos) === s.today).at(-1);
+    const selected = meta(`world_used:${progressKeyOfChat(store, s.chat)}`, []).filter(r => typeof r === 'object' && !!messageIn(s.messages, r) && s.dayOf(r.pos) === s.today).at(-1);
     const seed = selected && seeds?.find(e => e.i === selected.i);
     if (seed) add('环境', `seed:${seed.i}`, [], seed.text, { kind: '底色', pos: selected.pos });
     for (const e of activeLong(meta(`long_events:${progressKeyOfChat(store, s.chat)}`, []), s.today, { lastPos: s.lastPos }))

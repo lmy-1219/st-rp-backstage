@@ -2,6 +2,7 @@ import { personWord } from './pronoun.mjs';
 import { setupKeyFor, progressKeyFor, correctionCount } from './setup-key.mjs';
 import { MENU_EVIDENCE_PROTOCOL, menuEvidenceVersion, menuBoundaryEvidence, citedMenuProof } from './menu-evidence.mjs';
 import { activeRoster } from '../extension/sync.mjs';
+import { messageIn } from '../extension/source-valid.mjs';
 // 心里压着的事（用户 10/16，小说转卡那边做开局单时的发现："不止是误会，主要是认知错位和角色性格以及剧情条件的关系，这是剧情节奏和拉扯的来源……
 // 同样的还影响'报喜不报忧'这种事——角色心里有事/遇到了事，什么情况会说，不说的时候是什么表现，说的时候会挑在什么场景/时间"）。
 // 他知道一件事、心里压着一件事（误会、秘密、坏消息、心意、打算），不等于他会说。每件旁边带一个处置：说不说、不说时往哪漏、什么条件才说、挑什么场合。
@@ -46,11 +47,11 @@ export function nodeContext(store, chatKey) {
 export function verificationProofLive(row, ctx) {
     const evidence = row?.evidence ?? [], facts = row?.facts ?? [], records = row?.records ?? [];
     return Array.isArray(evidence) && Array.isArray(facts) && Array.isArray(records) && evidence.length + facts.length > 0
-        && evidence.every(a => ctx.messages?.some(m => m.pos === a.pos && m.fp === a.fp))
+        && evidence.every(a => !!messageIn(ctx.messages, a))   // 证据楼的原字还在（主件 text）
         && facts.every(f => ctx.factLive?.(f)) && records.every(r => ctx.recordLive?.(r));
 }
 export function liveMindRevisions(revisions, { messages = [], factLive = () => false, recordLive = () => false } = {}) {
-    const live = a => a && Number.isInteger(a.pos) && !!a.fp && messages.some(m => m.pos === a.pos && m.fp === a.fp);
+    const live = a => a && Number.isInteger(a.pos) && !!a.fp && !!messageIn(messages, a);
     return (Array.isArray(revisions) ? revisions : []).filter(r => {
         if (!r || (r.at != null && !live(r.at))) return false;
         // 旧日志保持原来的末端锚点语义；新日志每项带实际送出的完整来源。

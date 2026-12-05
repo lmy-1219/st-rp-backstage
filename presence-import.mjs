@@ -1,5 +1,6 @@
 import { presenceEvidence, rowsFromChat } from './presence-events.mjs';
 import { fingerprint, isCamera, sequenceRevision, visibleTo } from './sync.mjs';
+import { sameText } from './source-valid.mjs';
 
 const canonical = value => JSON.stringify(value, (_, item) => item && typeof item === 'object' && !Array.isArray(item)
     ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
@@ -21,7 +22,7 @@ function legacyEndpoint({ type, avatar, at, id, record: receipt }, row, { card, 
     if (!ref) return endpoint(side, at, boundary, 'unknown', null, [sourceRef({ ...receipt, id, carrier: receipt.after }, type)], 'source-unavailable');
     const carrier = ref.carrier, channel = open ? channels[ref.way] ?? null : null;
     const persisted = open ? visible(row) && row.speaker === avatar && !row.is_user && row.mes.trim()
-        && receipt.fp === carrier?.fp && receipt.sw === carrier.sw && receipt.sentAt === carrier.sentAt
+        && sameText(receipt.fp, carrier?.fp) && receipt.sw === carrier.sw && receipt.sentAt === carrier.sentAt
         : (receipt.closed || receipt.observed) && String(receipt.after.toDate ?? '') === String(row.send_date ?? '');
     const reason = linked.length > 1 || ref.avatar !== avatar ? 'source-conflict'
         : ref.phase !== 'fact' || !ref.id || !ref.origin || ref.version == null || !(at < originLimit(ref.origin)) ? 'source-unavailable'
@@ -64,17 +65,17 @@ export function importLegacyPresence(input) {
     const avatars = new Set([...cards.map(card => card.avatar), ...Object.keys(anchors)]);
     function matches(ref, at) {
         const row = prefix[at];
-        if (!Number.isSafeInteger(at) || !ref?.fp || !visible(row) || row.fp !== ref.fp
+        if (!Number.isSafeInteger(at) || !ref?.fp || !visible(row) || !sameText(row.fp, ref.fp)
             || ref.sw !== sequenceRevision(chat[at], row.speaker, row.fp, generating, chat[prefix.length - 1]).w
             || !Object.hasOwn(ref, 'sentAt') || ref.sentAt !== (row.send_date ?? null)) return false;
-        const ids = new Set([row.rpeMessageId, row.extra?.rpeMessageId].filter(Boolean));
-        const duplicate = m => [m.rpeMessageId, m.extra?.rpeMessageId].some(id => ids.has(id))
+        // 同文的两条是不是同一条，只认 rpeSourceId（D-418，T168：rpeMessageId 不再读）。从严照旧：
+        // 顶层与 extra 号相异、本窗同号两条、记下的号对不上，都不认；有号的再按主件编号找楼
+        const ids = new Set([row.rpeSourceId, row.extra?.rpeSourceId].filter(Boolean));
+        const duplicate = m => [m.rpeSourceId, m.extra?.rpeSourceId].some(id => ids.has(id))
             || ref.arrivalId && m.extra?.rpeArrival?.id === ref.arrivalId;
-        const id = ref.rpeMessageId ?? ref.messageId;
-        if (ids.size > 1 || id != null && !ids.has(id) || prefix.some((m, i) => i !== at && duplicate(m))) return false;
-        if (ref.sid || row.rpeSourceId || row.extra?.rpeSourceId)
-            return !!ref.sid && locate({ sid: ref.sid, fp: ref.fp, sw: row.swipe_id ?? null }) === at;
-        return id != null || !ids.size && prefix.filter(m => m.fp === ref.fp).length === 1;
+        if (ids.size > 1 || ref.sid != null && !ids.has(ref.sid) || prefix.some((m, i) => i !== at && duplicate(m))) return false;
+        if (ids.size) return !!ref.sid && locate({ sid: ref.sid, fp: ref.fp, sw: row.swipe_id ?? null }) === at;
+        return prefix.filter(m => sameText(m.fp, ref.fp)).length === 1;
     }
     const privateSenders = new Map(), receipts = [];
     for (const fact of suppliedFacts) trace('fact', fact?.avatar, fact?.carrier?.pos, sourceRef(fact ?? {}));
@@ -103,8 +104,8 @@ export function importLegacyPresence(input) {
     for (const { type, avatar, at, id, record } of receipts) trace(type, avatar, at, { id, carrier: record?.after });
     for (const [id, record] of Object.entries(metadata.rpeBoardApplied ?? {})) {
         const { avatar, pos, fp, status } = record ?? {}, row = prefix[pos];
-        const mark = (!forkVerified || pos < fork.cut) && visible(row) && row.fp === fp && id === [avatar, pos, fp].join(':')
-            && !prefix.some((m, at) => at !== pos && m.fp === fp) && issuesAt.get(pos)?.find(d => d.source === 'manual' && d.avatar === avatar
+        const mark = (!forkVerified || pos < fork.cut) && visible(row) && sameText(row.fp, fp) && id === [avatar, pos, fp].join(':')
+            && !prefix.some((m, at) => at !== pos && sameText(m.fp, fp)) && issuesAt.get(pos)?.find(d => d.source === 'manual' && d.avatar === avatar
                 && (row.extra?.rp_board?.people?.[d.key]?.status ?? row.extra?.rp_board?.people?.[d.key]) === status);
         const start = mark ? pos : forkVerified ? Math.min(fork.cut, length) : null;
         trace('rpeBoardApplied', avatar, mark ? pos : null, { id, record });
@@ -141,7 +142,7 @@ export function importLegacyPresence(input) {
             const pieces = fragments.filter(piece => piece.carrier?.pos === at && (scoped || at < oldLength));
             const sender = privateSenders.has(at) ? privateSenders.get(at) : row.speaker;
             if (sender !== avatar && !pieces.some(piece => piece.avatar === avatar)) continue;
-            const carrier = { pos: at, sid: row.extra?.rpeSourceId ?? null, rpeMessageId: row.extra?.rpeMessageId ?? row.rpeMessageId,
+            const carrier = { pos: at, sid: row.extra?.rpeSourceId ?? row.rpeSourceId ?? null,
                 fp: row.fp, sw: row.swipe_id ?? 0, sentAt: row.send_date ?? null };
             const valid = pieces.filter(({ carrier, range }) => Array.isArray(range) && range.length === 2
                 && range.every(Number.isSafeInteger) && range[0] >= 0 && range[0] < range[1] && range[1] <= row.mes.length && matches(carrier, at));

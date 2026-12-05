@@ -2,11 +2,11 @@
 // 之后他是"候着"：玩家回应了 → 进场（远程的进远程区间，门口的进当面区间）；玩家 N 句没回、或者换了时段 → 作废（他没进过场，那条留着，
 // 之后走"等着没人接"那条路，再来就是又一次叩门）。
 // 挂消息的规矩照 landing.mjs：叩门记录 { who, avatar, way, at, fp, verdicts? }——at 是他那条落下的条号、fp 是前一条（他开口前最后一条）的指纹；
-// 前一条没了、他那条换成了别人在说，这次叩门就没发生过（landing.arrivalLive 同一套判法）。
+// 前一条没了、他那条换成了别人在说，这次叩门就没发生过（landing.arrivalState 同一套判法）。
 // 这里只有判定（纯程序、不花钱）：respondedTo 回应判定、knockState 状态机、knockTiming 时机、knockSegmentState／knockLapsed 给场面表的钩子
 //（作废的叩门开的那段区间不算在场；场面表的读口由主窗接）。记录存哪、何时叩、扩展怎么叫他是主窗 1b、1c 的事。
 // 认不出是不是在回他的那几句（asks）交给便宜模型，判了写回记录的 verdicts（"条号:指纹" → true/false），状态机先看它。题材无关。
-import { arrivalLive } from './landing.mjs';
+import { arrivalState } from './landing.mjs';
 import { assertKnockReader } from './store.mjs';
 import { sameIdentity, messageIsPerson } from './cast.mjs';
 import { partsBetween } from './arrival.mjs';
@@ -92,7 +92,7 @@ export function knockState(knock, { messages = [], knocks = [], userName = null,
     const base = { at, message: null, decided: null, unanswered: 0, asks: [] };
     if (!knock?.who || at == null) return { ...base, state: '没发生', why: '记录不全' };
     const mine = knocks.filter(k => sameKnocker(k, knock, roster));
-    if (!arrivalLive(knock, messages, mine.length ? mine : [knock], null, sourceLive)) return { ...base, state: '没发生', why: '挂的那条没了，或者他那条换成了别人在说' };
+    if (!(arrivalState(knock, messages, mine.length ? mine : [knock], null, sourceLive) === 'live')) return { ...base, state: '没发生', why: '挂的那条没了，或者他那条换成了别人在说' };
     const msg = knockMessage(knock, messages, mine.length ? mine : [knock]);
     if (!msg) return { ...base, state: '候着', why: '他那条还在写' };
     const message = { pos: msg.pos, fp: msg.fp };

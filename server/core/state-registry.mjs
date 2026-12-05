@@ -46,10 +46,10 @@ export const TABLES = [
     table('situation_outcomes', 'fp', 'follow-message', 'follow-message', 'YYY', 'A7', { strip: ['tick_id', 'record_id', 'source'] }),
     // —— 第 2 种：按窗口记的表 ——
     table('chats', 'window', 'copy', 'per-window', 'YNY', 'B1', { strip: ['parent_key', 'branch_len'], note: 'open() 手工复制 members/anchors/test_slot/extract_from/extract；anchors 不按第 k 楼截' }),
-    table('chat_seq', 'window', 'none', 'per-window', 'YYY', 'B2', { note: '读口 currentMessages' }),
-    table('plans', 'window', 'follow-parent', 'per-window', 'YYP', 'B3', { strip: ['provider', 'error'], note: '读口 plansOf（historyOf 顺着父窗读，锚点 ≤ 分叉点）；规划编号用第几份代替' }),
-    table('menu', 'window', 'follow-parent', 'follow-owner', 'YYY', 'B4', { strip: ['plan_id', 'pocket_step', 'settled_step', 'conditionStep', 'conditionSteps', 'verification', 'beforeVerification'], note: '读口 menuOf(all:true)' }),
-    table('menu_log', 'window', 'follow-parent', 'per-window', 'YYY', 'B5', { strip: ['item_id', 'by_plan'], note: 'h.sees(chat_key,pos,fp)' }),
+    table('chat_seq', 'window', 'none', 'per-window', 'YYY', 'B2', { note: '读口 currentMessages；sid 列（T168）＝这一楼的 rpeSourceId，挂「楼」，前端补号后随同步带来，来源有效主件 extension/source-valid.mjs 按它认楼，旧行为空按旧读法；不进量尺倒出（分支与父窗同号）' }),
+    table('plans', 'window', 'follow-parent', 'per-window', 'YYP', 'B3', { strip: ['provider', 'error', 'anchor_sid'], note: '读口 plansOf（historyOf 顺着父窗读，锚点 ≤ 分叉点）；规划编号用第几份代替。T168 挂楼：anchor_sid 列＋plan_basis 的 sid，改稿、左滑换版不撤，旧行按主件旧读法' }),
+    table('menu', 'window', 'follow-parent', 'follow-owner', 'YYY', 'B4', { strip: ['plan_id', 'pocket_step', 'settled_step', 'conditionStep', 'conditionSteps', 'verification', 'beforeVerification', 'anchor_sid'], note: '读口 menuOf(all:true)。T168 挂楼：补件的 anchor_sid 列' }),
+    table('menu_log', 'window', 'follow-parent', 'per-window', 'YYY', 'B5', { strip: ['item_id', 'by_plan', 'sid'], note: 'h.sees(chat_key,pos,fp,sid,floor)。T168 挂楼：口袋那一步左滑换版不撤（sid 列；旧行按主件旧读法，旧字和现字同在这一楼版本表里也认）' }),
     table('intimate_progress', 'window', 'follow-parent', 'per-window', 'YYY', 'B6', { strip: ['plan_id'] }),
     table('intimate_stops', 'window', 'follow-parent', 'per-window', 'YYY', 'B7', { strip: ['plan_id'] }),
     table('absences', 'window', 'follow-parent', 'per-window', 'YYP', 'B8', { strip: ['story_status'], note: 'T154i：行按切点过滤（sees，父窗删楼后子窗看父窗的行仍随父窗 chat_seq 变，这是读口不是读过/处理，未动）；读过/处理结果/天数的本窗覆盖存 meta absence_ov，继承来的行不改' }),
@@ -85,8 +85,8 @@ export const META = [
     // C2a/C2b 进场（主窗第十五封：拆成"在不在"和"怎么来的、带什么来意"两行）
     meta('anchors_raw', 'window', 'none', 'copy', 'per-window', 'YNY', 'C2a', { note: '进场·在不在：隔离扩展原样的在场区间；来自 ST 元数据整份，分支不按 k 截。后台读成 chats.anchors（landing.liveAnchors）' }),
     meta('confirm_floor', 'window', 'none', 'none', 'per-window', 'Y?Y', '+新(C2a)', { note: '进场·在不在：确认楼（T150b），总账没有，随 anchors_raw 一起算' }),
-    meta('arrivals', 'window', 'none', 'follow-parent', 'per-window', 'YYY', 'C2b', { note: '进场·怎么来的、带什么来意：每次进场的 how/why/brief/source_basis；sourceProjection 读同局各窗，按 limits 只到分叉点' }),
-    meta('arrived', 'window', 'none', 'none', 'per-window', 'YYY', 'C2b', { note: '进场·怎么来的：最近一次进场的镜像（刚进场的人）。总账 C2 整行记 Y，但代码里只有 arrivals 顺着父窗读，arrived 只读本窗键（T154b 量）' }),
+    meta('arrivals', 'window', 'none', 'follow-parent', 'per-window', 'YYY', 'C2b', { note: '进场·怎么来的、带什么来意：每次进场的 how/why/brief/source_basis；sourceProjection 读同局各窗，按 limits 只到分叉点。T168 挂版（简报、来意按那一版正文写的）：照旧由 source_basis 按楼＋字核，补救 ③ 本就不改写它' }),
+    meta('arrived', 'window', 'none', 'none', 'per-window', 'YYY', 'C2b', { note: '进场·怎么来的：最近一次进场的镜像（刚进场的人）。总账 C2 整行记 Y，但代码里只有 arrivals 顺着父窗读，arrived 只读本窗键（T154b 量）。T168 挂版，同 arrivals' }),
     // C3 到访/离场过程
     meta('arrival_brief', 'window', 'none', 'none', 'cache', 'Y?Y', 'C3', { knows: false, note: '进场前备好的简报，进场时清掉' }),
     meta('arrival_hold', 'window', 'none', 'none', 'cache', 'Y?Y', 'C3', { knows: false }),
@@ -100,7 +100,7 @@ export const META = [
     meta('auto_came', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C3'),
     meta('auto_left', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C3'),
     meta('auto_left_pending', 'window', 'none', 'none', 'cache', 'Y?Y', 'C3', { knows: false }),
-    meta('auto_leave_events', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C3'),
+    meta('auto_leave_events', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C3', { note: 'T168 挂版（从正文推出来的记录）：事件带 sid，同一楼、那一版原字还在才认（主件 anchor text），改稿、换版、删后重发都撤；不找同文替身改挂（D-418，12/05 主窗判断）' }),
     meta('auto_execution', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C3'),
     meta('auto_execution_retired', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C3'),
     // C4 门与路标
@@ -111,12 +111,12 @@ export const META = [
     meta('guide_picks', 'window', 'none', 'none', 'cache', 'YNY', 'C4', { knows: false }),
     meta('guide_shown', 'window', 'none', 'none', 'cache', 'YNY', 'C4', { knows: false }),
     // C5 约定了结/联络判定
-    meta('settled', 'window', 'who', 'none', 'per-window', 'Y?Y', 'C5'),
-    meta('settled_contact', 'window', 'who', 'none', 'per-window', 'Y?Y', 'C5'),
+    meta('settled', 'window', 'who', 'none', 'per-window', 'Y?Y', 'C5', { note: 'T168 挂版（从正文推出：按那一版对话结算的时段）：pos/fp 不再随改稿改写（删补救 ③），改了那一楼就当没结算过；旧记录照旧读' }),
+    meta('settled_contact', 'window', 'who', 'none', 'per-window', 'Y?Y', 'C5', { note: 'T168 挂版（结算推出的联系）：at/fp 不再随改稿改写（删补救 ③）；叩门、进场核对仍走主件旧读法的改稿链（store.sameMessage）' }),
     meta('crew_pushed', 'window', 'who', 'none', 'per-window', 'Y?Y', 'C5'),
     meta('contact_verdict', 'window', 'ver', 'none', 'cache', 'Y?Y', 'C5', { knows: false }),
     meta('contact_verdict_revision', 'window', 'none', 'none', 'counter', 'Y?Y', 'C5', { knows: false }),
-    meta('away_plan', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C5'),
+    meta('away_plan', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C5', { note: 'T168：人工离场来源 manualAt 是玩家在这一楼做的操作，挂楼（带 sid，board 问主件 where，改稿不撤、中间删楼按编号跟着挪）；去向本身（at/fp、errands.settled）从正文推出，挂版。改稿不再改写指纹（删补救 ③），旧记录走主件旧读法' }),
     // C6 认卡/人设
     meta('card_choices', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C6', { note: '谁是哪张卡的选择；改变认人' }),
     meta('persona', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C6', { strip: ['at'], note: '玩家人设（名字、说明）' }),
@@ -232,7 +232,7 @@ export const EXTERNAL = [
     { key: 'st:chatMetadata.rpeManualMuted', ledger: 'E3', status: 'YNY' },
     { key: 'st:chatMetadata.rpeExecution…', ledger: 'E4', status: 'YNY', note: 'rpeExecution rpeLeaveEvents rpeLeaveRetries rpeBoardApplied rpeCardChoices rpeMuteRecovery rpeDoorNoticed' },
     { key: 'st:chatMetadata.other', ledger: 'E5', status: 'YNY' },
-    { key: 'st:message.extra', ledger: 'E6', status: 'YYY', note: 'rp_board rp_vis rp_day rp_door rp_lore rp_fresh rpeSourceId rpeMessageId rpeArrival rpePresence rpePresenceOpen' },
+    { key: 'st:message.extra', ledger: 'E6', status: 'YYY', note: 'rp_board rp_vis rp_day rp_door rp_lore rp_fresh rpeSourceId rpeArrival rpePresence rpePresenceOpen。T168：rpeSourceId 每次同步前补号（swipe_info[i].extra 同号）；面板纠正 rp_board.people[*].rpeDecision 带 sid，挂版（编号＋版号），纠正账键「人:楼:sid:编号」，旧纠正按指纹；rpeMessageId 不再读（同文实例只认 rpeSourceId，主窗 12/05）' },
     { key: 'st:group.disabled_members', ledger: 'E7', status: 'NNN', note: '群静音表，D-405 由扩展对齐' },
 ];
 

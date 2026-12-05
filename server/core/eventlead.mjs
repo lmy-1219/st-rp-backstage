@@ -17,8 +17,9 @@ import { scaleOf, DAY } from './timescale.mjs';
 
 import { sameName } from './setup.mjs';
 import { visOf, wayOf } from './visibility.mjs';
-import { arrivalLive, confirmFloorOf } from './landing.mjs';
+import { arrivalState, confirmFloorOf } from './landing.mjs';
 import { isCard } from '../extension/sync.mjs';
+import { messageIn } from '../extension/source-valid.mjs';
 
 const DONE = new Set(['shown', 'used']);
 const LIVE = new Set(['waiting', 'pocket']);
@@ -26,7 +27,7 @@ const tidy = t => String(t ?? '').trim();
 // 只从仍在当前窗口的结构化进场、通信和结算联系取方式。
 export function availableWays(store, chatKey, who, userName, messages = store.currentMessages?.(chatKey) ?? [], names = []) {
     const same = (a, b) => !!a && !!b && sameName(a, b, names);
-    const live = x => messages.some(m => m.pos === Number(x?.at) && m.fp === x?.fp);
+    const live = x => !!messageIn(messages, { pos: Number(x?.at), fp: x?.fp });
     const ways = new Set();
     const add = way => { const v = wayOf(way); if (['消息', '电话', '上门'].includes(v)) ways.add(v); };
     for (const m of messages) {
@@ -37,13 +38,13 @@ export function availableWays(store, chatKey, who, userName, messages = store.cu
     try { arrivals = JSON.parse(store.getMeta?.(`arrivals:${chatKey}`) ?? '[]'); } catch {}
     let anchors = null;
     try { anchors = JSON.parse(store.requireChat?.(chatKey)?.anchors ?? 'null'); } catch {}
-    for (const a of Array.isArray(arrivals) ? arrivals : []) if (same(a.who, who) && store.knockLiveFor?.(chatKey)?.(a, { phase: 'prepare' }) !== false && arrivalLive(a, messages, arrivals, anchors, store.knockLiveFor?.(chatKey), 'prepare', confirmFloorOf(store, chatKey))) add(a.way ?? a.how);
+    for (const a of Array.isArray(arrivals) ? arrivals : []) if (same(a.who, who) && store.knockLiveFor?.(chatKey)?.(a, { phase: 'prepare' }) !== false && (arrivalState(a, messages, arrivals, anchors, store.knockLiveFor?.(chatKey), 'prepare', confirmFloorOf(store, chatKey)) === 'live')) add(a.way ?? a.how);
     try { const c = JSON.parse(store.getMeta?.(`settled_contact:${chatKey}:${who}`) ?? 'null'); if (c && live(c)) add(c.way); } catch {}
     return [...ways];
 }
 const bare = t => { const s = tidy(t); return s.match(/「([^」]+)」/)?.[1].trim() || s; };
 const read = (store, key, fallback) => { try { return JSON.parse(store.getMeta?.(key) ?? 'null') ?? fallback; } catch { return fallback; } };
-const liveAt = (at, messages = [], store = null, chatKey = null, basisDay = null) => !!at && messages.some(m => m.pos === at.pos && m.fp === at.fp) && (store?.basisLive?.(chatKey, at.pos, basisDay) !== false);
+const liveAt = (at, messages = [], store = null, chatKey = null, basisDay = null) => !!at && !!messageIn(messages, at) && (store?.basisLive?.(chatKey, at.pos, basisDay) !== false);
 export const LEADS_KEY = chatKey => `event_lead:${chatKey}`;
 export const MOVES_KEY = chatKey => `event_moves:${chatKey}`;
 export const ECHO_KEY = chatKey => `event_echo:${chatKey}`;

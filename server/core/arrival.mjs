@@ -4,12 +4,13 @@ import { personWord, renderPronouns } from './pronoun.mjs';
 // 一来一回：镜头那一格里递一句"这一段让他来"（只写到他出现为止，他的话和动作由他自己的卡来）→ 扩展问玩家让不让他进场 →
 // 进场时便宜模型替他理一次"怎么来的、为什么来、到场那一刻看得见什么"→ 他头一回开口的那一格里带上（之前说的话他没听见）。
 // 题材无关：人名、地方都来自聊天和名册。
-import { arrivalLive, emptySegment } from './landing.mjs';
+import { arrivalState, emptySegment } from './landing.mjs';
 import { assertKnockReader } from './store.mjs';
 import { scaleOf, DAY } from './timescale.mjs';
 import { resolveIdentity } from './cast.mjs';
 import { isCard, activeRoster } from '../extension/sync.mjs';
 import { presenceAt } from '../extension/presence.mjs';
+import { messageIn } from '../extension/source-valid.mjs';
 
 // 名册里有卡的人（头像是图片文件；"face:"开头的是没卡的新面孔；镜头那张卡不算）
 // 转出主件的读口（同一个函数，不是第二份）：tools/door-replay.mjs 把 main.mjs 的函数拆出来运行，依赖表由各模块的导出拼成，认得到这几个名字
@@ -220,8 +221,8 @@ export function remoteWayAt(pos, { arrivals = [], anchors = null, members = [], 
     const list = messages ? [...messages].sort((a, b) => (a.pos ?? 0) - (b.pos ?? 0)) : null;
     // T150f：确认楼起的进场记录不再有资格说"他在场"（faced 照旧用带确认楼的核），但"他是隔着电话、消息来的"只记在它上面，开区间的那条（openers）要照常核，否则远程方式丢了
     const fpOk = (e, floor = confirmFloor) => e.source_basis || e.recs?.length || e.menus?.length
-        ? arrivalLive(e, list ?? [], entries, anchors, knockLive, 'prepare', floor)
-        : !list || list.find(m => m.pos === Number(e.at) - 1)?.fp === e.fp;
+        ? (arrivalState(e, list ?? [], entries, anchors, knockLive, 'prepare', floor) === 'live')
+        : !list || !!messageIn(list, { pos: Number(e.at) - 1, fp: e.fp });
     const user = userName ?? (list ? [...list].reverse().find(m => m.is_user && m.name)?.name ?? null : null);
     const marks = (list ?? []).filter(m => m.pos <= pos && m.boardMark).map(m => {
         try { const v = typeof m.boardMark === 'string' ? JSON.parse(m.boardMark) : m.boardMark; return v?.people ? { pos: Number.isFinite(Number(v.pos)) ? Number(v.pos) : m.pos, people: v.people } : null; } catch { return null; }
@@ -302,10 +303,10 @@ export function awaySpan(a, b, timeScale = DAY) {
 export function validAwayPlan(plan, messages, sourceLive = null, knockLive = null) {
     assertKnockReader(knockLive, validAwayPlan);
     // 记这份去向时的最后一条删了：这份去向就没了（试玩 10/7：删掉的那一版里记的"回去喝汤"一直挂着，进场那份照它写了"还没顾上去喝热汤"）
-    if (plan?.fp && Number.isFinite(Number(plan.at)) && !messages.some(m => m.pos === Number(plan.at) - 1 && m.fp === plan.fp)) return null;
+    if (plan?.fp && Number.isFinite(Number(plan.at)) && !messageIn(messages, { pos: Number(plan.at) - 1, fp: plan.fp })) return null;   // 去向挂版（T168）：记它那一楼这一版的字还在
     // 他人到场、用掉了这份去向的那次进场还算数（他那条回复还在、或者正在写）：没了；那次进场不算了，去向回来（方案 删消息等于没发生过）
-    if (plan?.dropped && arrivalLive(plan.dropped, [...messages].sort((a, b) => a.pos - b.pos), [], null, knockLive)) return null;
+    if (plan?.dropped && (arrivalState(plan.dropped, [...messages].sort((a, b) => a.pos - b.pos), [], null, knockLive) === 'live')) return null;
     if (!plan?.errands) return plan;
-    return { ...plan, errands: plan.errands.map(e => e?.settled && (!messages.some(m => m.pos === e.settled.pos && m.fp === e.settled.fp)
+    return { ...plan, errands: plan.errands.map(e => e?.settled && (!messageIn(messages, { pos: e.settled.pos, fp: e.settled.fp })
         || sourceLive?.(e.settled) === false) ? (e.text ?? { ...e, done: undefined, note: undefined, settled: undefined }) : e) };
 }

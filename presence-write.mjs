@@ -56,7 +56,7 @@ const outcome = (stage, reason, status = 'uncovered') => ({ status, stage, reaso
 export function captureManualLeave({ chat, metadata, avatar }, segment, message) {
     const at = segment.to - 1, boundary = stamp(segment);
     const anchor = metadata.contextIsolation?.anchors?.[avatar], revision = anchor?.rpeManualRevision;
-    const signature = row => stamp([draft(row), row.rpeMessageId, row.extra?.rpeMessageId, row.rpeSourceId, row.extra?.rpeSourceId]);
+    const signature = row => stamp([draft(row), row.rpeSourceId, row.extra?.rpeSourceId]);
     const original = signature(message);
     return { segment, message, current: () => chat.length === at + 1 && chat[at] === message
         && metadata.contextIsolation?.anchors?.[avatar] === anchor && anchor?.rpeManualRevision === revision
@@ -73,7 +73,7 @@ export function writeManualLeave({ chat, metadata, chatKey, avatar }, segment, m
     if (!row?.fp || row.hidden || row.is_system || row.revisionPending || !validSlot(row.swipe_id)
         || !validSlot(message?.swipe_id) || extra != null && !object(extra)) return reject('carrier-invalid');
     const sources = idsOf(chat, 'rpeSourceId');
-    if (!sources || !idsOf(chat, 'rpeMessageId')) return reject('instance-id-conflict');
+    if (!sources) return reject('instance-id-conflict');   // 同号、顶层与 extra 相异、畸形号都拒（只认 rpeSourceId）
     const existing = extra?.rpeSourceId ?? message.rpeSourceId;
     const key = opKey(), sid = existing ?? newId();
     if (!validId(key) || !validId(sid) || existing == null && sources.has(sid)) return reject('instance-id-conflict');
@@ -115,7 +115,7 @@ export async function verifyManualLeave(receipt, { current, read }) {
     if (!current()) return unknown('window-changed');
 
     const { metadata, messages } = disk;
-    if (!closed(metadata, receipt) || !idsOf(messages, 'rpeSourceId') || !idsOf(messages, 'rpeMessageId'))
+    if (!closed(metadata, receipt) || !idsOf(messages, 'rpeSourceId'))
         return unknown('archive-boundary');
     const [match, ...copies] = keyMatches(messages, event);
     if (!match || copies.length || stamp(match.event) !== stamp(event) || draft(messages[match.at]) !== receipt.draft)
@@ -157,7 +157,7 @@ export function manualLeaveWriter(proof, { current, prepare, read, report, sched
 
 const idSlot = (obj, field) => [obj != null && Object.hasOwn(obj, field), obj?.[field]];
 const openIds = (m, source = idSlot(m.extra, 'rpeSourceId')) =>
-    stamp([source, idSlot(m, 'rpeSourceId'), idSlot(m, 'rpeMessageId'), idSlot(m.extra, 'rpeMessageId')]);
+    stamp([source, idSlot(m, 'rpeSourceId')]);
 const openColumn = 'rpePresenceOpen', columns = [openColumn, 'rpePresence'];
 const draftShape = m => ['swipe_id', 'swipes', 'swipe_info'].map(key => Object.hasOwn(m, key));
 const openDraft = (m, shape = draftShape(m)) => shape.join(',') + draft(m);
@@ -210,8 +210,8 @@ export function writeSegmentOpen(capture, { result, roster, generating, publicat
     const { chat, at, message, event, originalSid, ids } = capture, { sid } = event.carrier;
     const { extra } = message, records = extra?.[openColumn];
     if ((records !== undefined || Object.hasOwn(extra ?? {}, openColumn)) && !Array.isArray(records)) return reject('event-slot-invalid');
-    const sources = new Set(), messages = new Set();
-    const idSets = [['rpeSourceId', sources], ['rpeMessageId', messages]];
+    const sources = new Set();
+    const idSets = [['rpeSourceId', sources]];
     let prior, otherRef;
     for (const [i, row] of chat.entries()) {
         if (row === message && i !== at) return reject('carrier-duplicated');
@@ -220,7 +220,7 @@ export function writeSegmentOpen(capture, { result, roster, generating, publicat
             const [hasTop, top] = idSlot(row, field), [hasNested, nested] = idSlot(extra, field);
             if (!hasTop && !hasNested) continue;
             const id = hasNested ? nested : top;
-            if (!validId(id) || hasTop && top !== id || used.has(id)) return reject(used === sources ? 'source-id-conflict' : 'message-id-conflict');
+            if (!validId(id) || hasTop && top !== id || used.has(id)) return reject('source-id-conflict');
             used.add(id);
         }
         for (const column of columns) {

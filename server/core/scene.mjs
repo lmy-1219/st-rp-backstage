@@ -1,5 +1,6 @@
 import { driveLines } from './drive.mjs';
 import { resolveIdentity } from './cast.mjs';
+import { sameText } from '../extension/source-valid.mjs';
 // 兴头（D-109 第 2 步，N-225、N-226；D-112、D-113 加"就地"一类）：生活感按场面来。角色回完一条，后台让便宜、读得多的模型（默认 Gemini）看一眼眼下的场面：
 // 出门的——活干完了的空当、接了活还在等、气氛正好、有人高兴兴奋——有人冒个念头（去喝一杯、找个场子），排着的轻松事正好对上，熟人来邀，街上冒件事；
 // 就地的——不换场景、不推剧情时人也在动：没头没尾想起一件往事、一句听来的闲话，问玩家一件好奇的事，两个角色拌嘴，手上干着自己的活，
@@ -48,7 +49,7 @@ export function stillThere(at, messages, same = null) {
     if (!Number.isFinite(pos)) return false;
     const m = (messages ?? []).find(x => x.pos === pos);
     if (!m) return false;
-    return !at.fp || m.fp === at.fp || !!same?.(m.fp, at.fp);
+    return !at.fp || sameText(m.fp, at.fp) || !!same?.(m.fp, at.fp);
 }
 
 // 手边的事（用户 10/2）：在场的人自己弄出来的、还没着落的改变——弄坏的、弄乱的、借了的——给看场面当"顺手"的候选，

@@ -9,12 +9,13 @@
 // 只在他真不在场时算：从等的那条起他自己进了场（打来电话、人到了，landing.enteredSince），这一回等就结束了。题材无关。
 import { partsBetween } from './arrival.mjs';
 import { PARTS } from './timeline.mjs';
+import { sameText, sameSource } from '../extension/source-valid.mjs';
 
 export const WAIT_MSGS = 12;
 export const MAX_TRIES = 3;
 const ATTEMPT = new Set(['pocket', 'contact']);   // 门上那一项是他主动来找的：他牵头的口袋、结算写的要联系
 
-const alive = (messages, at) => !!at && messages[at.pos]?.fp === at.fp;
+const alive = (messages, at) => !!at && sameText(messages[at.pos]?.fp, at.fp);
 // 这一回挂在哪条上：眼下这条之前（含）玩家最近说的那条，不早于 floor；没有就挂在眼下这条
 function mark(messages, floor = 0) {
     const last = messages.at(-1);
@@ -45,7 +46,7 @@ export function stepWaits({ prev = {}, door = [], messages = [], rowAt = () => (
         if (waited && tries.length < MAX_TRIES) {
             const at = mark(messages, since.pos);
             // 玩家那条上已经算过这一回（模型那条重生成了、或者后面只多了模型的话）：不再算
-            if (!tries.some(t => t.pos === at.pos && t.fp === at.fp)) {
+            if (!tries.some(t => sameSource(t, at))) {
                 tries.push(at);
                 due.push({ who: item.who, avatar: item.avatar ?? null, item, since, n: tries.length, at });
             }
@@ -59,7 +60,7 @@ export function stepWaits({ prev = {}, door = [], messages = [], rowAt = () => (
 export function dropTry(waits, who, at) {
     const w = waits?.[who];
     if (!w) return waits;
-    return { ...waits, [who]: { ...w, tries: (w.tries ?? []).filter(t => !(t.pos === at.pos && t.fp === at.fp)) } };
+    return { ...waits, [who]: { ...w, tries: (w.tries ?? []).filter(t => !sameSource(t, at)) } };
 }
 
 // 给结算的那一句：他怎么找的、找的什么事（门上那一项的原话），等了多久

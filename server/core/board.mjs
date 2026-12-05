@@ -11,6 +11,7 @@ import { foldState } from './state.mjs';
 import { sameIdentity, resolveIdentity } from './cast.mjs';
 import { activeRoster, isCard } from '../extension/sync.mjs';
 import { presenceAt } from '../extension/presence.mjs';
+import { sourceIn, messageIn, sameText, sameSource } from '../extension/source-valid.mjs';
 import { knockState } from './knock.mjs';
 import { assertKnockReader } from './store.mjs';
 import { setupKeyFor, setupKeyOfChat, correctionTag } from './setup-key.mjs';
@@ -142,9 +143,10 @@ export function boardAt(input = {}) {
         .filter(person => !solo || person.name !== solo.name || person.avatar === solo.avatar);
     const scope = activeRoster(roster, { choices: input.identityChoices });   // 在用名册：「不用」的卡不存在，不出行
     const matches = (a, b) => sameIdentity(a, b, scope);
-    const basisLive = e => messages.some(m => !m.hidden && m.pos === e.at && m.fp === e.fp)
-        && (e.throughFp == null || messages.some(m => !m.hidden && m.pos === e.through && m.fp === e.throughFp))
-        && (!e.basis || e.basis.every(b => messages.some(m => !m.hidden && m.pos === b.pos && m.fp === b.fp)));
+    const shown = messages.filter(m => !m.hidden);   // 自动进离场从正文推出：挂版原字（主件 text）
+    const basisLive = e => !!messageIn(shown, { pos: e.at, fp: e.fp })
+        && (e.throughFp == null || !!messageIn(shown, { pos: e.through, fp: e.throughFp }))
+        && (!e.basis || e.basis.every(b => messageIn(shown, b)));
     const departures = values(input.departures).filter(e=>beforeFloor(e.at) && basisLive(e) && input.sourceCurrent?.(e)!==false && e.action!=='undo');
     const came = values(input.came).filter(e=>beforeFloor(e.at) && basisLive(e) && input.sourceCurrent?.(e)!==false);
     const firstUser = messages.findIndex(m => m.is_user);
@@ -158,8 +160,8 @@ export function boardAt(input = {}) {
     const dates = messages.some(m => m.sent_at != null) ? messages.reduce((out, m) => { out[number(m.pos) ?? out.length] = m.sent_at == null ? null : String(m.sent_at); return out; }, []) : null;
     // 叩门作废了的（他发来消息、到了门口，玩家没理，knock.mjs）：那次进场不算——他没进过场，开的区间也不算在场（方案 自动进离场与调度）
     const lapsedKnocks = values(input.knocks).filter(k => k?.lapsed && k.who);
-    // 进场挂在他进场后那条回复上（landing.arrivalLive）：他那条删了、后面换成了别人在说，这次进场就不算
-    // ASK-004：给了三态读口（store.sourceStateFor）就分「有效 / 作废 / 查不清」；没给照旧只有有效和作废
+    // 进场挂在他进场后那条回复上（landing.arrivalState）：他那条删了、后面换成了别人在说，这次进场就不算
+    // ASK-004：给了三态读口（store.sourceStateFor，主件 sourceState 作答）就分「有效 / 作废 / 查不清」；没给照旧只有有效和作废
     const read = input.sourceState ?? input.knockLive;
     const stateWith = (e, list) => (e?.knock && lapsedKnocks.some(k=>matches(k,e) && number(k.at)===number(e.at)))
         || (input.sourceState ? read?.(e, { phase: 'prepare' }) === 'dead' : read?.(e, { phase: 'prepare' }) === false)
@@ -214,10 +216,10 @@ export function boardAt(input = {}) {
         // 他最近一次还算数的进场（进场记录里带着怎么来的）
         const mineIn = entries.filter(e => matches(e, person) && Number(e.at) <= pos + 1 && liveEntry(e)).sort((a, b) => Number(a.at) - Number(b.at)).at(-1) ?? carriedArrival(person, segment);
         const meta = input.arrived && beforeFloor(input.arrived.at) && matches(input.arrived, person) ? input.arrived : null;
-        const arrived = meta && (!mineIn || (Number(meta.at) === Number(mineIn.at) && meta.fp === mineIn.fp)) ? meta : mineIn?.how ? { ...mineIn, who: mineIn.who ?? person.name } : null;
+        const arrived = meta && (!mineIn || sameSource({ pos: Number(meta.at), fp: meta.fp }, { pos: Number(mineIn.at), fp: mineIn.fp })) ? meta : mineIn?.how ? { ...mineIn, who: mineIn.who ?? person.name } : null;
         // 开局单里开场不在场的那份去向（opening.mjs）
         const planned = planFor(input.awayPlans, person, scope);
-        const plan = planned?.seed ? (messages.some(m => m.fp === planned.fp) ? planned : null) : validAwayPlan(planned, messages, input.sourceLive, input.knockLive);
+        const plan = planned?.seed ? (messages.some(m => sameText(m.fp, planned.fp)) ? planned : null) : validAwayPlan(planned, messages, input.sourceLive, input.knockLive);
         const events = [
             ...came.filter(c => matches(c, person)).map(c => ({ ...c, kind: 'came' })),
             ...departures.filter(e => matches(e, person)).map(e => ({ ...e, kind: 'leave' })),
@@ -227,10 +229,12 @@ export function boardAt(input = {}) {
         const marked = personMark && markValue(personMark);
         const markedStatus = typeof marked === 'object' ? marked?.status : marked;
         // 人工离场的来源随原楼撤销；后来正常进场/人工在场已经生效时不再拦截。
+        // 人工离场是玩家在这一楼做的操作，挂楼（D-418）：问主件那一楼还在不在、现在第几楼；改稿不撤，删楼才撤
         const manualAt = plan?.manual === true && !plan.seed ? (plan.manualAt ?? { pos: Number(plan.at) - 1, fp: plan.fp }) : null;
+        const manualPos = manualAt && (input.floorOf ?? (ref => sourceIn(messages, ref)))(manualAt);
         const manualSource = [
             ...(['不在', '外头'].includes(markedStatus) ? [{ pos: personMark.pos, fp: messages.find(m => m.pos === personMark.pos)?.fp }] : []),
-            ...(manualAt && messages.some(m => !m.hidden && m.pos === manualAt.pos && m.fp === manualAt.fp) ? [manualAt] : []),
+            ...(manualPos != null && messages.some(m => !m.hidden && m.pos === manualPos) ? [{ ...manualAt, pos: manualPos }] : []),
         ].sort((a, b) => a.pos - b.pos).at(-1);
         const manualAway = manualSource && !(mineIn && Number(mineIn.at) > manualSource.pos)
             && !(segment && segment.from > manualSource.pos)
@@ -321,7 +325,7 @@ function uptoAnchor(messages, anchor) {
     const match = /^(\d+):(.+)$/.exec(String(anchor ?? ''));
     if (!match) return messages;
     const count = Number(match[1]);
-    if (!Number.isInteger(count) || count < 1 || messages[count - 1]?.fp !== match[2]) return messages;
+    if (!Number.isInteger(count) || count < 1 || !sameText(messages[count - 1]?.fp, match[2])) return messages;
     return messages.slice(0, count);
 }
 
@@ -407,6 +411,7 @@ export function boardLoader(store, records, chatKey, { present = null, recentUse
     const sourceCurrent=e=>factCurrent(e,{messages:all,roster,identityChoices});
     const contactStore = { ...store, currentMessages: () => all, requireChat: () => chat, getCast: () => roster, relationsOf: () => relations };
     const done = new Map();
+    let history = null;
     const liveByEntry = new WeakMap();
     const at = (anchor = null) => {
         const messages = uptoAnchor(all, anchor);
@@ -416,7 +421,7 @@ export function boardLoader(store, records, chatKey, { present = null, recentUse
         const readKnock = store.knockLiveFor?.(chatKey, { through });
         const knockLive = readKnock == null ? null : store.deriveReader(readKnock, { through }, { cache: liveByEntry });
         const sourceState = store.sourceStateFor?.(chatKey, { through }) ?? null;
-        const value = boardAt({ sourceState, confirmedContacts: confirmedContacts(contactStore, chatKey, messages.slice(-2), { phase: 'fact' }), messages, marks: messageMarks(messages), stateNotes, anchors, roster, relations, solo, identityChoices, group: !!chat.group_id, arrived, ...(confirmFloor == null ? {} : { confirmFloor }), arrivals, knocks, knockLive, came, departures, sourceCurrent, awayPlans, sourceLive: source => store.sourceLive?.(chatKey, source) !== false, recentUser, timeline: timeline ?? {}, homes });
+        const value = boardAt({ sourceState, confirmedContacts: confirmedContacts(contactStore, chatKey, messages.slice(-2), { phase: 'fact' }), messages, marks: messageMarks(messages), stateNotes, anchors, roster, relations, solo, identityChoices, group: !!chat.group_id, arrived, ...(confirmFloor == null ? {} : { confirmFloor }), arrivals, knocks, knockLive, came, departures, sourceCurrent, awayPlans, floorOf: store.historyOf ? ref => (history ??= store.historyOf(chatKey)).where({ origin: chatKey, ...ref, anchor: 'floor' }) : undefined, sourceLive: source => store.sourceLive?.(chatKey, source) !== false, recentUser, timeline: timeline ?? {}, homes });
         done.set(key, value);
         return value;
     };
@@ -500,9 +505,9 @@ export function departureSource(store, chatKey, avatar, end) {
     const live=input.messages.filter(m=>!m.hidden);
     let events=[];try{events=JSON.parse(store.getMeta?.(`auto_leave_events:${chatKey}`)??'[]')??[];}catch{}
     const event=events.findLast(e=>e.avatar===avatar&&e.action!=='undo'&&e.at===end-1
-        &&live.some(m=>m.pos===e.at&&m.fp===e.fp)&&factCurrent(e,input)
-        &&(e.throughFp==null||live.some(m=>m.pos===e.through&&m.fp===e.throughFp))
-        &&(!e.basis||e.basis.every(b=>live.some(m=>m.pos===b.pos&&m.fp===b.fp))));
+        &&messageIn(live,{pos:e.at,fp:e.fp,sid:e.sid})?.pos===e.at&&factCurrent(e,input)
+        &&(e.throughFp==null||!!messageIn(live,{pos:e.through,fp:e.throughFp}))
+        &&(!e.basis||e.basis.every(b=>messageIn(live,b))));
     if(event)return {at:event.at,fp:event.fp,how:event.how??'自动离场',manual:false};
     const marked=live.find(m=>m.pos===end);
     if(marked){
@@ -514,6 +519,6 @@ export function departureSource(store, chatKey, avatar, end) {
     let plans={};try{plans=JSON.parse(store.getMeta?.(`away_plan:${chatKey}`)??'{}')??{};}catch{}
     const plan=Object.values(plans).find(p=>p?.avatar===avatar&&p.manual===true&&!p.seed);
     const source=plan?.manualAt??(plan?{pos:Number(plan.at)-1,fp:plan.fp}:null);
-    return source&&source.pos===end-1&&live.some(m=>m.pos===source.pos&&m.fp===source.fp)
-        ?{at:source.pos,fp:source.fp,how:'人工离场',manual:true}:null;
+    const at=source&&(store.historyOf?store.historyOf(chatKey).where({origin:chatKey,...source,anchor:'floor'}):sourceIn(live,source));
+    return at!=null&&at===end-1&&live.some(m=>m.pos===at)?{at,fp:live.find(m=>m.pos===at).fp,how:'人工离场',manual:true}:null;
 }

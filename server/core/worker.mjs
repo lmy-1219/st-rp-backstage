@@ -11,6 +11,7 @@ import { boardLoader } from './board.mjs';
 import { shownMenuProofLive } from './menu-evidence.mjs';
 import { setupKeyFor, setupKeyOfChat } from './setup-key.mjs';
 import { inUse } from '../extension/sync.mjs';
+import { sameText } from '../extension/source-valid.mjs';
 
 const MAX_FAILURES = 3;
 const TRANSIENT_RETRY_MS = 10 * 60 * 1000;
@@ -23,7 +24,7 @@ export function createWorker({ store, records, getConfig, clientFactory = create
     let busy = false, runningChatKey = null, timer = null;
     const finalized = new Map(), changed = new Set();
     const signal = () => { for (const f of [...changed]) f(); };
-    const throughOf = chatKey => { const source = finalized.get(chatKey); return source && store.currentMessages(chatKey).some(m => m.pos === source.pos && m.fp === source.fp) ? source.pos : null; };
+    const throughOf = chatKey => { const source = finalized.get(chatKey); return source && store.historyOf(chatKey).sees(chatKey, source.pos, source.fp, source.sid, 'text') ? source.pos : null; };
     let onCommitted = null;
     const afterCommit = async chatKey => { try { await onCommitted?.(chatKey); signal(); } catch (error) { log(`advance after extract ${chatKey}: ${error.message}`); } };
     const lastError = new Map();   // 记账出错提示按窗口记（N-441/D-260）：A 出错不影响 B 的 plan().lastError
@@ -109,7 +110,7 @@ export function createWorker({ store, records, getConfig, clientFactory = create
         const windows = planWindows(messages, done, { from: fromOf(chat), through: throughOf(chatKey) });
         const older = fromOf(chat) > 0 ? planWindows(messages.filter(m => m.pos < fromOf(chat)).concat(messages.at(-1) ?? []), done) : [];
         const pending = windows.flat();
-        const skipped = (records.skipped?.(chat.story_id) ?? []).map(fp => messages.find(m => m.fp === fp)?.pos).filter(Number.isFinite);
+        const skipped = (records.skipped?.(chat.story_id) ?? []).map(fp => messages.find(m => sameText(m.fp, fp))?.pos).filter(Number.isFinite);
         const handoff = handoffs ? store.pendingHandoffs().find(h => h.kind === 'extract' && h.chat_key === chatKey) : null;
         return {
             configured: ready(config), model: config.extractor.provider === 'window' ? '交给窗口' : config.extractor.model,
@@ -223,7 +224,7 @@ export function createWorker({ store, records, getConfig, clientFactory = create
                 if (byWindow) { results.push({ handoff: handOff({ chat, messages, window, context, names, why: '设成了把记账交给窗口做（不走 API）' }) }); break; }
                 if (over) { results.push({ handoff: handOff({ chat, messages, window, context, names, budget: true, why: `今天的花费到了上限（约 ${records.spentToday().toFixed(2)} / ${config.extractor.dailyBudgetUsd}），这一段交给窗口记` }) }); break; }
                 try {
-                    const occurrences = Map.groupBy(messages.filter(m => window.some(source => source.fp === m.fp)), m => m.fp);
+                    const occurrences = Map.groupBy(messages.filter(m => window.some(source => sameText(source.fp, m.fp))), m => m.fp);
                     const originalWindow = window.every(m => occurrences.get(m.fp).filter(o => !m.sent_at || o.sent_at === m.sent_at).length === 1) ? window : null;
                     const currentView = () => {
                         if (!originalWindow || revision === store.syncRevision(chatKey)) return { window: originalWindow };
@@ -293,7 +294,7 @@ export function createWorker({ store, records, getConfig, clientFactory = create
         const chat = store.requireChat(chatKey), deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
         finalized.set(chatKey, source);
         while (true) {
-            if (!store.currentMessages(chatKey).some(m => m.pos === source.pos && m.fp === source.fp)) return { status: 'uncertain', reason: '时间来源已变化' };
+            if (!store.historyOf(chatKey).sees(chatKey, source.pos, source.fp, source.sid, 'text')) return { status: 'uncertain', reason: '时间来源已变化' };
             if (records.isDone(chat.story_id, source.fp)) return { status: 'complete', source };
             if (!chat.extract || !ready(getConfig()) || waiting(chatKey) || lastError.has(chatKey) || Date.now() >= deadline) return { status: 'uncertain', source, reason: lastError.has(chatKey) ? '记账失败，时间未确认' : '时间尚未确认' };
             const notice = new Promise(resolve => {

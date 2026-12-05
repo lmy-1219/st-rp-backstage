@@ -12,6 +12,7 @@ import { visibilityTag, visOf, visibleTo, wayOf } from './visibility.mjs';
 import { measure } from './request-timing.mjs';
 import { weekOf } from './drift.mjs';
 import { messageBasis } from './source-basis.mjs';
+import { freshChain, freshAncestorIn, legacySame, sourceView, sameText, sameSource, sameFloor } from '../extension/source-valid.mjs';
 
 // 按函数对象登记，不导出；只有正式绑定和统一派生 API 能创建合法的来源读口。
 const KNOCK_READERS = new WeakSet();
@@ -225,19 +226,8 @@ export function validSwipeEvidence(x) {
         && x.swipes[x.w] === x.f);
 }
 
-// 异常元数据兜底：正常改稿靠已访问集合防环；256 只防损坏的超长链拖住读取。
-export function* freshChain(fp, previous) {
-    const seen = new Set();
-    for (let i = 0; fp && i < 256 && !seen.has(fp); i++) {
-        seen.add(fp);
-        yield fp;
-        fp = previous(fp);
-    }
-}
-export function freshAncestorIn(fp, seen, previous) {
-    for (const p of freshChain(fp, previous)) if (seen.has(p)) return true;
-    return false;
-}
+// 改稿链（旧读法）收在「来源有效」主件里（T168），这里只转出给老调用方。
+export { freshChain, freshAncestorIn };
 
 // 序列一下子少了很多条，多半是聊天文件塌了（N-51），先不认，等用户确认。
 export function looksCollapsed(oldLength, newLength) {
@@ -302,7 +292,7 @@ export function openStore(file) {
         return before >= 0 && Number.isFinite(point?.day) && (point.day > basisDay || (point.day === basisDay && now >= before && now >= 0));
     };
     const timeProofLive = (chatKey, proof) => {
-        if (!proof?.sentAt || !currentMessages(chatKey).some(m => m.pos === proof.pos && m.fp === proof.fp
+        if (!proof?.sentAt || !currentMessages(chatKey).some(m => m.pos === proof.pos && sameText(m.fp, proof.fp)
             && m.sent_at === proof.sentAt)) return false;
         if (!confirmedPointOf) return true;
         const point = confirmedPointOf(chatKey, proof.pos);
@@ -369,6 +359,9 @@ export function openStore(file) {
     try { db.exec('alter table chat_seq add column swipes text'); } catch {}
     try { db.exec('alter table chat_seq add column board_mark text'); } catch {}
     try { db.exec('alter table chat_seq add column vis text'); } catch {} // SQL NULL 继承旧正文标签，JSON null 明确公开。
+    try { db.exec('alter table chat_seq add column sid text'); } catch {}   // T168：这一楼的 rpeSourceId（前端补号后随同步带来；旧行为空，按旧读法认）
+    // T168：新记录挂上楼的编号（rpeSourceId）；旧行为空，按旧读法认。挂楼还是挂版见 state-registry
+    for (const [table, col] of [['plans', 'anchor_sid'], ['menu', 'anchor_sid'], ['menu_log', 'sid']]) try { db.exec(`alter table ${table} add column ${col} text`); } catch {}
     // 清掉挂在空消息上的改稿链（试玩 10/7）：生成时的空占位被当成改稿，空消息的指纹人人一样，把不相干的几条串到了一起——
     // 昨天的"此刻的样子"、旧账的接续跟着链跑到了今天的消息上。以后同步不再挂（sync 里滤掉），这里把已经挂上的拆掉；没有就不动
     try {
@@ -608,9 +601,10 @@ export function openStore(file) {
         const sourceOf = record => {
             if (record.status !== 'ok' || record.source_basis || jobs && (record.source_unknown !== false || !jobs.has(record.job_id))) return null;
             const message = messages.get(record.pos);
-            if (!message || message.fp !== record.fp || !projected && !message.sent_at) return null;
+            // 记账记录挂版原字（从正文推出）：那一楼这一版的字（主件 sameText），出处实例再核编号外的版凭据
+            if (!message || !sameText(message.fp, record.fp) || !projected && !message.sent_at) return null;
             const raw = record.source_instance, ref = typeof raw === 'string' ? fromJson(raw) : raw;
-            if (!projected && raw != null && (ref?.ambiguous || ref?.pos !== message.pos || ref.fp !== message.fp || ref.sentAt !== message.sent_at
+            if (!projected && raw != null && (ref?.ambiguous || !sameSource(ref, message) || ref.sentAt !== message.sent_at
                 || (ref.sw !== message.sw && !(ref.legacy && ref.sw == null)) || (ref.revision != null && ref.revision !== message.doorRevision))) return null;
             return message;
         };
@@ -765,23 +759,28 @@ export function openStore(file) {
     const awayTailCuts = new Map();
     const awayTailCutRevision = (chatKey, pos) => awayTailCuts.get(chatKey)?.findLast(cut => cut.from <= pos)?.revision ?? 0;
 
+    // 补救 ①（删不掉，写进回执）：尾删时清掉被删楼上的人工离场和去向。
+    // 旧档：没编号的人工离场只有楼号加指纹，她库里旧去向也没有 send_date 之类凭据，尾删后同文同楼补回分不出来，只能写时清（批 4 删）。
+    // 新记录：manualAt 带编号，这里按编号找楼；但去向本身（at/fp）的读口（validAwayPlan 等）还没问主件，第 4 条收完那几处再删这一段
     function cutAwayPlans(chatKey, oldRows, from) {
         const key = `away_plan:${chatKey}`, plans = fromJson(getRawMeta(key));
+        const ownedAt = ref => ref?.sid ? oldRows.findIndex(r => r.sid === ref.sid) : Number.isInteger(ref?.pos) && !!ref.fp && oldRows[ref.pos]?.fp === ref.fp ? ref.pos : -1;
         const owned = (pos, fp) => Number.isInteger(pos) && !!fp && oldRows[pos]?.fp === fp;
         let changed = false;
         for (const [avatar, plan] of Object.entries(plans ?? {})) {
-            const manual = plan?.manualAt;
-            if (plan?.manual !== true || plan.seed || !owned(manual?.pos, manual?.fp)) continue;
-            const manualGone = manual.pos >= from;
+            const manual = plan?.manualAt, manualPos = ownedAt(manual);
+            if (plan?.manual !== true || plan.seed || manualPos < 0) continue;
+            const manualGone = manualPos >= from;
             const planPos = Number(plan.at) - 1;
-            const planGone = planPos >= from && owned(planPos, plan.fp);
+            // 去向记在人工离场那一楼上的（同一楼，改过稿也算），跟着那一楼走
+            const planGone = planPos >= from && (owned(planPos, plan.fp) || planPos === manualPos);
             if (manualGone && planGone) delete plans[avatar];
             else if (manualGone) {
                 delete plan.manualAt;
                 delete plan.manual; // 缺 manualAt 的旧计划会按 at/fp 读取人工来源。
             } else if (planGone) {
                 // 去向随尾部撤掉，保留楼仍拥有人工离场。
-                plans[avatar] = { who: plan.who, avatar: plan.avatar, at: manual.pos + 1, fp: manual.fp, manual: true, manualAt: manual };
+                plans[avatar] = { who: plan.who, avatar: plan.avatar, at: manualPos + 1, fp: oldRows[manualPos].fp, manual: true, manualAt: manual };
             } else continue;
             changed = true;
         }
@@ -805,7 +804,7 @@ export function openStore(file) {
     }
 
     function syncKnown(chatKey, chat, seq, members, anchors, force, confirmFloor = null) {
-        const oldRows = q(`select pos, fp, hidden, sent_at, mark, sw, swipes, board_mark, vis
+        const oldRows = q(`select pos, fp, hidden, sent_at, mark, sw, swipes, board_mark, vis, sid
             from chat_seq where chat_key = ? order by pos`).all(chatKey)
             .map(r => ({ ...r, swipes: r.swipes ? JSON.parse(r.swipes) : null }));
         const legacyVis = prior => prior.vis ?? q('select vis from messages where story_id = ? and fp = ?').get(chat.story_id, prior.fp)?.vis;
@@ -833,8 +832,8 @@ export function openStore(file) {
             let authorizationWrite = tailCut || !!(members && JSON.stringify(members) !== chat.members);
             const repaired = repairSwipes(chatKey, chat, oldRows, seq);
             q('delete from chat_seq where chat_key = ?').run(chatKey);
-            const insert = q(`insert into chat_seq(chat_key, pos, fp, hidden, sent_at, mark, sw, swipes, board_mark, vis)
-                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+            const insert = q(`insert into chat_seq(chat_key, pos, fp, hidden, sent_at, mark, sw, swipes, board_mark, vis, sid)
+                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
             const legacyRows = seq.some(x => x.v === undefined || x.v === false) ? Map.groupBy(oldRows, r => r.fp) : null;
             const incoming = (legacyRows || new Set(newFps).size !== newFps.length) ? Map.groupBy(seq, x => x.f) : null;
             // 同局启用逐楼协议后，旧包中无法定位的实例按未知处理。
@@ -858,7 +857,7 @@ export function openStore(file) {
                 if (!authorizationWrite && unchanged && vis !== old.vis) {
                     authorizationWrite = JSON.stringify(storedVisibilityTag(legacyVis(old))) !== JSON.stringify(storedVisibilityTag(vis));
                 }
-                insert.run(chatKey, pos, x.f, hidden, sent, mark, sw, swipes ? JSON.stringify(swipes) : null, board, vis);
+                insert.run(chatKey, pos, x.f, hidden, sent, mark, sw, swipes ? JSON.stringify(swipes) : null, board, vis, typeof x.i === 'string' && x.i ? x.i : null);
             });
             if (tailCut) cutAwayPlans(chatKey, oldRows, seq.length);
             // 这个窗口有了动静（新消息、删了、改了、左滑换了）：记下来；上一次动静隔得久，记一段"没动静"（离开从这里算，10/3 用户）
@@ -874,35 +873,8 @@ export function openStore(file) {
             // 它重新记账以后，后面的了结接到新记录上（records.relinkEdited）
             for (const e of edits) markFreshened(e.fp, e.old);
             if (edits.length) log(chatKey, 'edited', { at: edits.map(e => e.pos) });
-            // 同一条消息换了字（去复读改写、就地改稿）：挂在旧指纹上的进场、离开、结算那几份跟着换成新指纹
-            // （试玩 10/13：点了"他发来消息"，进场记在上一条的旧字上，去复读一改，场记就认不出这次进场，发消息的人被当成走进了屋）
-            const renamed = [];
-            for (let k = 0; k < Math.min(oldRows.length, seq.length); k++) if (!swipeAt(k) && oldRows[k].fp !== seq[k].f && sameMessage(seq[k].f, oldRows[k].fp)) renamed.push([oldRows[k].fp, seq[k].f]);
-            if (renamed.length) {
-                const rows = q('select key, value from meta where key in (?, ?, ?) or key like ? or key like ?').all(`away_plan:${chatKey}`, `away_plan:${chatKey}`, `away_plan:${chatKey}`, `settled_contact:${chatKey}:%`, `settled:${chatKey}:%`);
-                const relink = (value, source = false, keepStep = false) => typeof value === 'string' ? source ? value : renamed.reduce((s, [a, b]) => s.split(a).join(b), value)
-                    : Array.isArray(value) ? value.map(v => relink(v, source, keepStep)) : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, relink(v, source || k === 'timeBasis' || k === 'source_basis' || (keepStep && k === 'sourceStep'), keepStep)])) : value;
-                for (const { key, value } of rows) {
-                    let v = String(value ?? '');
-                    if (/^(arrived|arrivals):/.test(key)) { try { v = JSON.stringify(relink(JSON.parse(v), false, true)); } catch {} }
-                    else { try { v = JSON.stringify(relink(JSON.parse(v))); } catch {} }
-                    if (v !== value) setMeta(key, v);
-                }
-            }
-            // 最后一条角色回复左滑换了一版（不是改、不是删）：挂在它上面的规划、规划落账时撤掉和留下旧件的那几步，跟到新的这一版——
-            // 试玩 10/14：第 18 号规划落账后玩家左滑了 #725，规划连同那几步都挂在旧那版上，一起没了，面板和场记退回第 17 号。
-            // 记账、口袋递给谁那几步照旧不跟（那是照那版的字记的）；玩家自己那条换了一版也不跟（edits 测试）
-            const tipAt = seq.length - 1;
-            // 只认扩展报了左滑序号、而且序号换了的（没报序号的老页面，最后一条换了说不清是左滑还是删了重写，照旧不跟——expiry 测试）
-            if (tipAt >= 0 && oldRows.length === seq.length && swipeAt(tipAt)
-                && !edits.some(e => e.pos === tipAt)
-                && oldRows.slice(0, tipAt).every((r, k) => r.fp === seq[k].f)) {
-                const userAt = fp => !!q('select is_user from messages where story_id = ? and fp = ?').get(chat.story_id, fp)?.is_user;
-                if (!userAt(oldRows[tipAt].fp) && !userAt(seq[tipAt].f)) {
-                    q('update plans set anchor_fp = ? where chat_key = ? and anchor_pos = ? and anchor_fp = ?').run(seq[tipAt].f, chatKey, tipAt, oldRows[tipAt].fp);
-                    q("update menu_log set fp = ? where chat_key = ? and pos = ? and fp = ? and by_name = '规划'").run(seq[tipAt].f, chatKey, tipAt, oldRows[tipAt].fp);
-                }
-            }
+            // T168：删了补救 ③「改稿换指纹」——键值表里的旧指纹不再整体替换。人工离场挂楼按编号认（board 问主件）；
+            // 从正文推出的去向、进场、结算挂版，字改了依据就没了（D-418）；没编号的旧记录走主件旧读法
             // 隔离扩展的在场区间：存原样的，后台用按两头时间认过位置的（landing.liveAnchors；删回去以后截短不作废、新写的不算进去）。
             // 这次没带区间（后台自己同步那回）：拿上回存的原样那份按新的序列再认一遍
             // T154c：分支窗的区间先按切出点截（ST 复制来的父窗那份带着未来的区间；分支自己后来写的留下）。没开过分支的窗不走这里。
@@ -1015,72 +987,14 @@ export function openStore(file) {
             } else edges.set(fp, edge.parent);
         }
         if (!edges.size) return 0;
-        const previous = fp => getMeta(`fresh_from:${fp}`);
-        const accepted = new Map(), planMoves = new Map(), logMoves = new Map(), affected = new Set();
-        const chats = q('select * from chats where story_id = ?').all(chat.story_id);
-        const views = chats.map(c => ({ key: c.key, seq: q('select fp from chat_seq where chat_key = ? order by pos').all(c.key).map(r => r.fp) }));
-        const byKey = new Map(chats.map(c => [c.key, c]));
-        const byView = new Map(views.map(v => [v.key, v]));
-        const limits = new Map(views.map(v => {
-            const found = new Map(); let c = byKey.get(v.key), cut = Infinity;
-            while (c && !found.has(c.key)) {
-                found.set(c.key, cut);
-                if (!c.parent_key) break;
-                cut = Math.min(cut, branchLen(c));
-                c = byKey.get(c.parent_key);
-            }
-            return [v.key, found];
-        }));
-        const visible = (view, origin, pos, fp, next) => {
-            const cut = limits.get(view.key).get(origin);
-            return cut != null && (pos == null ? cut === Infinity
-                : (pos < 0 || freshAncestorIn(view.seq[pos], new Set([fp]), next)) && (cut === Infinity || pos < cut));
-        };
-        const plansRows = q("select p.* from plans p join chats c on c.key = p.chat_key where c.story_id = ? and p.status != 'withdrawn'").all(chat.story_id);
-        const logRows = q("select m.* from menu_log m join chats c on c.key = m.chat_key where c.story_id = ? and m.by_name = '规划'").all(chat.story_id);
-        for (const [fp, parent] of [...edges]) {
-            const before = x => accepted.has(x) ? null : previous(x);
-            const after = x => x === fp || accepted.has(x) ? null : previous(x);
-            const nextPlans = new Map(), nextLogs = new Map();
-            let conflict = false;
-            for (const p of plansRows) {
-                const anchor = planMoves.get(p.id) ?? p.anchor_fp, basis = basisOf(p);
-                const seen = (v, at, next) => visible(v, p.chat_key, p.anchor_pos, at, next)
-                    && (!basis || visible(v, p.chat_key, basis.pos, basis.fp, next));
-                const baseline = views.map(v => seen(v, anchor, before));
-                if (views.every((v, i) => baseline[i] === seen(v, anchor, after))) continue;
-                const target = byView.get(p.chat_key)?.seq[p.anchor_pos];
-                if (!target || !views.every((v, i) => baseline[i] === seen(v, target, after))) { conflict = true; break; }
-                nextPlans.set(p.id, target);
-            }
-            if (!conflict) for (const m of logRows) {
-                const anchor = logMoves.get(m.id) ?? m.fp;
-                const baseline = views.map(v => visible(v, m.chat_key, m.pos, anchor, before));
-                if (views.every((v, i) => baseline[i] === visible(v, m.chat_key, m.pos, anchor, after))) continue;
-                const target = byView.get(m.chat_key)?.seq[m.pos];
-                if (!target || !views.every((v, i) => baseline[i] === visible(v, m.chat_key, m.pos, target, after))) { conflict = true; break; }
-                nextLogs.set(m.id, target);
-            }
-            if (conflict) {
-                edges.delete(fp);
-                const key = `swipe_conflict:${fp}`;
-                if (getMeta(key) !== parent) { setMeta(key, parent); log(chatKey, 'swipe_repair_conflict', { edge: [fp, parent], reason: 'shared_plan_visibility' }); }
-                continue;
-            }
-            for (const v of views) if (v.seq.some(current => {
-                const old = [...freshChain(current, before)], newer = [...freshChain(current, after)];
+        // T168：规划、口袋日志挂楼（主件 floor），旧记录的旧字和现在的字在同一张版本表里就认，不再迁锚点改写旧记录（原补救 ⑥ 后半段删掉）；
+        // 这里只拆误认的改稿边——挂版的记录还按改稿链认，边错了左滑会被当成改稿
+        const previous = fp => getMeta(`fresh_from:${fp}`), after = x => edges.has(x) ? null : previous(x);
+        const affected = new Set(q('select key from chats where story_id = ?').all(chat.story_id).map(c => c.key).filter(key =>
+            q('select fp from chat_seq where chat_key = ? order by pos').all(key).some(({ fp }) => {
+                const old = [...freshChain(fp, previous)], newer = [...freshChain(fp, after)];
                 return old.length !== newer.length || old.some((x, i) => x !== newer[i]);
-            })) affected.add(v.key);
-            accepted.set(fp, parent);
-            for (const [id, target] of nextPlans) planMoves.set(id, target);
-            for (const [id, target] of nextLogs) logMoves.set(id, target);
-        }
-        if (!accepted.size) return 0;
-        edges.clear();
-        for (const [fp, parent] of accepted) edges.set(fp, parent);
-        let plans = 0, logs = 0;
-        for (const [id, target] of planMoves) plans += q('update plans set anchor_fp = ? where id = ?').run(target, id).changes;
-        for (const [id, target] of logMoves) logs += q('update menu_log set fp = ? where id = ?').run(target, id).changes;
+            })));
         const deleted = q('delete from meta where key = ? and value = ?');
         let repaired = 0;
         for (const [fp, parent] of edges) repaired += deleted.run(`fresh_from:${fp}`, parent).changes;
@@ -1090,7 +1004,7 @@ export function openStore(file) {
                 q('delete from carries where chat_key = ?').run(key);
                 q('update slots set carry = null where chat_key = ?').run(key);
             }
-            log(chatKey, 'swipe_repaired', { edges: [...edges].map(([fp, parent]) => [fp, parent]), repaired, plans, logs, windows: affected.size });
+            log(chatKey, 'swipe_repaired', { edges: [...edges].map(([fp, parent]) => [fp, parent]), repaired, windows: affected.size });
         }
         return repaired;
     }
@@ -1105,13 +1019,13 @@ export function openStore(file) {
     function readMessages(chatKey) {
         const meta = q('select (select value from meta where key = ?) drafts, (select value from meta where key = ?) revision').get(`door_handoffs:${chatKey}`, `sync_rev:${chatKey}`);
         const drafts = fromJson(meta.drafts) ?? [];
-        const rows = q(`select s.pos, s.fp, s.hidden, s.sent_at, s.mark, s.sw, s.swipes, s.board_mark as boardMark,
+        const rows = q(`select s.pos, s.fp, s.sid, s.hidden, s.sent_at, s.mark, s.sw, s.swipes, s.board_mark as boardMark,
                   m.is_user, m.speaker, m.name, m.text, m.lore, nullif(coalesce(s.vis, m.vis), 'null') as vis
                   from chat_seq s join chats c on c.key = s.chat_key
                   join messages m on m.story_id = c.story_id and m.fp = s.fp
                   where s.chat_key = ? order by s.pos`).all(chatKey).map(r => {
             // 谁看得见的记号照 ST 消息的样子放回 extra.rp_vis（visibility.visOf 读这儿）
-            r.doorRevision = drafts.find(d => d.pos === r.pos && d.fp === r.fp)?.revision ?? null;
+            r.doorRevision = drafts.find(d => sameSource(d, r))?.revision ?? null;
             if (!r.vis) return r;
             return { ...r, extra: { rp_vis: visibilityTag(r.vis) } };
         });
@@ -1128,7 +1042,7 @@ export function openStore(file) {
         const messages = memo('messages', chatKey, () => readMessages(chatKey)).rows;
         const match = /^(\d+):(.+)$/.exec(anchor ?? '');
         const pos = match ? Number(match[1]) - 1 : null, last = messages.length - 1;
-        through ??= match && isFp(match[2]) ? (messages[pos]?.fp === match[2] ? pos : last) : match && requireChat(chatKey).test_slot ? -1 : pos == null ? last : Math.min(last, pos);
+        through ??= match && isFp(match[2]) ? (sameText(messages[pos]?.fp, match[2]) ? pos : last) : match && requireChat(chatKey).test_slot ? -1 : pos == null ? last : Math.min(last, pos);
         const digest = memo('authorization', JSON.stringify([chatKey, reader, through, mode, !!anchor && !match]), () => {
             try {
                 const chat = requireChat(chatKey), read = key => JSON.parse(getRawMeta(`${key}:${chatKey}`) ?? 'null');
@@ -1338,7 +1252,7 @@ export function openStore(file) {
         const h = historyOf(chatKey);
         const rows = q(`select a.*, s.pos from_pos from absences a left join chat_seq s on s.chat_key = a.chat_key and s.fp = a.from_fp
                   where a.chat_key in (${h.keys.map(() => '?').join(', ')}) order by a.id`).all(...h.keys)
-            .filter(a => a.chat_key === chatKey || (a.from_pos != null && h.sees(a.chat_key, a.from_pos, a.from_fp)))
+            .filter(a => a.chat_key === chatKey || (a.from_pos != null && h.sees(a.chat_key, a.from_pos, a.from_fp, null, 'version')))   // 离开记录挂版（从正文推出，T168 登记照旧）
             .sort((a, b) => (a.chat_key === chatKey ? 0 : 1) - (b.chat_key === chatKey ? 0 : 1) || a.id - b.id);
         const seenFp = new Set();
         return rows.filter(a => !seenFp.has(a.from_fp) && seenFp.add(a.from_fp)).sort((a, b) => a.id - b.id)
@@ -1421,31 +1335,32 @@ export function openStore(file) {
             return values.get(key);
         });
     }
+    // 布尔读口＝正式三态读口 sourceState 答 'live'（T168 收口：同一处作答，unknown 在这里读作不认）
     function knockLive(chatKey, entry, options = {}) {
         requirePhase(options, knockLive);
-        const { through = Infinity, phase = 'prepare', ...context } = options;
-        if (!entry) return false;
-        if (entry.source_basis || entry.recs?.length || entry.menus?.length)
-            return sourceProjection(db, chatKey).arrival(entry, { ...context, phase, through }).state === 'live';
-        const s = entry.sourceStep;
-        const key = `${chatKey}|${entry.who ?? ''}|${entry.at ?? ''}|${entry.fp ?? ''}|${entry.basisDay ?? ''}|${s ? `${s.kind}:${s.id}:${s.pos}:${s.fp}:${s.day}:${s.step ?? ''}` : ''}`;
-        return memo('knock_live', key, () => readKnockLive(chatKey, entry));
+        return sourceState(chatKey, entry, options) === 'live';
     }
-    // ASK-004 三态读口，只给场面表（board.mjs）用：'live' / 'dead' / 'unknown'。
-    // 不许把三态混进布尔读口（knockLive / sourceReader / sourceLive）：'unknown' 是 truthy，会把作废静默翻成有效。
+    // 进场来源三态（ASK-004，T168 收口转正式）：'live' / 'dead' / 'unknown'。布尔读口都从这里取，不许另判；
+    // 'unknown' 是 truthy，所以要分三态的调用方走 sourceStateFor，不许把它塞进布尔读口。
+    function sourceState(chatKey, entry, options = {}) {
+        const { through = Infinity, phase = 'prepare', ...context } = options;
+        if (!entry) return 'dead';
+        if (!(entry.source_basis || entry.recs?.length || entry.menus?.length)) {
+            const s = entry.sourceStep;
+            const key = `${chatKey}|${entry.who ?? ''}|${entry.at ?? ''}|${entry.fp ?? ''}|${entry.basisDay ?? ''}|${s ? `${s.kind}:${s.id}:${s.pos}:${s.fp}:${s.day}:${s.step ?? ''}` : ''}`;
+            return memo('knock_live', key, () => readKnockLive(chatKey, entry)) ? 'live' : 'dead';
+        }
+        const projection = sourceProjection(db, chatKey);
+        const state = projection.arrival(entry, { ...context, phase, through }).state;
+        if (state !== 'unknown') return state === 'live' ? 'live' : 'dead';
+        // 凭据查不清，但挂的那条消息（触发楼、保存回复）确实不在了：仍是作废（投影对缺凭据的旧记录先答 unknown，不再看消息）
+        const basis = projection.arrivalBasis(entry);
+        return [basis?.trigger, basis?.delivery].some(ref => ref && messageBasis(ref, projection.index, through).state === 'not-live') ? 'dead' : 'unknown';
+    }
     function sourceStateFor(chatKey, { through = Infinity } = {}) {
         return registerReader(function boundSourceState(entry, options = {}) {
             requirePhase(options, boundSourceState);
-            if (!entry) return 'dead';
-            if (!(entry.source_basis || entry.recs?.length || entry.menus?.length))
-                return knockLive(chatKey, entry, { ...options, through: Math.min(through, options.through ?? Infinity) }) ? 'live' : 'dead';
-            const { through: t = Infinity, phase = 'prepare', ...context } = options;
-            const projection = sourceProjection(db, chatKey), cut = Math.min(through, t);
-            const state = projection.arrival(entry, { ...context, phase, through: cut }).state;
-            if (state !== 'unknown') return state === 'live' ? 'live' : 'dead';
-            // 凭据查不清，但挂的那条消息（触发楼、保存回复）确实不在了：仍是作废（投影对缺凭据的旧记录先答 unknown，不再看消息）
-            const basis = projection.arrivalBasis(entry);
-            return [basis?.trigger, basis?.delivery].some(ref => ref && messageBasis(ref, projection.index, cut).state === 'not-live') ? 'dead' : 'unknown';
+            return sourceState(chatKey, entry, { ...options, through: Math.min(through, options.through ?? Infinity) });
         });
     }
     function readKnockLive(chatKey, entry) {
@@ -1457,7 +1372,7 @@ export function openStore(file) {
         if (source.kind === 'contact') {
             let current = null;
             try { current = JSON.parse(getMeta(`settled_contact:${chatKey}:${entry.who}`) ?? 'null'); } catch {}
-            return !!current && current.at === source.pos && sameMessage(current.fp, source.fp) && (current.basisDay ?? source.day) === source.day && (source.step == null || current.step === source.step);
+            return !!current && current.at === source.pos && (sameFloor({ sid: current.sid, chat: 0 }, { sid: source.sid, chat: 0 }) ?? sameMessage(current.fp, source.fp)) && (current.basisDay ?? source.day) === source.day && (source.step == null || current.step === source.step);
         }
         if (source.kind === 'pocket') {
             const item = menuOf(chatKey, { all: true }).find(m => m.id === source.id);
@@ -1484,7 +1399,7 @@ export function openStore(file) {
             if (source?.kind === 'contact') {
                 const person = getCast(requireChat(chatKey).story_id).find(p => p.avatar === basis.avatar);
                 const current = person && fromJson(getRawMeta(`settled_contact:${chatKey}:${person.name}`));
-                step = source.step == null ? null : !!current && current.at === source.pos && sameMessage(current.fp, source.fp)
+                step = source.step == null ? null : !!current && current.at === source.pos && (sameFloor({ sid: current.sid, chat: 0 }, { sid: source.sid, chat: 0 }) ?? sameMessage(current.fp, source.fp))
                     && (current.basisDay ?? source.day) === source.day && current.step === source.step
                     && (rawBasis || !current.timeBasis || timeProofLive(chatKey, current.timeBasis));
             } else if (source?.kind === 'pocket') {
@@ -1495,7 +1410,7 @@ export function openStore(file) {
                 const itemBasis = item && (fromJson(getRawMeta(`event_source:${item.id}`)) ?? sourceProjection(db, chatKey).legacyMenus.get(item.id));
                 const itemLive = item && live.has(item.plan_id) && (itemBasis?.kind === 'arrival'
                     ? sourceProjection(db, chatKey).evaluate(itemBasis, { rawBasis, through }).state === 'live'
-                    : (item.anchor_pos == null || h.sees(item.chat_key, item.anchor_pos, item.anchor_fp)) && (!itemBasis || (rawBasis ? h.sees(chatKey, itemBasis.pos, itemBasis.fp) : sourceLive(chatKey, itemBasis))));
+                    : (item.anchor_pos == null || h.sees(item.chat_key, item.anchor_pos, item.anchor_fp, item.anchor_sid, 'floor')) && (!itemBasis || (rawBasis ? h.sees(chatKey, itemBasis.pos, itemBasis.fp) : sourceLive(chatKey, itemBasis))));
                 if (!itemLive || !Number.isInteger(source.step)) step = false;
                 else {
                     readCells(item);
@@ -1623,11 +1538,13 @@ export function openStore(file) {
         return [...new Set(names.filter(n => typeof n === 'string').map(n => n.trim()).filter(Boolean))];
     }
     function markFreshened(newFp, oldFp) { if (newFp && oldFp && newFp !== oldFp) setMeta(`fresh_from:${newFp}`, oldFp); }
+    // 同一楼的旧读法（楼号加指纹再走改稿链）只在主件 extension/source-valid.mjs 一处（T168）
+    const freshPrevious = p => getMeta(`fresh_from:${p}`);
     function sameMessage(currentFp, anchorFp) {
-        return freshAncestorIn(currentFp, new Set([anchorFp]), p => getMeta(`fresh_from:${p}`));
+        return legacySame(currentFp, anchorFp, freshPrevious);
     }
     function historyOf(chatKey) {
-        const seq = q('select fp from chat_seq where chat_key = ? order by pos').all(chatKey).map(r => r.fp);
+        const rows = q('select fp, sid, swipes from chat_seq where chat_key = ? order by pos').all(chatKey), seq = rows.map(r => r.fp);
         const limits = new Map();
         let chat = getChat.get(chatKey), limit = Infinity;
         while (chat && !limits.has(chat.key)) {
@@ -1636,17 +1553,10 @@ export function openStore(file) {
             limit = Math.min(limit, branchLen(chat));
             chat = getChat.get(chat.parent_key);
         }
-        const last = seq.length - 1;
-        // origin 窗口里记在第 pos 条（指纹 fp）上的一步，这个窗口认不认。
-        const sees = (origin, pos, fp) => {
-            const cut = limits.get(origin);
-            if (cut == null) return false;
-            if (pos == null) return cut === Infinity;   // 没有锚点的旧数据：只认本窗口
-            if (pos >= 0 && !sameMessage(seq[pos], fp)) return false;
-            // 分叉的那条本身是共有的：记在它上面的（比如在它之后要的规划）也带过去（D-100 改 D-67②：从最新一条分支，不必再花一份规划钱）。
-            return cut === Infinity || pos < cut;
-        };
-        return { last, lastFp: seq[last] ?? null, keys: [...limits.keys()], limits, sees };
+        // origin 窗口里记在第 pos 条（指纹 fp）上的一步，这个窗口认不认：问主件（T168）
+        const view = sourceView({ chatKey, fps: seq, limits, previous: freshPrevious, ids: rows.map(r => r.sid), swipes: rows.map(r => fromJson(r.swipes)) });
+        // sidFor：新记录挂的那一楼的编号；记录挂楼还是挂版由调用方按状态登记表给 anchor
+        return { last: view.last, lastFp: view.lastFp, sidFor: view.sidFor, keys: view.keys, limits, sees: view.sees, state: view.state, where: view.where, sameSource: view.sameSource, sameText: view.sameText };
     }
     // 不许把三态混进布尔读口，'unknown' 是 truthy（ASK-004；三态只走 sourceStateFor）
     function sourceReader(chatKey) {
@@ -1669,10 +1579,11 @@ export function openStore(file) {
 
     // basis：因为哪条消息上的判定（转向、弄断、局面变了）要的这份规划——那条删了、改了，这份也不算（用户 10/4）
     const basisOf = p => { try { return JSON.parse(getMeta(`plan_basis:${p.id}`) ?? 'null'); } catch { return null; } };
+    // 规划挂楼（T168，状态登记表）：要它的那一楼、因为哪条消息要的（basis）都按「同一楼」认，改稿、左滑换版都不撤
+    const planSeen = (h, p, b = basisOf(p)) => h.sees(p.chat_key, p.anchor_pos, p.anchor_fp, p.anchor_sid, 'floor') && (!b || h.sees(p.chat_key, b.pos, b.fp, b.sid, 'floor'));
     function plansOf(chatKey, h = historyOf(chatKey)) {
         return q(`select * from plans where chat_key in (${h.keys.map(() => '?').join(', ')}) and status != 'withdrawn' order by id`).all(...h.keys)
-            .filter(p => h.sees(p.chat_key, p.anchor_pos, p.anchor_fp))
-            .filter(p => (b => !b || h.sees(p.chat_key, b.pos, b.fp))(basisOf(p)))
+            .filter(p => planSeen(h, p))
             .sort((a, b) => (a.anchor_pos ?? -1) - (b.anchor_pos ?? -1) || a.id - b.id);
     }
     function lastPlan(chatKey) { return plansOf(chatKey).at(-1) ?? null; }
@@ -1683,7 +1594,7 @@ export function openStore(file) {
     // 还在等人写的；要它的那段已经删掉了的，顺手撤回。
     function stillWanted(plan) {
         const h = historyOf(plan.chat_key), b = basisOf(plan);
-        if (h.sees(plan.chat_key, plan.anchor_pos, plan.anchor_fp) && (!b || h.sees(plan.chat_key, b.pos, b.fp))) return true;
+        if (planSeen(h, plan, b)) return true;
         q("update plans set status = 'withdrawn', ready_at = ? where id = ?").run(now(), plan.id);
         return false;
     }
@@ -1693,9 +1604,10 @@ export function openStore(file) {
     }
     function requestPlan({ chatKey, storyDay, reason, provider, brief, basis = null, anchor = null, rerollOf = null }) {
         const h = historyOf(chatKey);
-        const id = Number(q("insert into plans(chat_key, status, reason, story_day, provider, brief, anchor_pos, anchor_fp, created_at) values (?, 'requested', ?, ?, ?, ?, ?, ?, ?)")
-            .run(chatKey, reason, storyDay, provider, brief, anchor?.pos ?? h.last, anchor?.fp ?? h.lastFp, now()).lastInsertRowid);
-        if (basis && Number.isInteger(basis.pos) && basis.fp) setMeta(`plan_basis:${id}`, JSON.stringify({ pos: basis.pos, fp: basis.fp }));
+        const pos = anchor?.pos ?? h.last, sid = h.sidFor(pos, anchor?.fp ?? h.lastFp);
+        const id = Number(q("insert into plans(chat_key, status, reason, story_day, provider, brief, anchor_pos, anchor_fp, anchor_sid, created_at) values (?, 'requested', ?, ?, ?, ?, ?, ?, ?, ?)")
+            .run(chatKey, reason, storyDay, provider, brief, pos, anchor?.fp ?? h.lastFp, sid, now()).lastInsertRowid);
+        if (basis && Number.isInteger(basis.pos) && basis.fp) setMeta(`plan_basis:${id}`, JSON.stringify({ pos: basis.pos, fp: basis.fp, sid: h.sidFor(basis.pos, basis.fp) ?? undefined }));
         if (rerollOf != null) setMeta(`replan_of:${id}`, String(rerollOf));
         return id;
     }
@@ -1708,8 +1620,7 @@ export function openStore(file) {
         if (!key) return null;
         const h = historyOf(key);
         const plans = q(`select * from plans where chat_key in (${h.keys.map(() => '?').join(', ')}) order by id`).all(...h.keys)
-            .filter(p => h.sees(p.chat_key, p.anchor_pos, p.anchor_fp))
-            .filter(p => (b => !b || h.sees(p.chat_key, b.pos, b.fp))(basisOf(p)))
+            .filter(p => planSeen(h, p))
             .sort((a, b) => (a.anchor_pos ?? -1) - (b.anchor_pos ?? -1) || a.id - b.id);
         const idx = plans.findIndex(p => p.id === id);
         return idx >= 0 ? idx + 1 : null;
@@ -1826,7 +1737,7 @@ export function openStore(file) {
     function intimateEvents(table, chatKey) {
         const h = historyOf(chatKey), plans = new Set(readyPlans(chatKey).map(p => p.id));
         return q(`select * from ${table} where chat_key in (${h.keys.map(() => '?').join(',')}) order by id desc`).all(...h.keys)
-            .filter(r => h.sees(r.chat_key, r.pos, r.fp) && (r.plan_id == null || plans.has(r.plan_id)))
+            .filter(r => h.sees(r.chat_key, r.pos, r.fp, null, 'version') && (r.plan_id == null || plans.has(r.plan_id)))   // 亲密进度挂版（从正文推出，T168 登记照旧）
             .map(r => ({ ...r, people: JSON.parse(r.people) }));
     }
     function intimateProgressOf(chatKey) {
@@ -1877,7 +1788,7 @@ export function openStore(file) {
     }
     function recordEvidenceLive(chatKey, record) {
         const current = menuEvidenceRecords(chatKey).find(r => r.id === record?.id);
-        return !!current && current.text === record.text && current.fp === record.fp
+        return !!current && current.text === record.text && sameText(current.fp, record.fp)
             && (!record.version || menuRecordVersion(current) === record.version);
     }
     // 交回的菜单落账。旧菜单里还没放出来的由新菜单接手（见 menuOf），口袋里那一样留着。
@@ -1984,12 +1895,12 @@ export function openStore(file) {
         if (!plan || plan.status !== 'ready') throw Object.assign(new Error('plan_not_ready'), { status: 409 });
         if (lastReadyPlan(chatKey)?.id !== planId) throw Object.assign(new Error('plan_not_current'), { status: 409 });
         const h = historyOf(chatKey);
-        if (!at || !Number.isInteger(at.pos) || at.pos > h.last || at.pos < -1 || (at.pos === -1 && (h.last !== -1 || at.fp != null)) || !h.sees(chatKey, at.pos, at.fp)) throw new Error('invalid_menu_anchor');
+        if (!at || !Number.isInteger(at.pos) || at.pos > h.last || at.pos < -1 || (at.pos === -1 && (h.last !== -1 || at.fp != null)) || !h.sees(chatKey, at.pos, at.fp, h.sidFor(at.pos, at.fp), 'version')) throw new Error('invalid_menu_anchor');
         items = acceptMenuChains(chatKey, planId, items, menuOf(chatKey), removedTitles);
         tx(() => {
-            const ins = q(`insert into menu(plan_id, chat_key, who, title, surface, respond, sink, fit, weight, know, line, after_title, motif, promise_ref, offscreen, ready_day, anchor_pos, anchor_fp, updated_at, entry, place, goer, errand, origin, signpost, cause_ref, entry_basis, ${CELL_COLS}) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${CELL_MARKS})`);
+            const ins = q(`insert into menu(plan_id, chat_key, who, title, surface, respond, sink, fit, weight, know, line, after_title, motif, promise_ref, offscreen, ready_day, anchor_pos, anchor_fp, anchor_sid, updated_at, entry, place, goer, errand, origin, signpost, cause_ref, entry_basis, ${CELL_COLS}) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${CELL_MARKS})`);
             for (const m of items) {
-                const id = ins.run(planId, chatKey, m.who, m.title, m.surface, m.respond, m.sink || null, m.fit || null, m.weight || null, m.know || null, m.line || null, m.after || null, m.motif || null, m.promiseRef ?? null, m.offscreen ? 1 : 0, storyDay + m.afterDays, at.pos, at.fp, now(), m.entry ?? null, m.place || null, m.goer || null, m.errand || null, m.origin || null, m.signpost || null, causeFor(chatKey, m.cause) ? JSON.stringify(m.cause) : null, m.entryBasis ? JSON.stringify(m.entryBasis) : null, ...cellValues(m)).lastInsertRowid;
+                const id = ins.run(planId, chatKey, m.who, m.title, m.surface, m.respond, m.sink || null, m.fit || null, m.weight || null, m.know || null, m.line || null, m.after || null, m.motif || null, m.promiseRef ?? null, m.offscreen ? 1 : 0, storyDay + m.afterDays, at.pos, at.fp, h.sidFor(at.pos, at.fp), now(), m.entry ?? null, m.place || null, m.goer || null, m.errand || null, m.origin || null, m.signpost || null, causeFor(chatKey, m.cause) ? JSON.stringify(m.cause) : null, m.entryBasis ? JSON.stringify(m.entryBasis) : null, ...cellValues(m)).lastInsertRowid;
                 if (source) setMeta(`event_source:${id}`, JSON.stringify(source));
                 if (m.showCondition) setMeta(`menu_condition:${id}`, String(m.showCondition).slice(0, 120));
                 putMenuContract(id, m);
@@ -2052,7 +1963,7 @@ export function openStore(file) {
         const messages = currentMessages(chatKey);
         const logs = q(`select l.* from menu_log l join menu m on m.id = l.item_id where m.plan_id in (${marks}) order by l.id`).all(...ids);
         const proofs = new Map(logs.map(s => [s.id, fromJson(getMeta(`menu_proof:${s.id}`))]));
-        const baseLive = s => (s.by_plan == null || (live.has(s.by_plan) && !replaced.has(s.by_plan))) && (logUpTo == null || s.id <= logUpTo) && h.sees(s.chat_key, s.pos, s.fp) && (rawBasis || (proofs.get(s.id)?.timeBasis ? timeProofLive(chatKey, proofs.get(s.id).timeBasis) : basisLive(chatKey, s.pos, s.story_day, s.basis_part))) && replied(s);
+        const baseLive = s => (s.by_plan == null || (live.has(s.by_plan) && !replaced.has(s.by_plan))) && (logUpTo == null || s.id <= logUpTo) && h.sees(s.chat_key, s.pos, s.fp, s.sid, 'floor') && (rawBasis || (proofs.get(s.id)?.timeBasis ? timeProofLive(chatKey, proofs.get(s.id).timeBasis) : basisLive(chatKey, s.pos, s.story_day, s.basis_part))) && replied(s);
         const shownLive = (s, p) => shownMenuProofLive(items.find(m => m.id === s.item_id), s, p, messages);
         const steps = logs.filter(s => {
             if (!baseLive(s)) return false;
@@ -2127,7 +2038,7 @@ export function openStore(file) {
         const source = getMeta(`event_source:${m.id}`);
         const basis = fromJson(source) ?? sourceProjection(db, chatKey).legacyMenus.get(m.id);
         if (basis?.kind === 'arrival') return sourceLive(chatKey, basis);
-        return (m.anchor_pos == null || h.sees(m.chat_key, m.anchor_pos, m.anchor_fp)) && (!source || sourceLive(chatKey, fromJson(source)));
+        return (m.anchor_pos == null || h.sees(m.chat_key, m.anchor_pos, m.anchor_fp, m.anchor_sid, 'floor')) && (!source || sourceLive(chatKey, fromJson(source)));
     }
     function readMenuCondition(chatKey, m, plan) {
         const condition = getMeta(`menu_condition:${m.id}`);
@@ -2164,15 +2075,16 @@ export function openStore(file) {
         const h = historyOf(chatKey);
         const at = patch.at ?? { pos: h.last, fp: h.lastFp };
         // 递出（offered）幂等（T080）：这一件最近一步就是同一处（pos+fp）、同一个人递的，不再写第二行；
-        // 左滑重来（同 pos 新 fp）、换人、中间有过别的步，照写
+        // 左滑重来（同一楼新版）、换人、中间有过别的步，照写；「同一处」＝同一楼同一版的字（主件 text）
         if (patch.status === 'offered') {
-            const last = q('select status, pos, fp, by_name from menu_log where chat_key = ? and item_id = ? order by id desc limit 1').get(chatKey, id);
-            if (last && last.status === 'offered' && last.pos === at.pos && last.fp === at.fp && (last.by_name ?? null) === (patch.by ?? null)) return;
+            const last = q('select status, pos, fp, sid, by_name from menu_log where chat_key = ? and item_id = ? order by id desc limit 1').get(chatKey, id);
+            if (last && last.status === 'offered' && h.where({ origin: chatKey, pos: last.pos, fp: last.fp, sid: last.sid, anchor: 'text' }) === at.pos && sameText(last.fp, at.fp) && (last.by_name ?? null) === (patch.by ?? null)) return;
         }
         // pending：交给某人那一格里的一步，等他那条回复（见 menuOf）；只有写了是谁的才等
         const write = () => {
-            const stepId = q('insert into menu_log(chat_key, item_id, status, story_day, basis_part, pos, fp, by_name, pending, why, created_at, by_plan) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-                .run(chatKey, id, patch.status, patch.pocket_day ?? patch.basisDay ?? null, patch.basisPart ?? null, at.pos, at.fp, patch.by ?? null, patch.pending && patch.by ? 1 : 0, patch.why ? String(patch.why).slice(0, 200) : null, now(), Number.isSafeInteger(patch.byPlan) && patch.byPlan > 0 ? patch.byPlan : null).lastInsertRowid;
+            const sid = h.sidFor(at.pos, at.fp);   // 口袋那一步挂楼（T168）：记下那一楼的编号
+            const stepId = q('insert into menu_log(chat_key, item_id, status, story_day, basis_part, pos, fp, by_name, pending, why, created_at, by_plan, sid) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+                .run(chatKey, id, patch.status, patch.pocket_day ?? patch.basisDay ?? null, patch.basisPart ?? null, at.pos, at.fp, patch.by ?? null, patch.pending && patch.by ? 1 : 0, patch.why ? String(patch.why).slice(0, 200) : null, now(), Number.isSafeInteger(patch.byPlan) && patch.byPlan > 0 ? patch.byPlan : null, sid).lastInsertRowid;
             if (patch.conditionProof) setMeta(`menu_proof:${stepId}`, JSON.stringify(patch.conditionProof));
             else if (patch.conditionStep) setMeta(`menu_proof:${stepId}`, JSON.stringify({ conditionStep: patch.conditionStep }));
             if (patch.timeBasis) { const prior = fromJson(getMeta(`menu_proof:${stepId}`)) ?? {}; setMeta(`menu_proof:${stepId}`, JSON.stringify({ ...prior, timeBasis: patch.timeBasis })); }

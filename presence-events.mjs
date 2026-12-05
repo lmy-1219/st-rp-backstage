@@ -62,7 +62,7 @@ export function rowsFromChat(chat, fallbackAvatar = null, generating = null) {
 }
 
 function indexRows(prefix, chat) {
-    const sources = new Map(), messages = new Map(), ranks = [];
+    const sources = new Map(), ranks = [];
     const index = (map, at, ...ids) => {
         for (const id of new Set(ids)) {
             if (nonempty(id)) map.set(id, map.has(id) ? -1 : at);
@@ -71,16 +71,14 @@ function indexRows(prefix, chat) {
     let visible = 0;
     for (const [at, row] of prefix.entries()) {
         index(sources, at, row.extra?.rpeSourceId, row.rpeSourceId);
-        index(messages, at, row.extra?.rpeMessageId, row.rpeMessageId);
         ranks.push(hidden(row) ? visible : ++visible);
     }
+    // 认楼只认 rpeSourceId（D-418，T168：rpeMessageId 不再读）；同号两条一起作废，不放松
     const locate = (ref, segmentOpen) => {
         const at = sources.get(ref.sid);
         if (at == null || at === -1) return -1;
-        const { extra, rpeSourceId, rpeMessageId, fp, swipe_id } = prefix[at];
-        if (rpeSourceId != null && rpeSourceId !== extra?.rpeSourceId
-            || rpeMessageId != null && extra?.rpeMessageId != null && rpeMessageId !== extra.rpeMessageId
-            || messages.get(rpeMessageId ?? extra?.rpeMessageId) === -1) return -1;
+        const { extra, rpeSourceId, fp, swipe_id } = prefix[at];
+        if (rpeSourceId != null && rpeSourceId !== extra?.rpeSourceId) return -1;
         if (fp === null) return -2;
         if (segmentOpen) {
             const raw = chat[at], hasDrafts = 'swipes' in raw || 'swipe_info' in raw;
