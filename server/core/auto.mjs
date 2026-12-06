@@ -615,7 +615,7 @@ export function answerKnock(store, chatKey, { who, avatar = null, answer }) {
 
 // 去向用完（和 main.dropAway 一样：人到场了不删，记下是哪一次进场用掉的）
 export function dropAwayPlan(store, chatKey, who, by, avatar = null) {   // 导出只为测试直接锁它
-    const plans = read(store, `away_plan:${chatKey}`, {});
+    const plans = readRaw(store, `away_plan:${chatKey}`, {});   // 读了改了写回：取原值（T169 ⑦，读口会滤掉判失效的去向）
     const named = activeRoster(store.getCast?.(setupKeyFor(store, chatKey)) ?? []).filter(p => p.name === who);
     const unique = named.length === 1 && (!avatar || named[0].avatar === avatar);   // 名字只在在用名册里找，唯一才算
     for (const key of Object.keys(plans)) if (plans[key]?.avatar ? plans[key].avatar === (avatar ?? named[0]?.avatar) : unique && plans[key]?.who === who) plans[key] = { ...plans[key], dropped: by };
@@ -1039,14 +1039,7 @@ export function leaveEvents(store, chatKey) {
             const came=read(store,AUTO_CAME(chatKey),[]).some(c=>sameFor(store,chatKey,c,e)&&c.at>e.at&&!!messageIn(messages,{pos:c.at,fp:c.fp}));
             if(!segs.some(s=>s?.from>e.at&&s.to!==s.from)&&!came){e.version++;e.state='待落实';}
         }
-        if(action==='undo') {
-            const plans=read(store,`away_plan:${chatKey}`,{});
-            // 去向是从这次离场推出来的，挂版（T168，D-418）：改稿不再改写它的指纹（删了补救 ③）；旧档里被改写过的走改稿链。
-            // 只撤同一位置、同一条改稿链的补记，别把另一回离场的去向一起撤掉。
-            for(const [key,p] of Object.entries(plans)) if(sameFor(store,chatKey,p,e) && (sameText(p.fp,e.fp)
-                || (p.at===e.at+1 && store.sameMessage?.(p.fp,e.fp)))) delete plans[key];
-            write(store,`away_plan:${chatKey}`,plans);
-        }
+        // T169 ⑦：判失效不再删它推出的去向（away_plan），读口 store.getMeta 按这一版 undo 过滤；判回有效去向跟着回来
     }
     write(store,LEAVE_EVENTS(chatKey),events);
     return events;

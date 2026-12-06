@@ -20,6 +20,7 @@
 //   knows      这一类的值会不会改变"这个窗知道的一切"。false＝缓存/游标/面板提示/序号，从消息能重推，不进三句判据的比较（倒在 cache 栏里，只看不比）
 //   strip      倒出来前要去掉的字段名（递归；时间戳、自增编号这类不影响"知道什么"的）
 //   dump       false＝这一类不进倒出来的东西（全局向量缓存、meta 表本身）
+//   fixedWhy   T169 第 3 组：随窗设定／全局共用的 13 类——为什么这个值不随窗（不随楼）走；三句判据里它们照旧量，红了不算退步，理由在这一栏
 const meta = (prefix, scope, suffix, inherit, should, status, ledger, opts = {}) => ({
     key: `meta:${prefix}`, kind: 'meta', prefix, scope, suffix, inherit, should, status, ledger, knows: true, strip: [], ...opts });
 const table = (name, scope, inherit, should, status, ledger, opts = {}) => ({
@@ -65,10 +66,10 @@ export const TABLES = [
     table('assemble_calls', 'window', 'none', 'diagnostic', 'YYY', 'B17', { knows: false, note: '组格调用流水' }),
     // —— 第 4 种：整局共用、不分窗口 ——
     table('stories', 'story', 'copy', 'copy-at-fork', 'YYY', 'D1', { note: '局的身份；分支同一局' }),
-    table('cast', 'story', 'copy', 'copy-at-fork', 'YNN', 'D2', { note: '名册；同局任一窗改、alignCastToGroup 自动对齐，别窗跟着变' }),
-    table('relations', 'story', 'copy', 'copy-at-fork', 'YNN', 'D3'),
-    table('setups', 'story', 'copy', 'copy-at-fork', 'YNN', 'D4', { strip: ['source', 'cost', 'error', 'unchecked'], note: '常用读口 setupOf 最新确认版' }),
-    table('lore', 'story', 'copy', 'copy-at-fork', 'YNN', 'D5', { strip: ['hash'] }),
+    table('cast', 'story', 'copy', 'copy-at-fork', 'YNN', 'D2', { fixedWhy: '名册是这一局有哪些人、谁是哪张卡；删楼、切分支不会让一个人不存在，分支开时带一份（D-405 第 2 条），之后各改各的', note: '名册；同局任一窗改、alignCastToGroup 自动对齐，别窗跟着变' }),
+    table('relations', 'story', 'copy', 'copy-at-fork', 'YNN', 'D3', { fixedWhy: '人和人的关系底子是开局设定，不是哪一楼发生的事；剧情里变了的关系记在记账里（挂消息），这张表不随楼退' }),
+    table('setups', 'story', 'copy', 'copy-at-fork', 'YNN', 'D4', { fixedWhy: '开局单是开局前定的（开场、谁在哪、去向种子）；它说的是「从哪开始」，删到哪一楼都不会改开局', strip: ['source', 'cost', 'error', 'unchecked'], note: '常用读口 setupOf 最新确认版' }),
+    table('lore', 'story', 'copy', 'copy-at-fork', 'YNN', 'D5', { fixedWhy: '世界书条目谁看得见是她定的设定；按楼退会让删一楼就把她的设定改回去', strip: ['hash'] }),
     table('card_groups', 'story', 'copy', 'copy-at-fork', 'YNN', 'D6', { note: '读口 declarationsOf' }),
     table('card_profiles', 'global', 'copy', 'shared', 'PNN', 'D7', { strip: ['hash', 'card_hash'], note: '按卡存，跨局共用，保持' }),
     table('meta', 'global', 'none', 'per-window', '---', '-', { knows: false, dump: false, note: '键值表本身；按前缀逐项登记在 META' }),
@@ -83,8 +84,8 @@ export const META = [
     meta('skips', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C1', { note: '玩家交代的跳时间；读时 liveSkips 核消息' }),
     meta('skip_scene', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C1', { strip: ['planId'] }),
     // C2a/C2b 进场（主窗第十五封：拆成"在不在"和"怎么来的、带什么来意"两行）
-    meta('anchors_raw', 'window', 'none', 'copy', 'per-window', 'YNY', 'C2a', { note: '进场·在不在：隔离扩展原样的在场区间；来自 ST 元数据整份，分支不按 k 截。后台读成 chats.anchors（landing.liveAnchors）' }),
-    meta('confirm_floor', 'window', 'none', 'none', 'per-window', 'Y?Y', '+新(C2a)', { note: '进场·在不在：确认楼（T150b），总账没有，随 anchors_raw 一起算' }),
+    meta('anchors_raw', 'window', 'none', 'copy', 'per-window', 'YNY', 'C2a', { note: '进场·在不在：前端同步来的在场区间，来源是窗口读口（存下来的区间＋本窗消息上挂楼的手动离场、进场事件＋面板纠正标记叠好的结果，T169 第 1、2 组 extension/presence.mjs windowAnchors；面板纠正认人由 index.js 注册的钩子 registerBoardOverlay 给；index.js anchorMap 交它）；事件本身不同步，后台看不出哪段是事件盖的。来自 ST 元数据整份，分支不按 k 截。后台读成 chats.anchors（landing.liveAnchors）' }),
+    meta('confirm_floor', 'window', 'none', 'none', 'cache', 'Y?Y', '+新(C2a)', { note: '进场·在不在：确认楼（T150b），总账没有，随 anchors_raw 一起算。T169 复核：是前端每次同步随区间送来的镜像（值是楼数，不带指纹），归缓存，不走顺父窗读；knows 不动，照旧进比较' }),
     meta('arrivals', 'window', 'none', 'follow-parent', 'per-window', 'YYY', 'C2b', { note: '进场·怎么来的、带什么来意：每次进场的 how/why/brief/source_basis；sourceProjection 读同局各窗，按 limits 只到分叉点。T168 挂版（简报、来意按那一版正文写的）：照旧由 source_basis 按楼＋字核，补救 ③ 本就不改写它' }),
     meta('arrived', 'window', 'none', 'none', 'per-window', 'YYY', 'C2b', { note: '进场·怎么来的：最近一次进场的镜像（刚进场的人）。总账 C2 整行记 Y，但代码里只有 arrivals 顺着父窗读，arrived 只读本窗键（T154b 量）。T168 挂版，同 arrivals' }),
     // C3 到访/离场过程
@@ -100,7 +101,7 @@ export const META = [
     meta('auto_came', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C3'),
     meta('auto_left', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C3'),
     meta('auto_left_pending', 'window', 'none', 'none', 'cache', 'Y?Y', 'C3', { knows: false }),
-    meta('auto_leave_events', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C3', { note: 'T168 挂版（从正文推出来的记录）：事件带 sid，同一楼、那一版原字还在才认（主件 anchor text），改稿、换版、删后重发都撤；不找同文替身改挂（D-418，12/05 主窗判断）' }),
+    meta('auto_leave_events', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C3', { note: 'T168 挂版（从正文推出来的记录）：事件带 sid，同一楼、那一版原字还在才认（主件 anchor text），改稿、换版、删后重发都撤；不找同文替身改挂（D-418，12/05 主窗判断）。T169 ⑦（主窗 12/05 定 B）：判失效（undo 版本递增）属读的一侧，判完交前端在消息链上记一笔，不算撤销账；判失效时不再删它推出的去向' }),
     meta('auto_execution', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C3'),
     meta('auto_execution_retired', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C3'),
     // C4 门与路标
@@ -116,10 +117,10 @@ export const META = [
     meta('crew_pushed', 'window', 'who', 'none', 'per-window', 'Y?Y', 'C5'),
     meta('contact_verdict', 'window', 'ver', 'none', 'cache', 'Y?Y', 'C5', { knows: false }),
     meta('contact_verdict_revision', 'window', 'none', 'none', 'counter', 'Y?Y', 'C5', { knows: false }),
-    meta('away_plan', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C5', { note: 'T168：人工离场来源 manualAt 是玩家在这一楼做的操作，挂楼（带 sid，board 问主件 where，改稿不撤、中间删楼按编号跟着挪）；去向本身（at/fp、errands.settled）从正文推出，挂版。改稿不再改写指纹（删补救 ③），旧记录走主件旧读法' }),
+    meta('away_plan', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C5', { note: 'T168：人工离场来源 manualAt 是玩家在这一楼做的操作，挂楼（带 sid，board 问主件 where，改稿不撤、中间删楼按编号跟着挪）；去向本身（at/fp、errands.settled）从正文推出，挂版。改稿不再改写指纹（删补救 ③），旧记录走主件旧读法。T169 ⑦：推出它的离场被判失效（auto_leave_events 里 action:undo）时不再删，读口 store.getMeta 过滤（awayPlansLive）；读了改了写回的路径（main.mjs leave/dropAway/settle、auto.mjs dropAwayPlan）读原值 getRawMeta，不把过滤后的结果写回去' }),
     // C6 认卡/人设
-    meta('card_choices', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C6', { note: '谁是哪张卡的选择；改变认人' }),
-    meta('persona', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C6', { strip: ['at'], note: '玩家人设（名字、说明）' }),
+    meta('card_choices', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C6', { fixedWhy: '谁是哪张卡是她认卡时的选择（认人用），删楼不改认卡；分支没带是 copy-at-fork 还没做，不是随楼', note: '谁是哪张卡的选择；改变认人' }),
+    meta('persona', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C6', { fixedWhy: '玩家人设（名字、说明）是她给这个窗定的设置，不是哪一楼发生的事', strip: ['at'], note: '玩家人设（名字、说明）' }),
     meta('plan_persona_wait', 'window', 'none', 'none', 'cache', 'Y?Y', 'C6', { knows: false, strip: ['id'] }),
     // C7 规划过程、推演节拍
     meta('plan_eval', 'window', 'none', 'none', 'cache', 'Y?Y', 'C7', { knows: false }),
@@ -152,7 +153,7 @@ export const META = [
     meta('segments_seen', 'window', 'none', 'none', 'cache', 'Y?Y', 'C8', { knows: false }),
     meta('scene_seen', 'window', 'none', 'none', 'cache', 'Y?Y', 'C8', { knows: false }),
     meta('scene_moved', 'window', 'none', 'none', 'cache', 'Y?Y', 'C8', { knows: false }),
-    meta('user_state', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C8'),
+    meta('user_state', 'window', 'none', 'none', 'cache', 'Y?Y', 'C8', { note: 'T169 复核：看场面那一步判的玩家眼下样子，只在 3 楼内有效、下一次看场面重判，归缓存，不走顺父窗读；会进提示词，knows 不动，照旧进比较' }),
     meta('event_echo', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C8'),
     meta('event_lead', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C8'),
     meta('event_moves', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C8'),
@@ -165,7 +166,7 @@ export const META = [
     meta('secret_notice', 'window', 'none', 'none', 'cache', 'Y?Y', 'C9', { knows: false }),
     meta('drift', 'window', 'none', 'none', 'cache', 'Y?Y', 'C9', { knows: false }),
     meta('edit_report', 'window', 'none', 'none', 'cache', 'Y?Y', 'C9', { knows: false }),
-    meta('talk', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C9', { note: '/聊 对话轮次' }),
+    meta('talk', 'window', 'none', 'none', 'per-window', 'Y?Y', 'C9', { fixedWhy: '/聊 是她和后台在窗外的对话，不进正文、不挂楼；分支开时带不带是另一件事，删楼不会改它', note: '/聊 对话轮次' }),
     meta('handoff_autoretry', 'window', 'none', 'none', 'cache', 'Y?Y', 'C9', { knows: false, note: '外援自动重试开关（本窗设置）' }),
     meta('swipe_repair_rev', 'window', 'none', 'none', 'counter', 'Y?Y', 'C9', { knows: false }),
     meta('sync_rev', 'window', 'none', 'none', 'counter', 'Y?Y', 'C9', { knows: false }),
@@ -193,11 +194,11 @@ export const META = [
     meta('fresh_from', 'fp', 'none', 'follow-message', 'follow-message', 'PYP', 'A8', { note: '改稿链：新指纹→旧指纹' }),
     meta('swipe_conflict', 'fp', 'none', 'follow-message', 'follow-message', 'PYP', 'A8'),
     // D8～D14 整局共用的 meta
-    meta('plan_persona', 'story', 'none', 'copy', 'copy-at-fork', 'YNN', 'D8'),
+    meta('plan_persona', 'story', 'none', 'copy', 'copy-at-fork', 'YNN', 'D8', { fixedWhy: '规划人设是她给这一局选的口味，不是剧情；删楼不该改她选的设置' }),
     meta('absence_ov', 'window', 'fp', 'none', 'cache', '+新', '+新(B8)', { knows: false, note: 'T154i：键 absence_ov:<窗>:<离开起点指纹>，值 { seen, story_status, story, days }＝本窗对继承来的离开记录的读过/处理/天数，盖在行上公共值之上；已经反映在 table:absences 里，不重复倒' }),
     meta('absence_mode', 'story', 'none', 'copy', 'per-window', 'YYY', 'D9', { note: 'D-405：剧情进度类，各窗各自' }),
     meta('absence_resumed_at', 'story', 'none', 'none', 'cache', 'YYY', 'D9', { knows: false, note: '毫秒时间戳基点（游标），按窗存但不复制，子窗自己重算；无后缀的那一个（D14）是全局' }),
-    meta('absence_paused', 'global', 'none', 'none', 'shared', 'PNN', 'D14', { note: '全局离开暂停，保持共用' }),
+    meta('absence_paused', 'global', 'none', 'none', 'shared', 'PNN', 'D14', { fixedWhy: '全局「离开暂停」是她按的一个开关，跨局共用（PNN shared），不属于任何一个窗，更不随楼', note: '全局离开暂停，保持共用' }),
     meta('sys_muted', 'global', 'none', 'none', 'shared', '+新', 'E7', { knows: false, note: 'T154h：键 sys_muted:<群>，值是头像列表＝群里当前这一声静音仍归系统负责的人。按群不按窗，跨窗共用、不随分支复制也不截（各窗的在场已管切点）；系统静音时加、系统解除或她手动接管时删。state-dump 按无后缀全局键读，看不到它' }),
     meta('long_events', 'story', 'none', 'copy', 'per-window', 'YYY', 'D10'),
     meta('long_rolled', 'story', 'none', 'copy', 'per-window', 'YYY', 'D10'),
@@ -209,11 +210,11 @@ export const META = [
     meta('lore_tries', 'story', 'none', 'copy', 'copy-at-fork', 'YNN', 'D12', { knows: false }),
     meta('lore_ver', 'story', 'none', 'copy', 'copy-at-fork', 'YNN', 'D12', { knows: false }),
     meta('roster_listed', 'story', 'none', 'copy', 'copy-at-fork', 'YNN', 'D12', { knows: false }),
-    meta('opening_seeded', 'story', 'fp', 'copy', 'copy-at-fork', 'YNN', 'D12', { note: '键 opening_seeded:<局>:<开场消息指纹>' }),
+    meta('opening_seeded', 'story', 'fp', 'copy', 'copy-at-fork', 'YNN', 'D12', { fixedWhy: '「开场种过没有」挂在开场那条消息的指纹上，开场不随后面的楼变；删回第 k 楼开场还在', note: '键 opening_seeded:<局>:<开场消息指纹>' }),
     meta('cast_promotion_dismissed', 'story', 'avatar', 'copy', 'copy-at-fork', 'YNN', 'D12'),
-    meta('pack', 'story', 'none', 'copy', 'copy-at-fork', 'YNN', 'D12', { note: '局设置' }),
-    meta('prompt_pack', 'story', 'none', 'copy', 'copy-at-fork', 'YNN', 'D12', { note: '局设置' }),
-    meta('relations_draft', 'story', 'none', 'copy', 'copy-at-fork', 'YNN', 'D12'),
+    meta('pack', 'story', 'none', 'copy', 'copy-at-fork', 'YNN', 'D12', { fixedWhy: '局设置（用哪个题材包）是她的选择，不随楼', note: '局设置' }),
+    meta('prompt_pack', 'story', 'none', 'copy', 'copy-at-fork', 'YNN', 'D12', { fixedWhy: '局设置（提示词包）是她的选择，不随楼', note: '局设置' }),
+    meta('relations_draft', 'story', 'none', 'copy', 'copy-at-fork', 'YNN', 'D12', { fixedWhy: '关系草稿是她审之前的待定稿，审没审过和第几楼无关' }),
     // T154g1：开局设定分开存的记号和开局单编号对照（按窗；开分支时写，只读）
     meta('setup_split', 'window', 'none', 'none', 'cache', '+新', '+新(D12)', { knows: false, note: '这个窗的开局设定已分开存（值 1）；没有＝键用 story_id（新局和旧窗）' }),
     meta('setup_idmap', 'window', 'none', 'none', 'cache', '+新', '+新(D12)', { knows: false, note: '开分支复制开局单各版时旧编号→新编号，核对前史证据时换算' }),
@@ -231,8 +232,8 @@ export const EXTERNAL = [
     { key: 'st:chatMetadata.contextIsolation', ledger: 'E2', status: 'YNP', note: '在场区间；分支窗接入时认领一次：先撤纠正账、再按切点折算（规则表见 extension/presence.mjs 的 BRANCH_KEY_RULES，唯一一张）' },
     { key: 'st:chatMetadata.rpeManualMuted', ledger: 'E3', status: 'YNY' },
     { key: 'st:chatMetadata.rpeExecution…', ledger: 'E4', status: 'YNY', note: 'rpeExecution rpeLeaveEvents rpeLeaveRetries rpeBoardApplied rpeCardChoices rpeMuteRecovery rpeDoorNoticed' },
-    { key: 'st:chatMetadata.other', ledger: 'E5', status: 'YNY' },
-    { key: 'st:message.extra', ledger: 'E6', status: 'YYY', note: 'rp_board rp_vis rp_day rp_door rp_lore rp_fresh rpeSourceId rpeArrival rpePresence rpePresenceOpen。T168：rpeSourceId 每次同步前补号（swipe_info[i].extra 同号）；面板纠正 rp_board.people[*].rpeDecision 带 sid，挂版（编号＋版号），纠正账键「人:楼:sid:编号」，旧纠正按指纹；rpeMessageId 不再读（同文实例只认 rpeSourceId，主窗 12/05）' },
+    { key: 'st:chatMetadata.other', ledger: 'E5', status: 'YNY', note: '其余窗口标记（规则表 E5 一类）。T169 第 2 组：rpeBranchParentAnchors、rpeBranchLegacyAnchors、rpeBranchLedgerBackup 三个认领备份键＝遗留只读，不再写（主窗 12/05：认领由 cutFuture 和主件作答，备份没人读）；她已有的数据原样带走，代码也不读' },
+    { key: 'st:message.extra', ledger: 'E6', status: 'YYY', note: 'rp_board rp_vis rp_day rp_door rp_lore rp_fresh rpeSourceId rpeArrival rpePresence rpePresenceOpen。T168：rpeSourceId 每次同步前补号（swipe_info[i].extra 同号）；面板纠正 rp_board.people[*].rpeDecision 带 sid，挂版（编号＋版号），纠正账键「人:楼:sid:编号」，旧纠正按指纹；rpeMessageId 不再读（同文实例只认 rpeSourceId，主窗 12/05）。T169：rpePresence／rpePresenceOpen 一套读法（C2 收拢）：挂版只有一个判定 pinnedRow（编号＋指纹＋稿位），确认楼路径（derivePresence，本窗点过确认楼才用，由调用方传确认楼视图）和窗口读口（overlayManualLeaves 查 EVENT_KINDS：手动离场、手动进场挂楼只认编号，自动离场、自动准备挂版）共用；sw 可为 null（承载楼没有稿槽）。T169 第 2 组（二）：手动 /进场在 rpePresenceOpen 挂 segment-open 事件（挂楼），窗口读口同一函数叠读（进场从下一楼起，带 way）；门那条照旧开段' },
     { key: 'st:group.disabled_members', ledger: 'E7', status: 'NNN', note: '群静音表，D-405 由扩展对齐' },
 ];
 
@@ -265,4 +266,5 @@ export const DYNAMIC_KEY_SITES = [
     { file: 'store.mjs', match: '${name}:${to}', count: 1, note: 'forkSetup：同上，写到子窗的设定归属键下' },
     { file: 'store.mjs', match: '${prefix}:${to}:', count: 1, note: 'forkSetup：opening_seeded / cast_promotion_dismissed 两个带后缀的前缀，整份复制到子窗的设定归属键下' },
     { file: 'store.mjs', match: '`${key}:${chatKey}`', count: 1, note: 'authorizationVersion 里 read(\'arrivals\'|\'card_choices\'|…)，读的是已登记前缀' },
+    { file: 'store.mjs', match: '${name}:${origin}${suffix}', count: 2, note: 'T169 inheritedMeta（C3：parentMeta 和量尺 arrivals 共用）：本窗或父窗读同一前缀（本窗 getMeta、父窗 getRawMeta），name 只取 arrivals 或 INHERIT_BY_FLOOR（登记表里 scope 窗、inherit none、should per-window、knows 的前缀）' },
 ];

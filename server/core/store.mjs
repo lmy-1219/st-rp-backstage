@@ -13,6 +13,9 @@ import { measure } from './request-timing.mjs';
 import { weekOf } from './drift.mjs';
 import { messageBasis } from './source-basis.mjs';
 import { freshChain, freshAncestorIn, legacySame, sourceView, sameText, sameSource, sameFloor } from '../extension/source-valid.mjs';
+import { sameIdentity } from './cast.mjs';
+import { activeRoster } from '../extension/sync.mjs';
+import { META } from './state-registry.mjs';
 
 // 按函数对象登记，不导出；只有正式绑定和统一派生 API 能创建合法的来源读口。
 const KNOCK_READERS = new WeakSet();
@@ -1431,8 +1434,21 @@ export function openStore(file) {
     function getMeta(key) {
         return memo('meta_live', key, () => readMeta(key));
     }
+    // T169 ⑦：去向是从离场推出来的。后台判那次离场失效（auto_leave_events 里 action:'undo'）时，读时不算它推出的去向，不再删存下来的。
+    // 同一人、同一来源（同指纹，或旧档改稿链上同一楼）才算；离场判回有效，去向跟着回来。只在读口过滤：读了改了要写回的路径用 getRawMeta，写原值。
+    function awayPlansLive(chatKey, value) {
+        try {
+            const plans = JSON.parse(value), events = JSON.parse(getRawMeta(`auto_leave_events:${chatKey}`) ?? '[]');
+            const undone = Array.isArray(events) ? events.filter(e => e?.action === 'undo') : [];
+            if (!plans || typeof plans !== 'object' || !undone.length) return value;
+            const roster = activeRoster(getCast(setupKeyOf(chatKey)) ?? []);
+            const gone = p => undone.some(e => sameIdentity(p, e, roster) && (sameText(p?.fp, e.fp) || (p?.at === e.at + 1 && sameMessage(p?.fp, e.fp))));
+            const kept = Object.entries(plans).filter(([, p]) => !gone(p));
+            return kept.length === Object.keys(plans).length ? value : JSON.stringify(Object.fromEntries(kept));
+        } catch { return value; }
+    }
     function readMeta(key) {
-        const value = getRawMeta(key);
+        const value = getRawMeta(key) ?? parentMeta(key);
         const knock = /^(arrived|arrivals|knocks|knock_pending):(.+)$/.exec(key);
         if (knock && value) {
             try {
@@ -1447,8 +1463,49 @@ export function openStore(file) {
             } catch { return value; }
         }
         const match = /^(settled|settled_contact|crew_pushed):([^:]+):/.exec(key);
+        const away = /^away_plan:(.+)$/.exec(key);
+        if (away && value) return awayPlansLive(away[1], value);
         if (!match || !value) return value;
         try { const v = JSON.parse(value); return v && ((!basisLive(match[2], v.pos ?? v.at, v.basisDay)) || (v.timeBasis && !timeProofLive(match[2], v.timeBasis))) ? null : value; } catch { return value; }
+    }
+    // T169 第 3 组（主窗 12/05 定 A）：「分支＝父窗删回到那一楼」。按窗存、值里带楼号和指纹的键，本窗没有值时顺着父窗（再往上）读，
+    // 每条过主件的闸（sees，只到分叉点）；读上来的只给读的人，不写进本窗（写回由调用方写本窗自己的键）。
+    // 哪些键适用照状态登记表：scope 窗、inherit none、should per-window、knows（设定类、共用类、缓存类不走这条）；
+    // 值里每一条都要有楼号（pos，没有的取 at）和指纹，缺一条就整份不继承（拿不准当没有）。
+    const INHERIT_BY_FLOOR = new Set(META.filter(e => e.scope === 'window' && e.inherit === 'none' && e.should === 'per-window' && e.knows && !e.fixedWhy).map(e => e.prefix));
+    // 顺父窗读（T169 C3，两处共用）：本窗起往上各窗原始值里，每条问主件闸 live(origin, e) 留下来的，[{ origin, raw, keep }]。
+    // own＝要不要连本窗一起（arrivals 的量尺读同局各窗）；只读，不写回。
+    function inheritedMeta(chatKey, name, suffix = '', live, own = false) {
+        const h = memo('meta_history', chatKey, () => historyOf(chatKey)), out = [];
+        for (const origin of own ? h.keys : h.keys.slice(1)) {
+            const raw = fromJson(origin === chatKey ? getMeta(`${name}:${origin}${suffix}`) : getRawMeta(`${name}:${origin}${suffix}`));
+            if (raw != null) out.push({ origin, raw, keep: e => live(h, origin, e) });
+        }
+        return out;
+    }
+    function parentMeta(key) {
+        const m = /^([a-z_]+):([^:]+)(:.*)?$/.exec(key);
+        if (!m || !INHERIT_BY_FLOOR.has(m[1]) || !getChat.get(m[2])?.parent_key) return null;
+        // 楼号取 pos（没有取 at；arrived、away_plan 的 at 是那一楼的下一楼，同 validAwayPlan）；at、anchor 是 { pos, fp } 的（事件余响、推演余响）取里面那一楼
+        const shift = ['arrived', 'away_plan'].includes(m[1]) ? 1 : 0;
+        const ref = e => !e || typeof e !== 'object' || Array.isArray(e) ? null
+            : typeof e.fp === 'string' && (Number.isInteger(e.pos) || Number.isInteger(e.at)) ? { pos: Number.isInteger(e.pos) ? e.pos : e.at - shift, fp: e.fp, sid: e.sid ?? null }
+            : [e.at, e.anchor].find(x => x && typeof x === 'object' && Number.isInteger(x.pos) && typeof x.fp === 'string') ?? null;
+        const floor = e => ref(e)?.pos ?? null;
+        const [first] = inheritedMeta(m[2], m[1], m[3] ?? '', (h, origin, e) => (r => h.sees(origin, r.pos, r.fp, r.sid ?? null))(ref(e)));
+        if (!first) return null;
+        const { raw, keep: live } = first;
+        let out = null;
+        if (Array.isArray(raw)) { if (raw.length && raw.every(e => floor(e) != null)) out = raw.filter(live); }
+        else if (floor(raw) != null) out = live(raw) ? raw : null;
+        else if (raw && typeof raw === 'object') {
+            // 按人、按编号分键的：每个值是一条，或是一串（promise_told 一个约定几次讲过）
+            const vals = Object.values(raw), each = v => Array.isArray(v) ? v.length && v.every(e => floor(e) != null) : floor(v) != null;
+            if (vals.length && vals.every(each)) out = Object.fromEntries(Object.entries(raw)
+                .map(([k, v]) => [k, Array.isArray(v) ? v.filter(live) : live(v) ? v : null]).filter(([, v]) => v != null && !(Array.isArray(v) && !v.length)));
+        }
+        const empty = out == null || (Array.isArray(out) ? !out.length : typeof out === 'object' && !Object.keys(out).length);
+        return empty ? null : JSON.stringify(out);
     }
     function setMeta(key, value) {
         const access = /^(?:anchors_raw|arrived|arrivals|door_handoffs|auto_execution|auto_came|auto_leave_events|card_choices):([^:]+)$/.exec(key)
@@ -2194,5 +2251,5 @@ export function openStore(file) {
     setSourceContext(db, sourceContext);
     return { authorizationVersion, authorizationEpoch, externalVersion, changeVersion: () => changesQ.get().n, commitSlot: tx, prepareSlotRollback, declarationsOf: readDeclarations, cachedDeclarations, putDeclarations, awayTailCutRevision,
         memberNameIndex, recordKnowledgeFor,
-        deriveReader, arrivalBasis: (chatKey, input) => arrivalBasis({ currentMessages }, chatKey, input), menuEvidenceRecords, recordEvidenceLive, setConfirmedDayOf, confirmedDayAt: (chatKey, pos) => confirmedDayOf?.(chatKey, pos) ?? null, basisLive, sourceLive, sourceReader, knockLive, knockLiveFor, sourceStateFor, getRawMeta, setupKeyOf, setupIdMap, progressKeyOf, setAbsenceMode, planAttemptTimings, planNumber, setPlanSource, abandonPlan, savePlanPartial, planAttemptText, planRepairCandidate, intimateProgressOf, putIntimateProgress, logIntimateStop, intimateStopsOf, beginPlanAttempt, activePlanAttempt, ownsPlanAttempt, updatePlanAttempt, finishPlanAttempt, planAttempts, planningState, moveMenu, putSnapshot, snapshotOf, logEvent: log, menuLogMax, settledSince, putGiven, seeLore, loreOf, setLore, db, markFreshened, sameMessage, historyOf, playerNames, putEpisodes, episodesOf, editEpisode, putStateNotes, stateNotesOf, join, open, autoExtract, setEnabled, setOptions, putMessages, sync, syncRevision, alignCastToGroup: (storyId, members, chatKey = null) => tx(() => alignCastToGroup(storyId, members, chatKey)), currentMessages, getSlot, getSlotParts, putSlot, recentSlotIds, putCarry, carryBefore, contactOffers, putContactOffer, getCast, putCast, profileOf, putProfile, putCardText, setInterests, absences, putAbsence, markAbsenceSeen, setAbsenceStory, setAbsenceDays, getMeta, setMeta, lastPlan, lastReadyPlan, readyPlans, planById, setPlanBrief, pendingPlans, requestPlan, failPlan, submitPlan, appendMenu, menuOf, planItems, updateMenu, addHandoff, handoffById, pendingHandoff, pendingHandoffs, closeHandoff, relationsOf, putRelations, setupOf, setupAt, setupDraft, startSetup, finishSetup, markSetupHandoff, failSetup, saveSetupDraft, confirmSetup, updateSetupData, discardSetupDraft, addNote, clearNotes, notesOf, status, requireChat, close: () => db.close() };
+        deriveReader, arrivalBasis: (chatKey, input) => arrivalBasis({ currentMessages }, chatKey, input), menuEvidenceRecords, recordEvidenceLive, setConfirmedDayOf, confirmedDayAt: (chatKey, pos) => confirmedDayOf?.(chatKey, pos) ?? null, basisLive, sourceLive, sourceReader, knockLive, knockLiveFor, sourceStateFor, getRawMeta, setupKeyOf, setupIdMap, progressKeyOf, setAbsenceMode, planAttemptTimings, planNumber, setPlanSource, abandonPlan, savePlanPartial, planAttemptText, planRepairCandidate, intimateProgressOf, putIntimateProgress, logIntimateStop, intimateStopsOf, beginPlanAttempt, activePlanAttempt, ownsPlanAttempt, updatePlanAttempt, finishPlanAttempt, planAttempts, planningState, moveMenu, putSnapshot, snapshotOf, logEvent: log, menuLogMax, settledSince, putGiven, seeLore, loreOf, setLore, db, markFreshened, sameMessage, historyOf, inheritedMeta, playerNames, putEpisodes, episodesOf, editEpisode, putStateNotes, stateNotesOf, join, open, autoExtract, setEnabled, setOptions, putMessages, sync, syncRevision, alignCastToGroup: (storyId, members, chatKey = null) => tx(() => alignCastToGroup(storyId, members, chatKey)), currentMessages, getSlot, getSlotParts, putSlot, recentSlotIds, putCarry, carryBefore, contactOffers, putContactOffer, getCast, putCast, profileOf, putProfile, putCardText, setInterests, absences, putAbsence, markAbsenceSeen, setAbsenceStory, setAbsenceDays, getMeta, setMeta, lastPlan, lastReadyPlan, readyPlans, planById, setPlanBrief, pendingPlans, requestPlan, failPlan, submitPlan, appendMenu, menuOf, planItems, updateMenu, addHandoff, handoffById, pendingHandoff, pendingHandoffs, closeHandoff, relationsOf, putRelations, setupOf, setupAt, setupDraft, startSetup, finishSetup, markSetupHandoff, failSetup, saveSetupDraft, confirmSetup, updateSetupData, discardSetupDraft, addNote, clearNotes, notesOf, status, requireChat, close: () => db.close() };
 }

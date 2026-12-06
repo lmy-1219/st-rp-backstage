@@ -763,7 +763,7 @@ export async function closeSegment(c,{avatar,name,at,resident=false,disabled=fal
     const r=presenceRecord(c,avatar),v=classify({kind:'close',segments:(r&&windowSegments(c,avatar))||r?.segments||[],at,resident,disabled});
     if(v.status==='correction')throw Error(v.reason);
     if(v.status==='superseded')return v;
-    if(v.status==='achieved'){await saved(c,avatar,r=>r?.segments?.some(s=>s.from===v.segment.from&&s.to===v.segment.to));return v;}
+    if(v.status==='achieved'){await saved(c,avatar,()=>windowSegments(c,avatar)?.some(s=>s.from===v.segment.from&&s.to===v.segment.to));return v;}   // T169：已封可能是消息上的手动离场盖出来的，按窗口读口核
     const target=presenceRecord(c,avatar,name,true),seg=rawSegment(target,v.segment)??(v.segment?structuredClone(v.segment):{from:0,fromDate:'',to:null,toDate:''});
     if(!target.segments.includes(seg))target.segments.push(seg);
     const end=at+1,date=String(c.chat[at]?.send_date??'');seg.to=end;seg.toDate=date;
@@ -878,6 +878,17 @@ export function readBoardMarks(c, { boardCast, chatKey }, group, fallback, posit
     }
     return wanted;
 }
+// T169 ①：窗口读口叠面板纠正的钩子内容（index.js 注册给 presence.mjs 的 registerBoardOverlay）。旧账里卡在「待核对」的那条照旧不叠（旧档只读，同 boardDecision）。
+// imported：取佐证的函数，只有在场、远程标记才取（截短在场段用）。
+export function boardOverlayInput(c, state, group, fallback, { imported = null, firstSnapshot = null } = {}) {
+    if (!group || !Array.isArray(group.members) || !c?.chatMetadata || !Array.isArray(c.chat)) return null;
+    const journal = c.chatMetadata.rpeBoardApplied ?? {};
+    // 认人照面板标记口径 readBoardMarks（不是 resolveIdentity：群外唯一也认），批 5 知情时统一
+    const marks = [...readBoardMarks(c, state, group, fallback).values()]
+        .filter(m => !(journal[m.key]?.review && boardRecordMatches(m, journal[m.key])));
+    const evidence = marks.some(m => ['在场', '远程'].includes(m.status)) ? imported?.() : null;
+    return marks.map(m => ({ ...m, at: m.pos, evidence: evidence?.byAvatar?.[m.avatar], resident: residentFromStart(c, { avatar: m.avatar, name: m.name, firstSnapshot }) }));
+}
 // 纠正账（rpeBoardApplied）的键：带编号的纠正按「人:楼:编号」记，改稿换了字键不变；旧纠正照旧「人:楼:指纹」
 export const boardMarkKey = (avatar, pos, fp, decision) => [avatar, pos, decision?.sid ? 'sid:' + decision.sid : fp].join(':');
 export const boardRecordMatches = (mark, record) => !!mark && mark.status === record.status && mark.decision === record.decision;
@@ -904,7 +915,8 @@ export function boardDecision(c, state, group, avatar, fallback, { through = c.c
     const all = confirm ? confirm.anchors : anchors ?? c.chatMetadata.contextIsolation?.anchors, rec = all?.[avatar], journal = c.chatMetadata.rpeBoardApplied ?? {};
     const marks = [...readBoardMarks(c, state, group, fallback).values()].filter(m => m.avatar === avatar && m.pos <= through && early(m.pos));
     const evidence = imported?.byAvatar?.[avatar];
-    if (!marks.length && !rec?.rpeBoardClosed) return null;
+    // T169 ①：认领不再靠撤旧账打上确知缺席标记；明确记着空区间（进过名单、没进过场）的人同样要按「没在场」给出拦截
+    if (!marks.length && !rec?.rpeBoardClosed && !(Array.isArray(rec?.segments) && !rec.segments.length)) return null;
     const ranges = marks.flatMap((mark, i) => {
         const record = journal[mark.key];
         if (record?.review && boardRecordMatches(mark, record)) return [];

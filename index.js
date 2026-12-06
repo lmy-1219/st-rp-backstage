@@ -5,11 +5,11 @@
 import { visibleTo, filterVisible, knockHtml, autoDoorHtml, guideHtml, guideStaleOn, guideClosed, freshDoorNotices, soloDoorToast, createArrivalBatcher, sealArrival, sealedHolds, unsealArrival, sortArrivals, arrivalToastLines, unmutedMembers, autoTurnEnabled, playerTyping, automodeHintDue, applyLeaveEvent, classify, openSegment, closeSegment, residentFromStart, ensureCameraPresence, repairResidentSegment, restoreSegment, runLeaveAttempt, leaveRetryView } from './sync.mjs';   // 自动进离场与调度（1c）：谁看得见、候着那一行
 import { removedMembers, speakerOf, fingerprintMessage, buildSequence, batches, keepRecentRounds, olderReplies, filterLore, planPlacement, SLOT_MACROS, CAMERA_FLAG, cameraPromptPlan, cameraBookPlan, cardNamedInGroup, isCamera, setCamera, loreHash, narratorSaysI, namedIn, doorMark, captureDoorHandoff, doorHandoffs, doorHtml, cameraJoinPoint, addedMembers, arriveOpts, personaPayload, createPersonaWatch } from './sync.mjs';
 import { observeManualLeaveCommand, visibilityTag, inUse, activeRoster } from './sync.mjs';
-import { cutByPresence, storyTimeAt, windowAnchors, cutFuture, claimBranch, unclaimedBranch, presentAt, openingSpeakers } from './presence.mjs';
+import { cutByPresence, storyTimeAt, windowAnchors, registerBoardOverlay, registerPreparationOverlay, ledgerFrozen, cutFuture, claimBranch, unclaimedBranch, presentAt, openingSpeakers } from './presence.mjs';
 import { importLegacyPresence } from './presence-import.mjs';
 import { confirmedSync, presentAvatars, historyAnchors as pickHistoryAnchors, writeManual, verifyManual, muteAlignment, groupMuteAlignment, confirmedFloor, confirmFloorCheck, previewRows, confirmPanelModel, confirmLineHtml, writeConfirm, captureConfirm, verifyConfirm, revertConfirm } from './presence-confirm.mjs';
-import { captureManualLeave, captureSegmentOpen, manualLeaveCardMatches, manualLeaveWriter, segmentOpenArrivalFailure, segmentOpenFailure, writeSegmentOpen } from './presence-write.mjs';
-import { undoBoardSegmentEdit, frozenBoardAvatars, readBoardMarks, boardDecision, boardEditFor, boardRecordMatches, sequenceRevision } from './sync.mjs';
+import { captureSegmentOpen, dropEnterEvent, manualLeaveCardMatches, segmentOpenArrivalFailure, segmentOpenFailure, writeEnterEvent, writeLeaveEvent, writePreparationOpen, writeSegmentOpen, writeVerdictLeave } from './presence-write.mjs';
+import { frozenBoardAvatars, readBoardMarks, boardDecision, boardOverlayInput, boardRecordMatches, sequenceRevision } from './sync.mjs';
 import { failureView, setStage, stageHtml, cardChoiceHtml } from './lifecycle.mjs';
 import { fillIds, needsIds, uniqueIds, sameText } from './source-valid.mjs';
 
@@ -2189,7 +2189,8 @@ function anchorMap(c) {
     const anchors = c.chatMetadata?.contextIsolation?.anchors;
     const record = value => value && Object.getPrototypeOf(value) === Object.prototype;
     const validSegment = s => s && Number.isInteger(s.from) && s.from >= 0 && (s.to == null || Number.isInteger(s.to) && s.to >= s.from);
-    return record(anchors) && Object.values(anchors).every(a => record(a) && Array.isArray(a.segments) && a.segments.every(validSegment)) ? anchors : null;
+    if (!(record(anchors) && Object.values(anchors).every(a => record(a) && Array.isArray(a.segments) && a.segments.every(validSegment)))) return null;
+    return typeof windowAnchors === 'function' ? windowAnchors(c) : anchors;   // T169：窗口读口（区间＋消息上的手动离场），后台收叠好的
 }
 function anchorsUnknown(c) {
     // T158 第四轮：分支窗还没认领＝在场资料还没同步好，和下面的「后台没认得」同一个状态（生成时按看不见处理）；不另立读法
@@ -2273,7 +2274,9 @@ async function syncOnce(force = false, light = false) {
             if (flight.confirmation && !active()) return false;
             await sendPersona();
             if (!active()) return false;
-            const owned = !force && Object.values(c.chatMetadata?.rpeBoardApplied ?? {}).some(r => r.decision || r.takesOver);
+            // 有她亲手的纠正时，聊天大幅缩短要先问她（T169 ①：纠正账不再写，看消息上带编号的标记；旧账照旧算）
+            const owned = !force && (Object.values(c.chatMetadata?.rpeBoardApplied ?? {}).some(r => r.decision || r.takesOver)
+                || c.chat.some(m => Object.values(m?.extra?.rp_board?.people ?? {}).some(v => v?.rpeDecision)));
             const before = owned && (state.synced?.epoch === epoch ? state.synced.seq.length : (await api('status', { chatKey: state.chatKey })).total);
             if (!active()) return false;
             const after = c.chat.length;
@@ -2310,6 +2313,10 @@ async function syncOnce(force = false, light = false) {
                         : sameText(fingerprintMessage(row, speakerOf(row, fallbackAvatar(c))), r.fp));
             });
             const ignoredMarks = new Map([...Map.groupBy(reviews, r => r.pos)].map(([pos, records]) => [pos, new Set(records.map(r => r.review.markKey))]));
+            // T169 ①：旧账撤不动的人（读口同法不叠他身上没带编号的旧标记），同步包里也扣掉，后台和读口说同一件事
+            const frozen = typeof ledgerFrozen === 'function' ? ledgerFrozen(c) : new Set();
+            if (frozen.size) for (const m of readBoardMarks(c, state, currentGroup(c) ?? { members: [] }, fallbackAvatar(c)).values())
+                if (frozen.has(m.avatar) && !m.decision) (ignoredMarks.get(m.pos) ?? ignoredMarks.set(m.pos, new Set()).get(m.pos)).add(m.markKey);
             const { seq, bodies, pending, doorHandoffs } = buildSequence(c.chat, fallbackAvatar(c), generating, state.boardCast ?? [], ignoredMarks);
             tick('同步:算指纹', performance.now() - tb, `${seq.length} 条`);
             if (pending) { state.pendingSyncEpoch = epoch; setStage(state, 'sync', '等待', '消息或生成状态尚未稳定'); return false; }
@@ -2794,7 +2801,8 @@ function anchorSynced(rows, c) {
 }
 
 function currentBoardDecision(c, avatar, through) {
-    if ((!c.chat?.some(m => m.extra?.rp_board?.people) && !Object.values(c.chatMetadata?.contextIsolation?.anchors ?? {}).some(a => a?.rpeBoardClosed)) || !localTarget(c)) return null;
+    // T169 ①：认领不再从旧账里撤出「确知缺席」标记后，明确记着空区间的人同样按确知没在场处理（发给后台的近几句也按裁剪后的算）
+    if ((!c.chat?.some(m => m.extra?.rp_board?.people) && !Object.values(c.chatMetadata?.contextIsolation?.anchors ?? {}).some(a => a?.rpeBoardClosed || Array.isArray(a?.segments) && !a.segments.length)) || !localTarget(c)) return null;
     const group = currentGroup(c), imported = group && importCurrentPresence({ through, materials: state.presenceMaterials });
     const hist = typeof historyAnchors === 'function' ? historyAnchors(c) : { anchors: c.chatMetadata?.contextIsolation?.anchors, floor: null };
     return group ? boardDecision(c, state, group, avatar, fallbackAvatar(c), { through, imported, presence: presenceOptions(c) ?? {}, ...(hist.floor == null ? { anchors: hist.anchors } : { confirm: hist }) }) : null;
@@ -4386,7 +4394,7 @@ async function autoDrive(type, handoff, ready) {
     const sourceKey=()=>`${ctx().chat.length}:${fingerprintMessage({mes:JSON.stringify(ctx().chat.map(m=>
         [fingerprintMessage(m,speakerOf(m,fallbackAvatar(ctx()))),!!m.is_system,m.extra?.rp_board??null,m.extra?.rp_door??null,m.swipe_id??0]))},'')}`;
     const key = sourceKey();
-    const version = () => JSON.stringify([ctx().chat?.map(m=>[fingerprintMessage(m,speakerOf(m,fallbackAvatar(ctx()))),!!m.is_system,m.extra?.rp_board??null,m.extra?.rp_door??null,m.swipe_id??0]),state.boardCast?.map(p=>[p.avatar,p.role]),currentGroup(ctx())?.members,currentGroup(ctx())?.disabled_members,ctx().chatMetadata?.contextIsolation?.anchors]);
+    const version = () => JSON.stringify([ctx().chat?.map(m=>[fingerprintMessage(m,speakerOf(m,fallbackAvatar(ctx()))),!!m.is_system,m.extra?.rp_board??null,m.extra?.rp_door??null,m.swipe_id??0]),state.boardCast?.map(p=>[p.avatar,p.role]),currentGroup(ctx())?.members,currentGroup(ctx())?.disabled_members,typeof windowAnchors==='function'?windowAnchors(ctx()):ctx().chatMetadata?.contextIsolation?.anchors]);   // T169 ③：在场取窗口读口（自动准备的答案只在内存，读口才看得见）
     let localVersion = version();
     if (auto.blocked?.key === key && auto.blocked.version === localVersion) return false;
     const { chatKey, epoch, loadedWindow } = state, length = c.chat.length;
@@ -4571,17 +4579,17 @@ async function runScheduled(q, prepare, still) {
         }));
         const expected=JSON.parse(read());
         sourceChanged=()=>chat.length===rows.length&&permissionView(c,([messages])=>messages)!==JSON.stringify(expected.messages);
-        const opened=(name,segment,anchor=expected.anchors?.segments?expected.anchors:{brief:'',keepBefore:1,segments:[]})=>
-            Object.fromEntries(Object.entries({...anchor,name,segments:[...anchor.segments,structuredClone(segment)]})
-                .sort(([a],[b])=>a<b?-1:a>b?1:0));
         const check=checkPreparation=(key,resolved=avatar)=>{
             if(!fresh())throw Error('执行来源已失效，请重新确认');
             if(key&&!(still&&key==='members'&&expected.members.includes(avatar)))expected[key]=key==='members'?[...expected.members,avatar]:false;
             const actual=!preparationInvalid&&!preparationStopped()&&resolved===avatar&&ctx().chatMetadata===meta&&currentGroup(ctx())===group
                 &&chat.length===rows.length&&rows.every((m,i)=>chat[i]===m)&&expected.anchors!==false&&read();
             if(actual===JSON.stringify(expected))return;
-            if(actual&&key==='disabled'&&q.execution?.kind==='knock'&&expected.anchors?.segments?.every(s=>s.to!=null)!==false)
-                expected.anchors=opened(expected.card?.[0]?.[0],{from:length,fromDate:String(rows.at(-1)?.send_date??''),to:null,toDate:''});
+            // 叩门解除静音时群通知可能已替他补开一段（他从这一楼起在场）：照原来认这一段，不当成改了在场
+            if(actual&&key==='disabled'&&q.execution?.kind==='knock'&&expected.anchors?.segments?.every(s=>s.to!=null)!==false){
+                const seen=JSON.parse(actual).anchors,added=seen?.segments?.filter(s=>!expected.anchors?.segments?.some(o=>JSON.stringify(o)===JSON.stringify(s)));
+                if(added?.length===1&&added[0].from===length&&added[0].to==null)expected.anchors=seen;
+            }
             if(actual===JSON.stringify(expected))return;
             // 只有目标区间重投影时，交给发令前的在场检查处理。
             if(started&&!issued&&actual&&expected.anchors?.segments){
@@ -4594,7 +4602,8 @@ async function runScheduled(q, prepare, still) {
             if(still&&(started||actual&&JSON.stringify(JSON.parse(actual).messages)!==JSON.stringify(expected.messages)))revoked=true;
             throw preparationInvalid??=Error('准备期间在场权限或聊天已改变，请重新核对');
         };
-        const opening=({name})=>({capture:(_anchor,segment)=>{expected.anchors=opened(name,segment);if(still)recordPreparation();},opened(){}});
+        // T169 ③：自动准备不开段，在触发楼挂一条进场记录；写上以后按窗口读口重取在场那一项（记录不在 permissionView 的楼字段里，只改读口）
+        const opening=()=>({id,capture:()=>{expected.anchors=JSON.parse(read()).anchors;if(still)recordPreparation();}});
         return {check,opening,stopped:()=>!fresh(true)||preparationInvalid&&preparationStopped()};
     };
     try{
@@ -4624,43 +4633,28 @@ async function runScheduled(q, prepare, still) {
             }
         }
         const avatar=q.avatar,ownsPreparation=avatar&&q.execution?.preparation;
-        const segmentKey=s=>fingerprintMessage({mes:JSON.stringify(s)},avatar);
-        const existing=new Set((c.chatMetadata.contextIsolation?.anchors?.[avatar]?.segments??[]).map(segmentKey));
         const wasDisabled=!!currentGroup(c)?.disabled_members?.includes(avatar);
         const openingMuted=!!c.chatMetadata.rp_emergence?.openingMuted?.includes(avatar);
-        // 后来的合法自动准备即使无需再次解静音，也共同持有这次系统解除，段所有权仍各自独立。
+        // 后来的合法自动准备即使无需再次解静音，也共同持有这次系统解除（这一刻后台答不算的不算，答案只在内存）
         const muteOwners=ownsPreparation&&!wasDisabled&&!c.chatMetadata.rpeManualMuted?.[avatar]
-            ?Object.values(journal).filter(e=>e.avatar===avatar&&e.preparation?.muteOwned&&!e.preparation.muteRelinquished&&e.preparation.live!==false):[];
-        let owner;
-        if(ownsPreparation){
-            // 身份随消息保存，删楼、改稿后仍能区分来源之前和之后的消息。
-            for(const m of chat)(m.extra??={}).rpeSourceId??=crypto.randomUUID();
-            const start=q.execution.openAt,source=chat[Math.min(start,chat.length-1)];
-            owner={source:source.extra.rpeSourceId,edge:start===chat.length?'after':'before',
-                earlier:chat.slice(0,Math.min(start+1,chat.length)).map(m=>m.extra.rpeSourceId)};
-            await c.saveChat?.();guard();
-        }
+            ?Object.entries(journal).filter(([k,e])=>e.avatar===avatar&&e.preparation?.muteOwned&&!e.preparation.muteRelinquished&&state.prepAnswers?.byId?.get(k)!==null).map(([,e])=>e):[];
         if(auto.executionStatus?.result==='replan')auto.executionStatus=null;
+        // T169 ③：执行账上只记这次自动准备挂了进场记录（open）、解没解系统静音（muteOwned）；不记段指纹、不记来源所有权
         recordPreparation=()=>{
             if(ownsPreparation&&state.chatKey===chatKey&&state.epoch===epoch&&localTarget(c,undefined,{requireHead:true})){
-                const previous=owned()?.preparation;
-                const segments=(c.chatMetadata.contextIsolation?.anchors?.[avatar]?.segments??[]).map(segmentKey)
-                    .filter(key=>!existing.has(key)||previous?.segments?.includes(key));
-                const disabledAfter=!!currentGroup(c)?.disabled_members?.includes(avatar);
+                const previous=owned()?.preparation,disabledAfter=!!currentGroup(c)?.disabled_members?.includes(avatar);
+                const open=chat.some(m=>(m?.extra?.rpePresenceOpen??[]).some?.(ev=>ev?.opKey?.startsWith(`prep:${id}|`)&&ev.avatar===avatar));
                 const muteOwned=!disabledAfter&&(wasDisabled||muteOwners.length>0);
-                const save=segments.some(key=>!existing.has(key))||wasDisabled!==disabledAfter||muteOwned;
-                if(save||previous?.segments?.length>segments.length){
-                    journal[id]={...owned(),chatKey,q,avatar,at:length,preparation:{owner:previous?.owner??owner,
-                        segments,segmentOwned:segments.length>0,muteOwned,
-                        openingMuted:openingMuted||muteOwners.some(e=>e.preparation.openingMuted)}};
-                    return save;
-                }
+                const save=open||wasDisabled!==disabledAfter||muteOwned;   // 同原来：自己挂了记录（原来是自己开了段）就要存账
+                if(save)journal[id]={...owned(),chatKey,q,avatar,at:length,preparation:{...previous,open,muteOwned,   // 旧格式字段（owner／segments）遗留只读，原样留着
+                    openingMuted:openingMuted||muteOwners.some(e=>e.preparation.openingMuted)}};
+                return save;
             }
         };
         try{if(preparationStopped())return false;prepared=await prepare(preparation);guard();if(!still){checkPreparation?.();checkPreparation=null;}}
         finally{if(fresh(!prepared)&&recordPreparation()){await c.saveMetadata();guard();}}
         const target=prepared.avatar??q.avatar??currentGroup(ctx())?.members?.[prepared.at];
-        const presence=()=>JSON.stringify([ctx().chatMetadata.contextIsolation?.anchors?.[target]?.segments??[],ctx().chatMetadata.rpeManualMuted?.[target]??null]);
+        const presence=()=>JSON.stringify([windowAnchors(ctx())?.[target]?.segments??[],ctx().chatMetadata.rpeManualMuted?.[target]??null]);   // T169 ③：系统重投影也包括读口里叠出来的（自动准备的答案只在内存）
         const preparedPresence=presence();
         const manual=()=>JSON.stringify([ctx().chatMetadata.rpeManualMuted?.[target]??null,
             ctx().chatMetadata.contextIsolation?.anchors?.[target]?.rpeManualRevision??null]);
@@ -4722,14 +4716,16 @@ function scheduledStatusHtml() {
     const c=ctx(),off=auto.on===false;
     const saved=off||auto.hideSavedStatus?null:Object.entries(c.chatMetadata?.rpeExecution??{}).filter(([,e])=>e.chatKey===state.chatKey&&e.q&&e.result!=='superseded').at(-1);
     const status=off&&auto.executionStatus?.source!=='camera'?null:auto.executionStatus??(saved?{...saved[1],id:saved[0]}:null);
-    const lines=[status?.reason];
+    // T169（待排 12/04「502 后卡在正在叫」）：「正在叫」只在真有生成或调度在跑时成立；报错、取消、或记着 running 却已没有生成的，都说这次没叫成，按钮让她再叫一次
+    const failed=status&&(['error','cancelled'].includes(status.result)||status.result==='running'&&!activeGeneration({readOnly:true})&&![...(auto.driving??[])].some(k=>k.startsWith(`${state.chatKey}:`)));   // 只看本窗在 drive 的（key＝窗:epoch:源）
+    const lines=[failed?`这次没叫成${status.who??status.q?.who??''}${status.result==='running'?'（没等到生成结果）':`（${status.reason}）`}`:status?.reason];
     const review = state.boardReconcile ? '<div style="color:var(--warning,#d33)">' + escapeHtml(state.boardReconcile)
         + Object.entries(c.chatMetadata?.rpeBoardApplied ?? {}).filter(([id, r], _, entries) => r.review
             && !entries.some(([, next]) => next.applied && !next.undone && next.takesOver?.includes(id))).map(([id, r]) =>
             ` <span>${escapeHtml(r.name)} · 第 ${escapeHtml(r.pos)} 楼 </span><button type="button" class="menu_button" data-action="board-abandon" data-board-id="${escapeHtml(id)}" title="保留当前在场区间，停止自动撤回。">放弃这条纠正</button>`).join('') + '</div>' : '';
     const board=boardLabels.at(-1);
     for(const p of board?.people??[])if(['present','remote'].includes(p.status)&&currentGroup(c)?.disabled_members?.includes(p.avatar))lines.push(`${p.name}在场，${c.chatMetadata?.rp_emergence?.openingMuted?.includes(p.avatar)?'系统静音待核对':'手动静音，暂停发言'}`);
-    return review+lines.filter(Boolean).map(line=>`<div>${escapeHtml(line)}</div>`).join('')+(!off&&status&&['muted','error','cancelled','unconfirmed','running','waiting','paused'].includes(status.result)?'<button class="menu_button" data-action="schedule-retry" title="先核对是否已有本人消息，再重试">核对后重试接话</button>':'');
+    return review+lines.filter(Boolean).map(line=>`<div>${escapeHtml(line)}</div>`).join('')+(!off&&status&&['muted','error','cancelled','unconfirmed','running','waiting','paused'].includes(status.result)?'<button class="menu_button" data-action="schedule-retry" title="先核对是否已有本人消息，再重试">'+(failed?'再叫一次':'核对后重试接话')+'</button>':'');
 }
 async function retryScheduled(latest = () => true) {
     if(auto.on===false)return false;
@@ -4804,7 +4800,7 @@ async function autoSpeak(q) {
             if(owned){c.chatMetadata.rp_emergence.openingMuted=c.chatMetadata.rp_emergence.openingMuted.filter(a=>a!==ch.avatar);
                 check('opening',ch.avatar);await c.saveMetadata();check();}
         }
-        if(q.back||q.enter){await openPresence(ch,q.enter?.at,opening(ch));check();}
+        if(q.back||q.enter){await openPreparation(ch,q.enter?.at,opening());check();}
         auto.noRepeat=q.noRepeat?ch.avatar:null;
         return {at,avatar:ch.avatar};
     },still);
@@ -4818,20 +4814,14 @@ async function autoKnock(k) {
         if(!group||!ch||k.avatar&&ch.avatar!==k.avatar)throw Error(`${k.who}的卡身份未对上`);
         check(undefined,ch.avatar);
         if(group.disabled_members?.includes(ch.avatar)&&c.chatMetadata.rpeManualMuted?.[ch.avatar])throw Error(`${k.who}现在手动静音中，要发言请解除静音后重试`);
-        const existing=new Set(c.chatMetadata.contextIsolation?.anchors?.[ch.avatar]?.segments??[]),wasDisabled=group.disabled_members?.includes(ch.avatar);
-        let opened=null,openedKey=null;
+        const wasDisabled=group.disabled_members?.includes(ch.avatar);
+        let opened=null;
+        // 叩门没走完：摘掉这次刚挂的进场记录（只退自己这一步，同手动进场 dropEnterEvent），系统解的静音还原
         const rollback=async(persist=false)=>{
-            const anchor=c.chatMetadata.contextIsolation?.anchors?.[ch.avatar];
-            const remove=opened&&anchor?.segments?.includes(opened)&&JSON.stringify(opened)===openedKey;
-            if(remove)anchor.segments=anchor.segments.filter(s=>s!==opened);
+            const remove=opened?.status==='attached'&&dropEnterEvent(c.chat,opened);
             const owned=c.chatMetadata.rpeExecution?.[k.execution?.id]?.preparation;
-            if(owned){
-                const keys=(anchor?.segments??[]).map(s=>fingerprintMessage({mes:JSON.stringify(s)},ch.avatar));
-                owned.segments=owned.segments.filter(key=>keys.includes(key));
-                owned.segmentOwned=owned.segments.length>0;
-                if(!owned.segmentOwned)owned.muteOwned=false;
-            }
-            if((remove||persist&&owned)&&localTarget(c,undefined,{requireHead:true}))await c.saveMetadata();
+            if(owned&&remove){owned.open=false;owned.muteOwned=false;}
+            if((remove||persist&&owned)&&localTarget(c,undefined,{requireHead:true})){if(remove)await c.saveChat?.();await c.saveMetadata();}
             if(still&&stopped())return;
             const liveGroup=currentGroup(ctx()),restoreMute=wasDisabled&&liveGroup&&liveGroup.id==group.id&&!liveGroup.disabled_members?.includes(ch.avatar)&&localTarget(c);
             if(restoreMute&&!localTarget(c,undefined,{requireHead:true})){(liveGroup.disabled_members??=[]).push(ch.avatar);followBase();}
@@ -4844,11 +4834,9 @@ async function autoKnock(k) {
             const at=group.members.indexOf(ch.avatar);if(at<0)throw Error('叩门角色没有加入群');
             if(wasDisabled){await setMemberMuted(ch.avatar,false,undefined,undefined,still&&(()=>check('disabled',ch.avatar)));check('disabled',ch.avatar);}
             if(group.disabled_members?.includes(ch.avatar))throw Error('叩门解除静音未落实');
-            // T165：发消息、打电话来的那段带上方式（way），在场主件据此答「远程」；上门的照旧是当面段
-            await openPresence(ch,null,opening(ch),['消息','电话'].includes(k.way)?k.way:null);
+            // T165：发消息、打电话来的带上方式（way），在场主件据此答「远程」；上门的照旧是当面。T169 ③：记在消息上，不开段
+            opened=await openPreparation(ch,null,opening(),k.way);
             if(still&&stopped())check();
-            opened=(c.chatMetadata.contextIsolation?.anchors?.[ch.avatar]?.segments??[]).find(s=>!existing.has(s));
-            openedKey=JSON.stringify(opened);
             auto.pending.set(ch.avatar,{who:ch.name,way:k.way});
             return {at,avatar:ch.avatar,rollback};
         }catch(error){if(!stopped())await rollback();throw error;}
@@ -4886,89 +4874,57 @@ async function applyAutoClose(l,why,chatKey,valid = () => true) {
     if(l.avatar && ch.avatar!==l.avatar) throw new Error('离场角色的卡身份未对上，请确认卡文件');
     const at=l.id?l.at:(l.lapsed?.pos??l.at);
     const key=l.id??`lapsed:${ch.avatar}:${at}`;
-    const journal=c.chatMetadata.rpeLeaveEvents??={};
     const epoch=state.epoch;
     const guard = (fresh = true) => {
         if (state.chatKey !== chatKey || state.epoch !== epoch || !localTarget(c) || fresh && !valid()) throw windowRejected();
     };
-    const save = async () => { guard(false);
-        await c.saveMetadata() };
-    const anchor=()=>c.chatMetadata.contextIsolation?.anchors?.[ch.avatar];
-    const copy=x=>x==null?null:JSON.parse(JSON.stringify(x));
-    const receipt=journal[key];
+    // T169 第 2 组②：自动离场只在推出它的那一楼记一条 message-verdict 离场（挂版，opKey＝后台事件编号），读时由窗口读口盖上去；
+    // 后台判它失效（undo）时同一条链上再记一版 undo。不存区间快照、不封区间、不撤区间。旧回执 rpeLeaveEvents 遗留只读，不再写。
+    const legacy=c.chatMetadata.rpeLeaveEvents?.[key];
+    const segs=()=>(windowAnchors(c)?.[ch.avatar]?.segments)??[];
+    const write=action=>{
+        const r=writeVerdictLeave({chat:c.chat,avatar:ch.avatar},at,{opKey:key,action,generating:activeGeneration({readOnly:true}),newId:()=>c.uuidv4?.()??crypto.randomUUID()});
+        if(r.status==='uncovered')throw Error('离场记录写不上：'+r.reason);
+        return r;
+    };
+    const save=async()=>{guard(false);await c.saveChat?.();await c.saveMetadata();};
+    let result='applied';
     guard();
     if(l.action!=='undo') {
         if(!Number.isInteger(at)||!c.chat[at]) throw Error('来源条号无效');
         if(l.id&&!sameText(fingerprintMessage(c.chat[at],speakerOf(c.chat[at],fallbackAvatar(c))),l.fp)) throw Error('来源消息已改变');
-        const decision=classify({kind:'close',segments:((typeof windowAnchors==='function'?windowAnchors(c):c.chatMetadata?.contextIsolation?.anchors)?.[ch.avatar]?.segments)??[],at,
-            disabled:!!group.disabled_members?.includes(ch.avatar),
-            resident:residentFromStart(c,{avatar:ch.avatar,name:ch.name,firstSnapshot:state.firstMemberSnapshot})});
+        const resident=residentFromStart(c,{avatar:ch.avatar,name:ch.name,firstSnapshot:state.firstMemberSnapshot}),disabled=!!group.disabled_members?.includes(ch.avatar);
+        const decision=classify({kind:'close',segments:segs(),at,disabled,resident});
         if(decision.status==='correction') throw Error(decision.reason);
-        if(decision.status==='superseded') {
-            journal[key]={...(receipt??{}),chatKey:receipt?.chatKey??chatKey,avatar:ch.avatar,status:'superseded',observed:true};
-            await save();
-            guard();
+        if(decision.status==='superseded') { guard();
             if(l.id) await ackLeave(chatKey,{id:l.id,version:l.version,action:l.action,result:'superseded'});
-            return;
+            return; }
+        if(decision.status==='achieved') result='achieved';
+        else if(decision.resident) { await closeSegment(c,{avatar:ch.avatar,name:ch.name,at,resident,disabled}); guard(false); }   // 常驻没区间：旧路补段（没有可盖的段）
+        else { if(write('leave').status==='attached') await save();
+            if(presentAt(windowAnchors(c),ch.avatar,at+1)) throw Error('离场记录写上后仍在场'); }
+        guard();
+        const i=group.members.indexOf(ch.avatar);
+        if(i>=0&&!group.disabled_members?.includes(ch.avatar)) await setMemberMuted(ch.avatar,true,cmd=>c.executeSlashCommandsWithOptions(cmd));
+        guard(false);
+        if(i>=0&&!currentGroup(ctx())?.disabled_members?.includes(ch.avatar)) throw new Error('角色未静音');
+    } else {
+        const r=write('undo');
+        if(r.status==='attached') await save();
+        // 旧回执（遗留只读）：那时封进区间的段照旧按回执还原一次，之后这类账不再新生
+        if(legacy?.closed&&!legacy.undone){ await restoreSegment(c,{avatar:ch.avatar,after:legacy.after,before:legacy.before}); legacy.undone=true; await save(); }
+        guard();
+        // 静音跟着读口走：撤掉以后此刻在场、静音归系统（sys_muted）才解除；她手动静音的不碰
+        const g=currentGroup(ctx()),i=g?.members.indexOf(ch.avatar)??-1;
+        if(i>=0&&g.disabled_members?.includes(ch.avatar)&&!c.chatMetadata.rpeManualMuted?.[ch.avatar]&&presentAt(windowAnchors(c),ch.avatar,c.chat.length)){
+            let owned=!!(legacy?.muted||legacy?.muting)&&!legacy?.wasDisabled;
+            if(!owned&&state.sysMuteTrack&&g.id!=null)try{const s=await api('sys-muted',{groupId:String(g.id)});owned=!!s?.avatars?.includes(ch.avatar);}catch{}
+            guard();
+            if(owned) await setMemberMuted(ch.avatar,false,cmd=>c.executeSlashCommandsWithOptions(cmd));
         }
     }
-    // 本次事件的重试复用最初的快照，刷新页面后也一样。
-    if(l.action!=='undo' && (!receipt || receipt.undone)) {
-        guard();
-        // T154e 第二十五封：日常自动离场也记归属（入口拿到的就是本窗 chatKey），截分支时认它
-        journal[key]={chatKey,avatar:ch.avatar,before:copy(anchor()),wasDisabled:!!group.disabled_members?.includes(ch.avatar)};
-        await save();
-    }
-    const rec=journal[key];
-    // 撤销较早的一次离场，不能冲掉此后另一次已落实的离场。
-    const laterClose=()=>Object.entries(journal).filter(([id,r])=>id!==key && (r.avatar===ch.avatar || id.startsWith(`${encodeURIComponent(ch.avatar)}:`))
-        && r.closed && !r.undone && r.after?.to>rec?.after?.to).map(([,r])=>r.after).sort((a,b)=>a.to-b.to)[0];
-    await applyLeaveEvent(l,{
-        close:async()=>{
-            guard();
-            if(!Number.isInteger(at)||!c.chat[at]) throw Error('来源条号无效');
-            if(l.id&&!sameText(fingerprintMessage(c.chat[at],speakerOf(c.chat[at],fallbackAvatar(c))),l.fp)) throw Error('来源消息已改变');
-            const r=await closeSegment(c,{avatar:ch.avatar,name:ch.name,at,
-                resident:residentFromStart(c,{avatar:ch.avatar,name:ch.name,firstSnapshot:state.firstMemberSnapshot}),
-                disabled:!!currentGroup(c)?.disabled_members?.includes(ch.avatar)});
-            guard(false);
-            if(r.status==='superseded') throw Error('离场已被后来进场取代，请重新核对');
-            rec.boundaryMethod='metadata';
-            rec.status=r.status;
-            rec.after=copy(r.segment);
-            if(r.status==='applied') rec.closed=true;
-            else rec.observed=true;
-            await save();
-        },
-        mute:async()=>{
-            guard();
-            const g=currentGroup(ctx()),i=g?.members.indexOf(ch.avatar)??-1;
-            if (i >= 0 && !g.disabled_members?.includes(ch.avatar)) { rec.muting = true;
-                await save();
-                guard();
-                await setMemberMuted(ch.avatar, true, cmd => c.executeSlashCommandsWithOptions(cmd)); }
-            guard(false);
-            if(i>=0 && !currentGroup(ctx())?.disabled_members?.includes(ch.avatar)) throw new Error('角色未静音');
-            rec.muted=true;await save();
-        },
-        reopen:async()=>{
-            guard();
-            if(!rec || rec.undone || !rec.closed) return;
-            await restoreSegment(c,{avatar:ch.avatar,after:rec.after,before:rec.before,later:laterClose()});
-        },
-        unmute:async()=>{
-            guard();
-            if(!rec || rec.undone) return;
-            const g=currentGroup(ctx()),i=g?.members.indexOf(ch.avatar)??-1;
-            const unmute=(rec.muted||rec.muting)&&!rec.wasDisabled&&!laterClose()&&!c.chatMetadata.rpeManualMuted?.[ch.avatar]&&i>=0;
-            if(unmute && g.disabled_members?.includes(ch.avatar))await setMemberMuted(ch.avatar,false,cmd=>c.executeSlashCommandsWithOptions(cmd));
-            guard(false);
-            if(unmute && currentGroup(ctx())?.disabled_members?.includes(ch.avatar)) throw new Error('角色未取消静音');
-            rec.undone=true;await save();
-        },
-        ack: receipt => { guard();
-            return ackLeave(chatKey, { ...receipt, result: rec?.status ?? 'applied' }); }
-    });
+    guard();
+    if(l.id) await ackLeave(chatKey,{id:l.id,version:l.version,action:l.action,result});
     if (valid() && l.action !== 'undo') { if (state.remote?.avatar === ch.avatar) state.remote = null;
         auto.remote.delete(ch.avatar); }
 }
@@ -5033,17 +4989,18 @@ async function pickPresence() {
         if(JSON.stringify(now)!==JSON.stringify(x.segs))throw Error('在场区间已改变，请重新核对');
         const anchor=c.chatMetadata?.contextIsolation?.anchors?.[x.ch.avatar];if(anchor)anchor.rpeManualRevision=crypto.randomUUID();
         const g=currentGroup(c),member=g?.members.indexOf(x.ch.avatar)??-1,wasDisabled=!!g?.disabled_members?.includes(x.ch.avatar);
-        const journal=c.chatMetadata.rpeLeaveEvents??={},rec=journal[x.key]??={chatKey:c.chatMetadata.rp_emergence?.chatKey??state.chatKey,avatar:x.ch.avatar,before:structuredClone(c.chatMetadata?.contextIsolation?.anchors?.[x.ch.avatar]??null),wasDisabled};
-        if(x.candidate){rec.after=structuredClone(x.candidate);rec.observed=true;rec.status='achieved';}
-        else {const done=await closeSegment(c,{avatar:x.ch.avatar,name:x.ch.name,at,resident:true,disabled:wasDisabled});rec.after=structuredClone(done.segment);rec.closed=true;rec.status='applied';}
-        journal[x.key]=rec;await c.saveMetadata();
+        // T169 第 2 组②：她选定的那一楼记一条离场（同自动离场，不记回执）；记不上（那楼不能挂）照旧补一段封上
+        let status='achieved';
+        if(!x.candidate){status='applied';
+            const w=writeVerdictLeave({chat:c.chat,avatar:x.ch.avatar},at,{opKey:x.key,generating:activeGeneration({readOnly:true}),newId:()=>c.uuidv4?.()??crypto.randomUUID()});
+            if(w.status==='attached'){await c.saveChat?.();await c.saveMetadata();}
+            else if(w.status!=='replay')await closeSegment(c,{avatar:x.ch.avatar,name:x.ch.name,at,resident:true,disabled:wasDisabled});}
         if(member>=0&&!currentGroup(c)?.disabled_members?.includes(x.ch.avatar)){
-            rec.muting=true;await c.saveMetadata();await setMemberMuted(x.ch.avatar,true,cmd=>c.executeSlashCommandsWithOptions(cmd));
+            await setMemberMuted(x.ch.avatar,true,cmd=>c.executeSlashCommandsWithOptions(cmd));
             if(!currentGroup(c)?.disabled_members?.includes(x.ch.avatar))throw Error('角色未静音');
         }
-        rec.muted=true;await c.saveMetadata();
         if(await syncNow(true)===false)throw Error('在场区间未同步');
-        await ackLeave(chatKey,{id:source.id,version:source.version,action:source.action,result:rec.status});
+        await ackLeave(chatKey,{id:source.id,version:source.version,action:source.action,result:status});
         delete (c.chatMetadata.rpeLeaveRetries??{})[x.key];await c.saveMetadata();
     }
     await syncNow(true);
@@ -5487,7 +5444,7 @@ async function enterChar(who, avatar = null, opts = {}, door = null) {
     const anchor=()=>c.chatMetadata.contextIsolation?.anchors?.[ch.avatar]??null;
     const before=copy(anchor()),wasMember=group.members.includes(ch.avatar),wasDisabled=!!group.disabled_members?.includes(ch.avatar);
     const manualMute=copy(c.chatMetadata.rpeManualMuted?.[ch.avatar]),length=chat.length;
-    let prepared=null,preparedMute=null,arrivalId=null,failed=true;
+    let prepared=null,preparedMute=null,arrivalId=null,failed=true,written=null;
     const release=acquireMemberChange(ch.avatar);
     try {
         if (!group.members.includes(ch.avatar)) await run(`/member-add ${ch.avatar}`);
@@ -5497,7 +5454,11 @@ async function enterChar(who, avatar = null, opts = {}, door = null) {
         if (g.disabled_members?.includes(ch.avatar)) await setMemberMuted(ch.avatar,false);
         if(!here())return false;
         // 从这一条起在场：之前这里说的话他没听见（没装上下文隔离扩展时，后台只能当他一直在）
-        await openPresence(ch, null, door, opts.mode === 'remote' && ['消息', '电话'].includes(opts.way) ? opts.way : null);
+        // T169 第 2 组（二）：手动进场先只在当时最后一楼记一条进场事件（不开段）；写不上照旧开段兜底。门那条照旧开段（门的影子依赖开段结果，第 4 组再收）
+        const way = opts.mode === 'remote' && ['消息', '电话'].includes(opts.way) ? opts.way : null;
+        written = !door && typeof writeEnterFirst === 'function' ? await writeEnterFirst(c, group, ch, way ?? '当面') : null;
+        if(!here())return false;
+        if (!written) await openPresence(ch, null, door, way);
         if(!here())return false;
         prepared=copy(anchor());preparedMute=!!currentGroup(c)?.disabled_members?.includes(ch.avatar);
         if(await syncNow(true)===false)throw Error('消息同步或撤销核验未完成，请重新同步后再进场');
@@ -5525,9 +5486,11 @@ async function enterChar(who, avatar = null, opts = {}, door = null) {
         return false;
     } finally {
         // 区间和消息仍属本次准备时才能撤回；静音只比较当前结果与准备结果。
-        try { if(failed&&here()&&chat.length===length&&prepared&&JSON.stringify(anchor())===JSON.stringify(prepared)){
+        try { if(failed&&here()&&chat.length===length&&(written||prepared&&JSON.stringify(anchor())===JSON.stringify(prepared))){
             const anchors=c.chatMetadata.contextIsolation?.anchors;
-            if(anchors){if(before)anchors[ch.avatar]=before;else delete anchors[ch.avatar];await c.saveMetadata();}
+            if(anchors&&!written){if(before)anchors[ch.avatar]=before;else delete anchors[ch.avatar];await c.saveMetadata();}
+            // 进场事件同理：这次进场没走完，摘掉刚挂的那条（进场本身没发生，不是撤回已发生的操作，不记账）
+            if(written&&here()&&dropEnterEvent(chat,written))await c.saveChat?.();
             const g=currentGroup(c),at=g?.members.indexOf(ch.avatar)??-1;
             if(here()&&at>=0){
                 const currentMute=!!g.disabled_members?.includes(ch.avatar),unchanged=currentMute===preparedMute,rollbackMute=wasDisabled||!wasMember;
@@ -5708,6 +5671,26 @@ async function closeCurrentPresence(ch, onClose) {
         disabled:!!currentGroup(c)?.disabled_members?.includes(ch.avatar)});
 }
 const arrivalHow = opts => opts.mode === 'remote' ? (opts.way === '电话' ? '打电话' : '发消息') : null;
+// T169 ③：自动准备只记发生了什么——在触发楼挂一条 segment-open（opKey＝「prep:执行编号|起点差」，挂版），不开段。
+// 写不上（承载楼隐藏、改稿未定等）就停下这次接话，不退回开段（开出来的段没有主人，来源撤了也收不回）。
+async function openPreparation(ch, since, prep, way = null) {
+    const c = ctx(), segs = (windowAnchors(c)?.[ch.avatar]?.segments) ?? [];
+    const floor = Math.max(0, ...segs.filter(s => s && s.to != null && s.to > s.from).map(s => s.to));
+    const at = Number.isInteger(since) && since >= floor ? since : c.chat.length;
+    // 同原来 openSegment：从开场就在（常驻）又没有区间的，不另记（原来 classify 答 achieved，不开段）
+    if (!segs.length && residentFromStart(c, { avatar: ch.avatar, name: ch.name, firstSnapshot: state.firstMemberSnapshot })) { prep.capture(); return { status: 'achieved' }; }
+    // 窗口读口只在已有在场层时叠记录：这一窗还没有就建一个空的（只声明「系统管」，不写区间，同面板纠正）
+    if (!c.chatMetadata.contextIsolation?.anchors) { (c.chatMetadata.contextIsolation ??= {}).anchors ??= {}; await c.saveMetadata(); }
+    // 他此刻已经在场也照记：读时这条被前面的在场盖住；前面那次的来源撤了，这条就接上（叩门的远程不会跟着当面准备一起没了）
+    // 挂在触发楼（发令这一刻的最后一楼）；起点和它差几楼写在 opKey 尾巴上（接话进场的起点可以早于触发楼），不新造字段
+    const carrier = c.chat.length - 1;
+    const r = writePreparationOpen({ chat: c.chat, avatar: ch.avatar, way: ['消息', '电话'].includes(way) ? way : '当面' }, carrier,
+        { opKey: `prep:${prep.id}|${at - carrier}`, generating: activeGeneration({ readOnly: true }), newId: () => c.uuidv4?.() ?? crypto.randomUUID() });
+    if (r.status !== 'attached' && r.status !== 'replay') throw Error(`${ch.name}的进场记录写不上（${r.reason}），接话停下`);
+    if (r.status === 'attached') await c.saveChat?.();
+    prep.capture();
+    return r;
+}
 const showArrivalToast = lines => { if (lines.length) globalThis.toastr?.info(lines.map(l => escapeHtml(l)).join('<br>'), 'RP：幕后', { timeOut: ARRIVAL_TOAST_MS, escapeHtml: false }); };
 const arrivals = createArrivalBatcher({ wait: ARRIVAL_BATCH_MS, run: (key, list) => { settleArrivals(key, list).catch(e => console.warn('[RP：幕后] 拉进群按场面判没走完', e)); } });
 // 一批拉进群的（T070 二）：隔离扩展当场给他们开了一段区间——先就地封成零长度（写盘、读回核实），问一次场面（在场名单去掉这批人），
@@ -5913,42 +5896,45 @@ async function confirmManualLeave(chatKey = state.chatKey, timedOut = () => null
         return result.cast;
     } catch (error) { return error?.name === 'TimeoutError' || performance.now() >= deadline ? timedOut() : null; }
 }
-function manualLeaveOperation(c, group, ch, who) {
-    if (!manualLeaveEnabled()) return null;
-    const { stChatId, groupId } = chatIds(c), { chatKey, epoch, leaveWindow, rosterMutation, rosterPending } = state;
-    const { chat, chatMetadata: metadata } = c, { avatar } = ch, { change } = leaveWindow;
-    const current = () => {
-        if (manualLeaveEnabled() !== true || leaveWindow.change !== change) return false;
-        const now = ctx(), ids = chatIds(now), physical = currentGroup(now);
-        return leaveWindow.chat === chat && leaveWindow.metadata === metadata && leaveWindow.stChatId === stChatId && leaveWindow.groupId === groupId
-            && state.epoch === epoch && state.leaveWindow === leaveWindow
-            && !!chatKey && state.chatKey === chatKey && metadata?.rp_emergence?.chatKey === chatKey
-            && ids.stChatId === stChatId && ids.groupId === groupId && now.chat === chat && now.chatMetadata === metadata
-            && stChatId != null && groupId != null && physical === group && String(group.id) === String(groupId)
-            && String(group.chat_id) === String(stChatId);
-    };
-    if (!current()) return null;
-    const proof = { chat, metadata, chatKey, avatar };
-    let roster, carrier, writer;
-    void confirmManualLeave(chatKey).then(cast => { roster = cast; });
-    const prepare = () => {
-        if (ch.avatar !== avatar || rosterPending || state.rosterPending || rosterMutation !== state.rosterMutation || !carrier?.current()) return false;
-        const now = ctx();
-        if (!manualLeaveCardMatches({ characters: now.characters, members: group.members, roster, card: ch, who, resolved: cardNamed(now, who) })) return false;
-        return { roster, generating: activeGeneration(), newId: () => c.uuidv4?.() ?? crypto.randomUUID() };
-    };
-    return {
-        capture: (segment, message) => { carrier = captureManualLeave(proof, segment, message); },
-        beforeSave() {
-            try {
-                if (!roster || !carrier || !current()) return;
-                writer = manualLeaveWriter(proof, { current, prepare, read: () => readOpeningChat({ id: groupId, chat_id: stChatId }),
-                    schedule: task => setTimeout(task, 0), report: result => console.debug('[RP：幕后] 人工离场双写', { groupId, stChatId, ...result }) });
-                writer.capture(carrier.segment, carrier.message);
-            } catch { /* 双写准备失败，仍发起旧保存。 */ }
-        },
-        finish: status => writer?.finish(status),
-    };
+// T169 第 1 组：手动离场只记发生了什么——在当时最后一楼挂一条 manual-leave 事件（挂楼），不改存下来的区间。
+// 写得上就到此为止；写不上（后台名册没回、卡对不上、这楼不能挂、他本来没有开着的区间……）返回 null，调用方照旧封区间兜底。
+async function writeLeaveFirst(c, group, ch, who) {
+    if (!manualLeaveEnabled() || typeof unclaimedBranch === 'function' && unclaimedBranch(c)) return null;
+    const chatKey = state.chatKey, epoch = state.epoch, chat = c.chat, at = chat.length - 1, { rosterMutation, leaveWindow } = state;
+    const report = (reason, extra = {}) => { console.debug('[RP：幕后] 手动离场', { avatar: ch.avatar, at, status: reason === 'saved' ? 'saved' : 'uncovered', reason, ...extra }); return null; };
+    const roster = await confirmManualLeave(chatKey);
+    if (state.chatKey !== chatKey || state.epoch !== epoch || ctx().chat !== chat || chat.length - 1 !== at || at < 0) return report('window-changed');
+    if (!Array.isArray(roster) || !manualLeaveEnabled() || state.leaveWindow !== leaveWindow || state.rosterPending || state.rosterMutation !== rosterMutation
+        || !manualLeaveCardMatches({ characters: ctx().characters, members: group.members, roster, card: ch, who, resolved: cardNamed(ctx(), who) })) return report('ineligible');
+    const v = classify({ kind: 'close', segments: windowAnchors(c)?.[ch.avatar]?.segments ?? [], at, disabled: !!group.disabled_members?.includes(ch.avatar),
+        resident: residentFromStart(c, { avatar: ch.avatar, name: ch.name, firstSnapshot: state.firstMemberSnapshot }) });
+    if (v.status !== 'apply' || !v.segment) return report('no-open-segment');   // 没有开着的那段（常驻补段、已封、被取代）：交给旧路
+    let result;
+    try { result = writeLeaveEvent({ chat, avatar: ch.avatar }, at, { roster, generating: activeGeneration({ readOnly: true }), newId: () => c.uuidv4?.() ?? crypto.randomUUID() }); }
+    catch { return report('writer-failed'); }
+    if (!result.event) return report(result.reason);
+    try { await c.saveChat?.(); } catch { return report('save-failed'); }   // 事件留在消息上，旧路再封一次区间，两边说的是同一件事
+    if (presentAt(windowAnchors(c), ch.avatar, at + 1, presenceOptions(c) ?? {})) return report('presence-unchanged');
+    report('saved', { opKey: result.event.opKey, replay: result.replay });
+    return result;
+}
+// T169 第 2 组（二）：手动进场同法——在当时最后一楼挂一条 segment-open 进场事件，不开段；写不上（名册没回、卡不对、他已在场、楼不能挂、保存失败）返回 null，调用方照旧开段
+async function writeEnterFirst(c, group, ch, way) {
+    if (!manualLeaveEnabled() || unclaimedBranch(c)) return null;
+    const chatKey = state.chatKey, epoch = state.epoch, chat = c.chat, at = chat.length - 1, { rosterMutation, leaveWindow } = state;
+    const report = reason => { console.debug('[RP：幕后] 手动进场', { avatar: ch.avatar, at, reason }); return null; };
+    if (at < 0 || presentAt(windowAnchors(c), ch.avatar, at + 1, presenceOptions(c) ?? {})) return report('already-present');
+    const roster = await confirmManualLeave(chatKey);
+    if (state.chatKey !== chatKey || state.epoch !== epoch || ctx().chat !== chat || chat.length - 1 !== at) return report('window-changed');
+    if (!Array.isArray(roster) || state.leaveWindow !== leaveWindow || state.rosterPending || state.rosterMutation !== rosterMutation
+        || roster.filter(p => p?.avatar === ch.avatar).length !== 1 || !inUse(roster.find(p => p.avatar === ch.avatar))) return report('ineligible');
+    let result;
+    try { result = writeEnterEvent({ chat, avatar: ch.avatar, way }, { roster, generating: activeGeneration({ readOnly: true }), newId: () => c.uuidv4?.() ?? crypto.randomUUID() }); }
+    catch { return report('writer-failed'); }
+    if (result.status !== 'attached') return report(result.reason);
+    try { await c.saveChat?.(); } catch { dropEnterEvent(chat, result); return report('save-failed'); }
+    if (!presentAt(windowAnchors(c), ch.avatar, at + 1, presenceOptions(c) ?? {})) { dropEnterEvent(chat, result); await c.saveChat?.().catch(() => {}); return report('presence-unchanged'); }
+    return result;
 }
 async function leaveChar(who, explicit = false) {
     const c = ctx(), group = currentGroup(c);
@@ -5956,25 +5942,21 @@ async function leaveChar(who, explicit = false) {
     const ch = cardNamed(c, who);
     if (!group || !ch || !group.members.includes(ch.avatar)) { globalThis.toastr?.warning(`群里没有「${who}」。`, 'RP：幕后'); return false; }
     if (!localEdit(origin)) return false;
-    const operation = explicit ? manualLeaveOperation(c, group, ch, who) : null;
-    let closeStatus = 'close-failed';
-    try {
-        closeStatus = (await closeCurrentPresence(ch, operation?.capture)).status;
-        if (!localEdit(origin)) return false;
-        if (!group.disabled_members?.includes(ch.avatar)) await setMemberMuted(ch.avatar,true,run,operation?.beforeSave);
-        if (typeof recordManual === 'function') await recordManual(ch, 'absent');
-        await syncNow(true).catch(() => {});
-        if (!localEdit(origin)) return false;
-        if (state.remote?.avatar === ch.avatar) state.remote = null;
-        // 他走前说了去哪、办什么：后台记下去向，回来的时机照它（D-169；在后台跑，不等）
-        const rejected = reason => console.warn('[RP：幕后] 离场记录被拒绝', ch.name, reason || '后台拒绝了离场请求');
-        api('leave', { chatKey: state.chatKey, who: ch.name, avatar: ch.avatar, manual: true }, 240000).then(reply => { if (reply?.ok === false) rejected(reply.why ?? reply.error); },
-            error => { if (error?.status === 409) rejected(error.message); });
-        globalThis.toastr?.success(`${ch.name}离场了：从这条起${ch.name}不在场，之后的事${ch.name}不知道。${ch.name}办完手上的事，旁白会带${ch.name}回来；要${ch.name}现在来：/进场 ${ch.name}`, 'RP：幕后', { timeOut: 8000 });
-        return true;
-    } finally {
-        operation?.finish(closeStatus);
-    }
+    const written = explicit ? await writeLeaveFirst(c, group, ch, who) : null;
+    if (!localEdit(origin)) return false;
+    if (!written) await closeCurrentPresence(ch);
+    if (!localEdit(origin)) return false;
+    if (!group.disabled_members?.includes(ch.avatar)) await setMemberMuted(ch.avatar,true,run);
+    if (typeof recordManual === 'function') await recordManual(ch, 'absent');
+    await syncNow(true).catch(() => {});
+    if (!localEdit(origin)) return false;
+    if (state.remote?.avatar === ch.avatar) state.remote = null;
+    // 他走前说了去哪、办什么：后台记下去向，回来的时机照它（D-169；在后台跑，不等）
+    const rejected = reason => console.warn('[RP：幕后] 离场记录被拒绝', ch.name, reason || '后台拒绝了离场请求');
+    api('leave', { chatKey: state.chatKey, who: ch.name, avatar: ch.avatar, manual: true }, 240000).then(reply => { if (reply?.ok === false) rejected(reply.why ?? reply.error); },
+        error => { if (error?.status === 409) rejected(error.message); });
+    globalThis.toastr?.success(`${ch.name}离场了：从这条起${ch.name}不在场，之后的事${ch.name}不知道。${ch.name}办完手上的事，旁白会带${ch.name}回来；要${ch.name}现在来：/进场 ${ch.name}`, 'RP：幕后', { timeOut: 8000 });
+    return true;
 }
 // 镜头写完了：问让不让他进场
 async function setUpCamera() {
@@ -6400,6 +6382,8 @@ async function pickBoard(id) {
     ctx().updateMessageBlock(id, m);
     try { await c.saveChat(); }
     catch (error) { if (localTarget(c) && m.extra === extra) { m.extra = previous; c.updateMessageBlock(id, m); } throw error; }
+    // T169 ①：纠正读时叠，不再由对账建在场记录；这一窗还没有在场层时，在她点纠正这一刻建一个空的（只声明「这窗的在场由系统管」，不写任何区间）
+    if (localTarget(c) && c.chatMetadata && c.chatMetadata.contextIsolation === undefined) { c.chatMetadata.contextIsolation = { anchors: {} }; await c.saveMetadata(); }
     const savedHere = () => localTarget(c) && state.epoch === epoch && c.chat[id] === m && m.extra === extra;
     if (!savedHere()) return;
     const disk = fp && await readOpeningChat(currentGroup(c));
@@ -6464,206 +6448,125 @@ async function settleCutMutes(c, pending, here) {
     }
 }
 
-// 旧认领章可能还存着第四轮的静音计划，按原规则结清。
-async function settleClaimMutes(c, list = c.chatMetadata?.rpeBranchClaim?.undo?.mutes) {
-    if (!Array.isArray(list) || !list.length) return;
-    const group = currentGroup(c), chatKey = state.chatKey, epoch = state.epoch;
-    if (!group || !Array.isArray(group.members)) return;
-    for (const m of [...list]) {
-        if (state.chatKey !== chatKey || state.epoch !== epoch) return;
-        const i = group.members.indexOf(m.avatar), disabled = !!group.disabled_members?.includes(m.avatar);
-        if (i >= 0 && disabled === m.expect && disabled !== m.to && !c.chatMetadata.rpeManualMuted?.[m.avatar]) {
-            await setMemberMuted(m.avatar, m.to);
-            if (!!group.disabled_members?.includes(m.avatar) !== m.to) throw Error('认领撤销纠正的静音还原核实失败');
-        }
-        list.splice(list.indexOf(m), 1);
-    }
-    await c.saveMetadata();
-}
 async function reconcileBoardState() {
     const c=ctx(),chatKey=state.chatKey,epoch=state.epoch,group=currentGroup(c);
     if(!group||!chatKey)return;
     if(typeof unclaimedBranch==='function'&&unclaimedBranch(c))return;   // T158：分支窗还没认领，先不写区间（认领后下一轮同步再对账）
     if (!localTarget(c)) return;
-    if (typeof settleClaimMutes === 'function') await settleClaimMutes(c);
-    const source = () => JSON.stringify(c.chat.map(m => [m.extra?.rp_board, m.swipe_id, m.is_system, m.mes]));
-    const journal=c.chatMetadata.rpeBoardApplied??={}, wanted=readBoardMarks(c,state,group,fallbackAvatar(c));
-    const prefix = (wanted.size || Object.keys(journal).length) ? source() : null, metadata = c.chatMetadata;
+    const metadata = c.chatMetadata;
     const guard=()=>{if(state.chatKey!==chatKey||state.epoch!==epoch)throw Error('聊天已切换');
-        if(!localTarget(c)||ctx().chatMetadata!==metadata||prefix!==null&&source()!==prefix)throw windowRejected('场面纠正的原楼或聊天头已改变');};
-    const covered=id=>Object.values(journal).some(r=>r.applied&&!r.undone&&r.takesOver?.includes(id));
-    const anchor=avatar=>c.chatMetadata.contextIsolation?.anchors?.[avatar];
-    const dates=wanted.size?c.chat.map(m=>m.send_date==null?null:String(m.send_date)):null;
-    const imported = wanted.size && typeof importCurrentPresence === 'function' ? importCurrentPresence() : null;
-    const editFor=(segments,record)=>boardEditFor(segments,record,[...wanted.values()],dates,imported?.byAvatar?.[record.avatar]);
+        if(!localTarget(c)||ctx().chatMetadata!==metadata)throw windowRejected('聊天头已改变');};
     const save=async()=>{guard();await c.saveMetadata();guard();};
-    // 自动准备只保留来源所有权和段指纹；段指纹只用于识别人工接管，不能用来恢复区间。
-    const automatic=[];
-    let identitiesChanged=false;
-    const messageId=m=>{if(!m.extra?.rpeSourceId){(m.extra??={}).rpeSourceId=crypto.randomUUID();identitiesChanged=true;}return m.extra.rpeSourceId;};
-    const segmentKey=(avatar,s)=>fingerprintMessage({mes:JSON.stringify(s)},avatar);
+    // T169 ③：自动准备挂在消息上（segment-open，opKey＝「prep:执行编号|起点差」，挂在触发楼）。这里只问后台它还算不算、不算的话从哪一楼起（他后来自己开口、后来的进场），
+    // 答案放进内存（state.prepAnswers），窗口读口经 registerPreparationOverlay 读；不改区间、不记段指纹。触发楼删了，记录跟着没了，不用撤。
+    // 旧记录（preparation.owner／segments，遗留只读）不再对账：它们开的段留在存下来的区间里，原样照读。
+    const automatic=[],answers=new Map();
     const sequence=c.chat.map((m,pos)=>({pos,fp:fingerprintMessage(m,speakerOf(m,fallbackAvatar(c))),hidden:!!m.is_system,boardMark:m.extra?.rp_board??null}));
     for(const [id,e] of Object.entries(c.chatMetadata.rpeExecution??{})){
-        let r=e.preparation;if(!r)continue;
-        c.chat.forEach(messageId);
-        if(!r.owner){
-            // 旧记录只迁移所有权，丢弃 before/after；已经标 undone 的记录也不能豁免对账。
-            const fp=e.q.execution?.preparation?.fp,found=sequence.filter(m=>sameText(m.fp,fp));
-            const pos=found.length===1?found[0].pos:-1;
-            const added=(r.after??[]).filter(s=>!(r.before??[]).some(b=>JSON.stringify(b)===JSON.stringify(s)));
-            e.preparation=r={owner:{source:pos>=0?messageId(c.chat[pos]):null,
-                edge:e.q.execution?.action==='enter'?'before':'after',unverified:pos<0,
-                earlier:pos>=0?c.chat.slice(0,pos+1).map(messageId):[]},
-                segments:added.map(s=>segmentKey(e.avatar,s)),segmentOwned:added.length>0,muteOwned:r.wasDisabled&&!r.disabledAfter,
-                openingMuted:r.openingMuted,muteRelinquished:r.muteRelinquished};
+        const r=e.preparation;if(!r?.open)continue;   // 旧格式（owner／segments）遗留只读，不再对账（D-418 旧数据不迁移）
+        let opKey,carrierAt=-1;const keys=[];
+        c.chat.forEach((m,pos)=>{for(const ev of m?.extra?.rpePresenceOpen??[])if(ev?.opKey?.startsWith(`prep:${id}|`)&&ev.avatar===e.avatar){keys.push(ev.opKey);if(carrierAt<0){carrierAt=pos;opKey=ev.opKey;}}});
+        if(carrierAt<0){
+            // 触发楼删了：记录跟着没了，不用问后台；它解过的系统静音照旧要结算（同原来来源失效撤段后还原静音）
+            if(r.muteOwned&&!r.muteRelinquished)automatic.push({e,r,id,at:null});
+            continue;
         }
         const ownReplies=c.chat.flatMap((m,pos)=>!m.is_user&&!m.is_system&&String(m.mes??'').trim()
             &&speakerOf(m,fallbackAvatar(c))===e.avatar?[{pos,fp:sequence[pos].fp,text:m.mes,extra:{rp_vis:m.extra?.rp_vis}}]:[]);
         const check=await api('turn-result',{chatKey,id,result:'reconcile',previous:e.q.execution,sequence,ownReplies});guard();
         if(!check.ok)throw Error(check.why||'自动准备的来源尚未核实');
-        automatic.push({e,r,live:check.preparationLive,laterCame:check.laterCame??[],ownReplies:check.ownReplies??[]});
+        const start=carrierAt+Number(opKey.slice(opKey.lastIndexOf('|')+1)),lo=start>carrierAt?start:start+1;   // 起点那一楼本身（接话进场的来源）不算「后来」
+        const later=(list,pos)=>pos>=lo&&list.some(s=>s.pos===pos&&sameText(s.fp,sequence[pos].fp));
+        const evidence=[c.chat.findIndex((m,pos)=>!m.is_user&&!m.is_system&&speakerOf(m,fallbackAvatar(c))===e.avatar&&later(check.ownReplies??[],pos)),
+            c.chat.findIndex((m,pos)=>!m.is_system&&later(check.laterCame??[],pos))].filter(pos=>pos>=0);
+        const at=check.preparationLive?start:evidence.length?Math.min(...evidence):null;
+        // 同一次执行重试时挂过几条（起点不同）：来源失效就一起不算，还算的各按自己的起点读（挂版照核）
+        for(const k of keys)answers.set(k,check.preparationLive?{at:carrierAt+Number(k.slice(k.lastIndexOf('|')+1)),pinned:true}:{at,pinned:false});automatic.push({e,r,id,at});
     }
-    if(identitiesChanged){await c.saveChat?.();guard();}
-    // 同一身份的纠正是一串应用；任一环变化，先倒序还原，再按有效来源重放。
-    // 后续记录因此不会沿用已经失去前提的 before / wasDisabled。
-    const rebase=new Set();
-    for(const [id,r] of Object.entries(journal)){
-        if(r.review)continue;
-        if(!boardRecordMatches(wanted.get(id),r)||r.undone||!r.applied&&!r.decision&&!r.takesOver
-            ||(r.applied && r.edit && JSON.stringify(editFor(r.edit.before, r).after) !== JSON.stringify(r.edit.after)))rebase.add(r.avatar);
-    }
-    for(const [id,w] of wanted)if(!journal[id])rebase.add(w.avatar);
-    const blocked=frozenBoardAvatars(c.chatMetadata);
+    state.prepAnswers={chat:c.chat,length:c.chat.length,key:JSON.stringify(c.chat.map(m=>[m?.mes,m?.swipe_id,!!m?.is_system,m?.extra?.rpeSourceId])),map:answers,byId:new Map(automatic.map(x=>[x.id,x.at]))};
+    // T169 ①：面板纠正不再投影到区间、不再记纠正账（rpeBoardApplied 遗留只读），读时由窗口读口 windowAnchors 叠。旧账里卡在「待核对」的人照旧不动。
+    const journal=c.chatMetadata.rpeBoardApplied??{},blocked=frozenBoardAvatars(c.chatMetadata);
+    // 有面板标记的人，静音由标记管（同原来「有纠正链时自动准备不动静音」）
+    const marks=[...readBoardMarks(c,state,group,fallbackAvatar(c)).values()],marked=new Set(marks.map(m=>m.avatar));
+    const covered=id=>Object.values(journal).some(r=>r.applied&&!r.undone&&r.takesOver?.includes(id));
     try{
-        // 来源失效只更新自动基础及其在人工 journal 中的依赖，不撤销未变化的人工纠正。
-        for(const {e,r,live,laterCame,ownReplies} of automatic){
-            if(blocked.has(e.avatar))continue;
-            if(live&&r.live!==false&&!rebase.has(e.avatar)){r.live=live;continue;}
-            const chain=Object.values(journal).filter(x=>x.avatar===e.avatar&&x.edit&&x.applied&&!x.undone).sort((a,b)=>a.pos-b.pos);
-            const actual=anchor(e.avatar)?.segments??[];
-            const segments=chain.length?chain[0].edit.before:actual;
-            const owned=segments.filter(s=>r.segments.includes(segmentKey(e.avatar,s)));
-            const retained=r.segments.length>0&&owned.length!==r.segments.length;
-            const sourcePositions=c.chat.flatMap((m,pos)=>messageId(m)===r.owner.source?[pos]:[]);
-            const sourceAt=sourcePositions.length===1?sourcePositions[0]:-1;
-            const earlier=new Set(r.owner.earlier);
-            const floor=Math.max(-1,...c.chat.flatMap((m,pos)=>earlier.has(messageId(m))?[pos]:[]));
-            const afterSource=(m,pos)=>!r.owner.unverified&&messageId(m)!==r.owner.source
-                &&(sourceAt>=0?pos>sourceAt:pos>floor&&!earlier.has(messageId(m)));
-            const replyAt=c.chat.findIndex((m,pos)=>afterSource(m,pos)&&!m.is_user&&!m.is_system
-                &&speakerOf(m,fallbackAvatar(c))===e.avatar&&ownReplies.some(s=>s.pos===pos&&sameText(s.fp,sequence[pos].fp)));
-            const cameAt=c.chat.findIndex((m,pos)=>afterSource(m,pos)&&!m.is_system
-                &&laterCame.some(source=>source.pos===pos&&sameText(source.fp,fingerprintMessage(m,speakerOf(m,fallbackAvatar(c))))));
-            const evidence=[replyAt,cameAt].filter(pos=>pos>=0);
-            const at=live&&sourceAt>=0?sourceAt+(r.owner.edge==='after'?1:0):evidence.length?Math.min(...evidence):null;
-            const muteSupported=automatic.some(x=>x.e.avatar===e.avatar&&x.live&&x.r.muteOwned&&!x.r.muteRelinquished);
-            if(!retained){
-                const kept=segments.filter(s=>!owned.includes(s));
-                if(at!=null&&r.segmentOwned&&!kept.some(s=>s.from<=at&&(s.to==null||s.to>at)))
-                    kept.push({from:at,fromDate:String(c.chat[at-1]?.send_date??''),to:null,toDate:''});
-                kept.sort((a,b)=>a.from-b.from);
-                if(chain.length){
-                    const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b),old=chain.at(-1).edit.after;
-                    let projected=kept;
-                    let disabled=chain[0].wasDisabled;
-                    if(r.muteOwned&&!r.muteRelinquished&&!c.chatMetadata.rpeManualMuted?.[e.avatar])
-                        disabled=at==null&&!kept.some(s=>s.to==null)&&!muteSupported;
-                    for(const record of chain){
-                        record.edit=editFor(projected,record);
-                        projected=record.edit.after;record.wasDisabled=disabled;
-                        record.muteChanged=record.edit.end==null&&disabled!==record.disabledAfter;
-                        if(record.edit.end==null)disabled=record.disabledAfter;
-                    }
-                    // 只替换仍完全匹配的自动派生段；起点、日期等人工接管原样保留。
-                    const removed=old.filter(s=>!projected.some(n=>same(s,n)));
-                    const next=actual.filter(s=>!removed.some(o=>same(s,o)));
-                    for(const s of projected.filter(s=>!old.some(o=>same(s,o))))
-                        if(!next.some(n=>n.from<(s.to??Infinity)&&s.from<(n.to??Infinity)))next.push(s);
-                    if(anchor(e.avatar))anchor(e.avatar).segments=next.sort((a,b)=>a.from-b.from);
-                }else if(anchor(e.avatar))anchor(e.avatar).segments=kept;
-                r.segments=at!=null?kept.filter(s=>!segments.includes(s)).map(s=>segmentKey(e.avatar,s)):[];
-            }
-            const later=(anchor(e.avatar)?.segments??[]).some(s=>s.to==null);
-            const i=group.members.indexOf(e.avatar);
-            if(!chain.length&&r.muteOwned&&!r.muteRelinquished&&!c.chatMetadata.rpeManualMuted?.[e.avatar]&&!retained&&!later&&at==null&&!muteSupported&&i>=0){
-                if(!group.disabled_members?.includes(e.avatar))await setMemberMuted(e.avatar,true);
+        // 系统为自动准备解过的静音：叠好以后此刻不在、这次准备也不算了（没别的准备还撑着）就还原；此刻在场就解除。她手动静音的、旧账冻住的不碰
+        const anchorsNow=windowAnchors(c),optsNow=presenceOptions(c)??{};
+        for(const {e,r,at} of automatic){
+            if(blocked.has(e.avatar)||!r.muteOwned||r.muteRelinquished||c.chatMetadata.rpeManualMuted?.[e.avatar]||group.members.indexOf(e.avatar)<0)continue;
+            const present=presentAt(anchorsNow,e.avatar,c.chat.length,optsNow),disabled=!!group.disabled_members?.includes(e.avatar);
+            if(!present&&at==null&&!disabled&&!automatic.some(x=>x.e.avatar===e.avatar&&x.at!=null&&x.r.muteOwned&&!x.r.muteRelinquished)){
+                await setMemberMuted(e.avatar,true);
                 guard();if(!group.disabled_members?.includes(e.avatar))throw Error('自动准备的静音撤回核实失败');
                 if(r.openingMuted){const own=(c.chatMetadata.rp_emergence??={}).openingMuted??=[];if(!own.includes(e.avatar))own.push(e.avatar);}
-            }
-            if(!chain.length&&r.muteOwned&&!r.muteRelinquished&&!c.chatMetadata.rpeManualMuted?.[e.avatar]&&at!=null&&i>=0&&group.disabled_members?.includes(e.avatar)){
+                await save();
+            }else if(present&&disabled){
                 await setMemberMuted(e.avatar,false);
                 guard();if(group.disabled_members?.includes(e.avatar))throw Error('自动准备的静音推导核实失败');
                 if(r.openingMuted)c.chatMetadata.rp_emergence.openingMuted=(c.chatMetadata.rp_emergence.openingMuted??[]).filter(a=>a!==e.avatar);
+                await save();
             }
-            r.live=live;
-            await save();
         }
-        for(const [id,r] of Object.entries(journal).sort((a,b)=>b[1].pos-a[1].pos)){
-            if(!rebase.has(r.avatar)||r.review||blocked.has(r.avatar)&&!r.takesOver&&!r.decision
-                ||!r.applied&&!r.undone&&(r.decision||r.takesOver)&&boardRecordMatches(wanted.get(id),r))continue;
-            if(r.edit&&!r.undone){
-                const undo=undoBoardSegmentEdit(anchor(r.avatar)?.segments??[],r.edit);
-                if(!undo.ok){
-                    const mark=wanted.get(id);
-                    r.review={reason:undo.reason,markKey:mark?.status===r.status?mark.markKey:null};blocked.add(r.avatar);await save();continue;
-                }
-                const rec = anchor(r.avatar);
-                if (rec) rec.segments = undo.segments;
-                r.undone = true; await save();
+        // 静音跟着叠好的在场走：有标记的人按窗口读口此刻在不在推静音（标记是她亲手的，在场就解除）；标记撤掉以后，系统静音过（sys_muted）的人此刻在场才解除。
+        // 她手动静音的、正在进场的不碰；标记撤掉以后还在管着他的自动准备照旧管。
+        const seen=state.boardMarked?.chatKey===chatKey?state.boardMarked.avatars:new Set();
+        state.boardMarked={chatKey,avatars:marked};
+        const touched=[...new Set([...marked,...seen])].filter(a=>group.members.includes(a)&&!c.chatMetadata.rpeManualMuted?.[a]&&!state.entering?.has(a)
+            &&!blocked.has(a)&&(marked.has(a)||!automatic.some(x=>x.e.avatar===a&&x.at!=null)));
+        if(touched.length){
+            let sysMuted=[];
+            if(state.sysMuteTrack&&group.id!=null)try{const l=await api('sys-muted',{groupId:String(group.id)});if(Array.isArray(l?.avatars))sysMuted=l.avatars;}catch{}
+            guard();
+            const anchors=typeof windowAnchors==='function'?windowAnchors(c):c.chatMetadata.contextIsolation?.anchors,opts=(typeof presenceOptions==='function'?presenceOptions(c):null)??{};
+            for(const avatar of touched){
+                const mute=!presentAt(anchors,avatar,c.chat.length,opts),now=!!group.disabled_members?.includes(avatar),last=marks.findLast(m=>m.avatar===avatar);
+                // 同原来「后面还有边界就不动静音」：这条标记管到此刻（叠出来的段从它开着，或它之后再没有边界）才推
+                const later=last&&(anchors?.[avatar]?.segments??[]).some(s=>!(s.from===last.pos&&s.to==null)&&(s.from>last.pos||s.to!=null&&s.to>last.pos));
+                if(mute===now||later||!mute&&!marked.has(avatar)&&!sysMuted.includes(avatar))continue;
+                await setMemberMuted(avatar,mute);
+                guard();if(!!group.disabled_members?.includes(avatar)!==mute)throw Error('纠正静音状态核实失败');
             }
-            const later=Object.values(journal).some(x=>x!==r&&x.avatar===r.avatar&&x.pos>r.pos)
-                ||(anchor(r.avatar)?.segments??[]).some(s=>s.from>r.pos||s.to!=null&&s.to>r.pos);
-            if(r.muteChanged&&!later){
-                const i=group.members.indexOf(r.avatar),disabled=!!group.disabled_members?.includes(r.avatar);
-                if (i >= 0 && disabled === r.disabledAfter && !c.chatMetadata.rpeManualMuted?.[r.avatar]) {
-                    await setMemberMuted(r.avatar, r.wasDisabled);
-                    if (!!group.disabled_members?.includes(r.avatar) !== r.wasDisabled) throw Error('撤销纠正的静音核实失败');
-                }
-            }
-            delete journal[id];await save();
         }
-        for(const [id,{markKey,...w}] of [...wanted].sort((a,b)=>a[1].pos-b[1].pos)){
-            const reviews=Object.entries(journal).filter(([key,r])=>r.review&&r.avatar===w.avatar
-                && (r.pos<w.pos&&!wanted.get(key)||!!w.decision&&r.pos<=w.pos) && !covered(key));
-            if (journal[id]?.applied && !journal[id].review) continue;
-            if (blocked.has(w.avatar) && (w.status === '远程' || !reviews.length && !journal[id]?.takesOver && !w.decision)) continue;
-            if(journal[id]?.review){
-                if(!w.decision||boardRecordMatches(w,journal[id]))continue;
-                const legacy=id+':'+(journal[id].decision??'legacy');
-                journal[legacy]=journal[id];delete journal[id];
-                for(const entry of reviews)if(entry[0]===id)entry[0]=legacy;
-            }
-            const before=anchor(w.avatar);
-            const initial=before?.segments??(residentFromStart(c,{avatar:w.avatar,name:w.name,firstSnapshot:state.firstMemberSnapshot})?[{from:0,fromDate:'',to:null,toDate:''}]:[]);
-            const prior=journal[id], same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
-            const edit=prior?.edit&&(same(initial,prior.edit.before)||same(initial,prior.edit.after))?prior.edit:editFor(initial,w);
-            const record = prior ?? { ...w, edit, wasDisabled: !!group.disabled_members?.includes(w.avatar),
-                disabledAfter: ['不在', '外头'].includes(w.status), muteChanged: false,
-                ...(reviews.length ? { takesOver: reviews.map(([key])=>key) } : {})};
-            record.edit=edit;journal[id]=record;await save();
-            const anchors=(c.chatMetadata.contextIsolation??={anchors:{}}).anchors??={};
-            const actual=JSON.stringify(anchor(w.avatar)?.segments??initial);
-            if(actual!==JSON.stringify(edit.after)&&actual!==JSON.stringify(edit.before))throw Error('隔离区间已被后续操作修改，请核对');
-            if(actual!==JSON.stringify(edit.after)||!anchor(w.avatar)){
-                anchors[w.avatar]={...(anchor(w.avatar)??{name:w.name}),segments:structuredClone(edit.after)};await save();
-            }
-            if(JSON.stringify(anchor(w.avatar)?.segments)!==JSON.stringify(edit.after))throw Error('纠正隔离区间保存后核实失败');
-            const laterBoundary=edit.end!=null;
-            const i=group.members.indexOf(w.avatar);
-            if(!laterBoundary&&i>=0&&!c.chatMetadata.rpeManualMuted?.[w.avatar]&&record.wasDisabled!==record.disabledAfter){
-                if(!!group.disabled_members?.includes(w.avatar)!==record.disabledAfter)await setMemberMuted(w.avatar,record.disabledAfter);
-                guard();if(!!group.disabled_members?.includes(w.avatar)!==record.disabledAfter)throw Error('纠正静音状态核实失败');record.muteChanged=true;
-            }
-            record.applied=true;await save();
-            // T150d：确认楼之后她在面板里手动纠正的，再记一条新记录（旧原件上面已照写）
+        // T150d：确认楼之后她在面板里手动纠正的，再记一条新记录
+        // 只给这个人最后一条标记记，且新读法里这条标记之后他还没有任何变化（记过一次以后变化落在最后一楼，下一轮就不再记；拿不准不记）
+        const confirmed=typeof confirmedView==='function'&&typeof recordManual==='function'?confirmedView(c):null;
+        if(Number.isInteger(confirmed?.floor))for(const w of marks){
             const wantState=({'在场':'present','远程':'remote','不在':'absent','外头':'absent'})[w.status];
-            if(wantState&&typeof recordManual==='function'&&Number.isInteger(w.pos)&&w.pos>=(typeof confirmedView==='function'?confirmedView(c)?.floor??Infinity:Infinity))
-                await recordManual({avatar:w.avatar,name:w.name},wantState);
+            // 这条标记以后已经记过一条（不管眼下有效没有，改稿会让它暂时失效）就不再记，同原来「纠正账里有这条就不重记」
+            if(!wantState||w.pos<confirmed.floor||marks.some(m=>m.avatar===w.avatar&&m.pos>w.pos)
+                ||c.chat.slice(w.pos).some(m=>(m?.extra?.rpePresence??[]).some?.(e=>e?.source==='manual'&&e.avatar===w.avatar)))continue;
+            await recordManual({avatar:w.avatar,name:w.name},wantState);
         }
         const pending=Object.entries(journal).find(([id,r])=>r.review&&!covered(id))?.[1].review;
         state.boardReconcile=pending?`场面纠正待落实：${pending.reason}`:null;followBase();
-    }catch(error){guard();state.boardReconcile=`场面纠正待落实：${error.message}`;await save();throw error;}
+    }catch(error){guard();state.boardReconcile=`场面纠正待落实：${error.message}`;throw error;}
 }
+// T169 ①：窗口读口的面板纠正钩子（presence.mjs registerBoardOverlay）。认人、佐证在这里，叠在 windowAnchors 里统一做。
+// 只答当前载入的这个窗（认人用的是这一窗的名册、群名单）；别的聊天对象（读盘副本等）不叠，照存下来的读。
+// 佐证（importCurrentPresence）很重：按楼的稿位、隐藏、篇幅和消息上的在场事件记一个版本，没变就复用。
+function boardOverlayHook(c) {
+    const now = ctx();
+    if (!c || c.chat !== now.chat || c.chatMetadata !== now.chatMetadata) return null;
+    const group = currentGroup(c);
+    const imported = () => {
+        const key = JSON.stringify(c.chat.map(m => [m?.swipe_id, !!m?.is_system, !!m?.hidden, m?.mes, m?.send_date, m?.extra?.rpePresence, m?.extra?.rpePresenceOpen]));
+        const memo = state.boardEvidence;
+        if (memo?.chat === c.chat && memo.key === key) return memo.value;
+        const value = importCurrentPresence();
+        state.boardEvidence = { chat: c.chat, key, value };
+        return value;
+    };
+    return boardOverlayInput(c, state, group, fallbackAvatar(c), { firstSnapshot: state.firstMemberSnapshot, imported });
+}
+if (typeof registerBoardOverlay === 'function') registerBoardOverlay(boardOverlayHook);
+// T169 ③：自动准备记录的答案（对账时后台回的，只在内存）。只答当前载入的窗，而且楼没变过（删楼、改稿以后等下一轮对账；没答＝按挂版核对）
+function preparationOverlayHook(c) {
+    const memo = state.prepAnswers;
+    // 答案只对那一轮对账时的楼有效：前面的楼没变（只在后面加了楼）照用；删楼、改稿以后等下一轮对账，没答＝按挂版核对
+    if (!memo || !c || c.chat !== memo.chat || JSON.stringify(c.chat.slice(0, memo.length).map(m => [m?.mes, m?.swipe_id, !!m?.is_system, m?.extra?.rpeSourceId])) !== memo.key) return null;
+    return memo.map;
+}
+if (typeof registerPreparationOverlay === 'function') registerPreparationOverlay(preparationOverlayHook);
 async function recoverOpeningMuted(valid = () => true) {
     const c=ctx(),group=currentGroup(c),chatKey=state.chatKey,epoch=state.epoch;
     const owned=c.chatMetadata.rp_emergence?.openingMuted??[];

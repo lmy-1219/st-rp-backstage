@@ -1,4 +1,5 @@
 import { fingerprintMessage, isCamera, resolveIdentity, sequenceRevision, sequenceWindow, speakerOf } from './sync.mjs';
+import { sameText } from './source-valid.mjs';
 
 const hidden = row => row.hidden || row.is_system;
 const hasBody = row => typeof row?.mes === 'string';
@@ -16,7 +17,8 @@ const validRef = (value, segmentOpen) => completeRef(value, segmentOpen) && Obje
 function validCarrier(value, source, open) {
     if (source !== 'manual-leave' || !object(value) || !Object.hasOwn(value, 'send_date')) return validRef(value, open);
     const { send_date, ...ref } = value;
-    return validRef(ref) && (send_date === null || typeof send_date === 'string' || Number.isFinite(send_date));
+    // T169：手动离场的承载楼没有 swipe_id（玩家楼）时 sw 为 null；只放宽 sw，sid、fp 照旧必须有
+    return validRef(ref, ref.sw === null) && (send_date === null || typeof send_date === 'string' || Number.isFinite(send_date));
 }
 
 function eventShapeReason(event, cards) {
@@ -85,12 +87,15 @@ function indexRows(prefix, chat) {
             if (ref.sw === null ? raw.is_user !== true || hasDrafts || 'swipe_id' in raw
                 : raw.swipe_id !== ref.sw || !Array.isArray(raw.swipes) && (ref.sw !== 0 || hasDrafts)) return -1;
         }
-        return extra?.rpeSourceId === ref.sid && fp === ref.fp && (ref.sw === null || swipe_id === ref.sw)
-            && !hidden(prefix[at]) && !prefix[at].revisionPending ? at : -1;
+        return extra?.rpeSourceId === ref.sid && pinnedRow(prefix[at], chat[at], ref) ? at : -1;
     };
     return { locate, ranks };
 }
 
+// 挂版（D-418 补，从正文推出来的）唯一判定：楼没隐藏、稿已定，指纹和稿位都是眼下这一版。确认楼读法（locate）和窗口读口（EVENT_KINDS）共用。
+// 稿位 null＝承载楼没有稿槽（玩家楼），楼上后来有了稿位就不认。
+const pinnedRow = (row, raw, ref) => !!row && !hidden(row) && !row.revisionPending && sameText(ref.fp, row.fp)
+    && (ref.sw === null ? !integer(raw?.swipe_id) : integer(raw?.swipe_id) && row.swipe_id === ref.sw);
 const ownDelivery = (row, avatar) => row.speaker === avatar && !row.is_user && avatar !== 'user' && avatar !== 'narrator';
 function eventReason(event, row, at, cards, { locate: locateLegacy, ranks }) {
     const invalid = eventShapeReason(event, cards);
@@ -277,6 +282,78 @@ export function inspect(input, at, event, { includeProjection = false, prepared 
 }
 
 export function derivePresence(input) { return projectPresence(input); }
+
+// ---- rpePresence／rpePresenceOpen 只有一套读法（T169 C2）：挂版只认 pinnedRow 一个判定。确认楼路径（derivePresence，经 locate）只在本窗点过确认楼时用，
+//      这个开关由调用方传（index.js historyAnchors 传确认楼视图）；窗口读口按下面的表叠到存下来的区间上 ----
+// 挂法（D-418 补）：挂楼＝玩家在这一楼做的事，只认编号（记录的 sid 等于承载楼的 rpeSourceId、本窗只有这一条、楼没隐藏），改稿、左滑照算；
+//   挂版＝从正文推出来的，编号之外指纹（sameText）、稿位也要和承载楼眼下这一版对上，改稿、左滑就不认。删楼、切到承载楼以前，记录跟着楼没了，不用撤。
+// 每条操作按版本链取最后一版，动作对得上才算（自动离场后台判失效时同链记一版 undo，最后一版是 undo 就不算）。
+// 起点：离场从下一楼起不在（同 closeSegment 的 to＝at+1）；进场从下一楼起在（同 openSegment 的 from＝chat.length）；
+//   自动准备挂在触发楼（opKey＝「prep:执行编号|起点差」），从「触发楼＋起点差」那一楼起（接话进场可以早于触发楼）。
+// 答案：自动准备对过账的听后台（prep.answer，只在内存）：{ at: null } 不算、{ at } 从第 at 楼起；没对过账的照挂版核对。其余三种都是本地答。
+// overlayManualLeaves：他在下一楼已经在场（存下来的区间或前面的事件已盖上）就不另开；同一楼先离后进。没有有效记录时原样返回同一个对象。
+const onFloor = () => true;
+const pinned = (m, carrier) => pinnedRow(rowsFromChat([m])[0], m, carrier);
+const nextFloor = (e, at) => at + 1;
+const EVENT_KINDS = [
+    { field: 'rpePresence', schema: 1, source: 'message-verdict', action: 'leave', tie: pinned, from: nextFloor, key: e => nonempty(e.opKey) && JSON.stringify([e.avatar, e.opKey]) },   // 自动离场
+    { field: 'rpePresence', schema: 1, source: 'manual-leave', action: 'leave', tie: onFloor, from: nextFloor },   // 手动离场
+    { field: 'rpePresenceOpen', schema: 2, source: 'segment-open', prep: true, action: 'enter', tie: pinned,   // 自动准备
+        from: (e, at, prep) => at + prep.offset(e.opKey), answer: (e, prep) => prep.answer(e.opKey) },
+    { field: 'rpePresenceOpen', schema: 2, source: 'segment-open', prep: false, action: 'enter', tie: onFloor, from: nextFloor },   // 手动进场
+];
+const kindOf = (e, field, prep) => object(e) ? EVENT_KINDS.find(k => k.field === field && k.schema === e.schema && k.source === e.source
+    && (k.prep === undefined || k.prep === !!prep?.owns(e.opKey))) : null;
+export function manualLeavesIn(chat, prep = null) {
+    const list = Array.isArray(chat) ? chat : [], count = new Map(), out = [];
+    for (const m of list) { const sid = m?.extra?.rpeSourceId; if (nonempty(sid)) count.set(sid, (count.get(sid) ?? 0) + 1); }
+    list.forEach((m, at) => {
+        const sid = m?.extra?.rpeSourceId;
+        if (!m || m.hidden || m.is_system || !nonempty(sid) || count.get(sid) !== 1) return;
+        const chains = new Map();
+        for (const field of ['rpePresence', 'rpePresenceOpen']) for (const e of Array.isArray(m.extra[field]) ? m.extra[field] : []) {
+            const kind = kindOf(e, field, prep), key = kind && (kind.key ?? (x => x.id))(e);
+            if (!nonempty(key) || !nonempty(e.avatar) || !integer(e.version, 1) || !object(e.carrier) || e.carrier.sid !== sid) continue;
+            if (!chains.has(field + key)) chains.set(field + key, { kind, versions: [] });
+            chains.get(field + key).versions.push(e);
+        }
+        for (const { kind, versions } of chains.values()) {
+            const last = versions.reduce((a, b) => (b.version > a.version ? b : a)), answer = kind.answer?.(last, prep);
+            const from = answer && !answer.pinned ? answer.at : last.action === kind.action && kind.tie(m, last.carrier) ? kind.from(last, at, prep) : null;
+            if (Number.isInteger(from) && from >= 0 && from <= list.length) out.push({ at: from - 1, avatar: last.avatar, date: String(list[from - 1]?.send_date ?? ''),
+                action: kind.action, ...(['电话', '消息'].includes(last.way) ? { way: last.way } : {}) });
+        }
+    });
+    return out.sort((a, b) => a.at - b.at || (a.action === 'leave' ? -1 : 1) - (b.action === 'leave' ? -1 : 1));
+}
+export function overlayManualLeaves(anchors, chat, prep = null) {
+    const events = manualLeavesIn(chat, prep);
+    if (!events.length || !object(anchors)) return anchors;
+    const dates = chat.map(m => String(m?.send_date ?? '')), out = { ...anchors };
+    const where = (date, n) => { const i = date ? dates.indexOf(String(date)) : -1; return i >= 0 ? i + 1 : n; };
+    for (const { at, avatar, date, action, way } of events) {
+        const rec = out[avatar];
+        if (action === 'enter') {
+            if (rec != null && (!object(rec) || !Array.isArray(rec.segments))) continue;
+            const e = at + 1, segs = rec?.segments ?? [];
+            const spans = segs.filter(s => object(s) && Number.isInteger(s.from)).map(s => [where(s.fromDate, s.from), s.to == null ? null : where(s.toDate, s.to)])
+                .filter(([from, to]) => to == null || to > from);   // 空段（拉进群就地封上的、删回去的）不算，同 presenceSegments
+            if (spans.some(([from, to]) => from <= e && (to == null || to > e))) continue;   // 他在下一楼已经在场
+            const next = Math.min(...spans.map(([from]) => from).filter(from => from > e));   // 后面存下来的边界更晚，听它的
+            const end = Number.isFinite(next) ? { to: next, toDate: dates[next - 1] } : { to: null, toDate: '' };
+            out[avatar] = { ...(rec ?? { segments: [], brief: '', keepBefore: 1 }), segments: [...segs, { from: e, fromDate: date, ...end, ...(way ? { way } : {}) }].sort((a, b) => (a?.from ?? 0) - (b?.from ?? 0)) };
+            continue;
+        }
+        if (!object(rec) || !Array.isArray(rec.segments)) continue;
+        const segments = rec.segments.map(s => {
+            if (!object(s) || !Number.isInteger(s.from)) return s;
+            const from = where(s.fromDate, s.from), to = s.to == null ? null : where(s.toDate, s.to);
+            return from <= at && (to == null || to > at + 1) ? { ...s, to: at + 1, toDate: date } : s;
+        });
+        out[avatar] = { ...rec, segments };
+    }
+    return out;
+}
 export function presenceEvidence(input) {
     const evidence = { changes: [], rejected: [], withdrawn: [] };
     return Object.assign(evidence, { unresolved: projectPresence(input, null, evidence).unresolved });

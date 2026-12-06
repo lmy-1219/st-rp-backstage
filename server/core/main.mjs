@@ -836,7 +836,7 @@ function dropAway(chatKey, person, by = null) {
         const { who, avatar } = person;
         const roster = store.getCast(setupKeyFor(store, chatKey)) ?? [];
         const unique = roster.filter(p=>p.name===who).length===1 && roster.some(p=>p.name===who&&p.avatar===avatar);
-        const plans = JSON.parse(store.getMeta(`away_plan:${chatKey}`) ?? '{}') ?? {};
+        const plans = JSON.parse(store.getRawMeta(`away_plan:${chatKey}`) ?? '{}') ?? {};
         for (const k of Object.keys(plans)) if (plans[k]?.avatar ? plans[k].avatar === avatar : unique && plans[k]?.who === who) { if (by) plans[k] = { ...plans[k], dropped: by }; else delete plans[k]; }
         store.setMeta(`away_plan:${chatKey}`, JSON.stringify(plans));
     } catch {}
@@ -853,7 +853,7 @@ async function leave({ chatKey, who, avatar = null, anchor = null, how = null, m
     const last = anchor ? msgs.find(m=>m.pos===anchor.at&&store.historyOf(chatKey).sameText(m.fp,anchor.fp)) : msgs.at(-1);
     if (!last) return { ok: true };
     if (manual) {
-        const plans = JSON.parse(store.getMeta(`away_plan:${chatKey}`) ?? '{}') ?? {};
+        const plans = JSON.parse(store.getRawMeta(`away_plan:${chatKey}`) ?? '{}') ?? {};
         const key = avatar ?? `name:${who}`;
         plans[key] = { ...(plans[key] ?? { who, avatar, at: last.pos + 1, fp: last.fp, how }), manual: true, manualAt: { pos: last.pos, fp: last.fp, sid: store.historyOf(chatKey).sidFor(last.pos, last.fp) ?? undefined } };
         store.setMeta(`away_plan:${chatKey}`, JSON.stringify(plans));
@@ -879,7 +879,7 @@ async function leaveNow({ chat, chatKey, who, avatar, msgs, last, how = null }) 
     // 他这回的来意跟着离场过去（场记章程 B2）：挂在眼下这条上，删回去就回来
     try { const roster = (store.getCast(setupKeyOfChat(store, chat)) ?? []).map(e => e.name); closeIntents({ records, chatKey, storyId: chat.story_id, who, fp: last.fp, same: (a, b) => sameName(a, b, roster) }); } catch {}
     let plans = {};
-    try { plans = JSON.parse(store.getMeta(`away_plan:${chatKey}`) ?? '{}') ?? {}; } catch {}
+    try { plans = JSON.parse(store.getRawMeta(`away_plan:${chatKey}`) ?? '{}') ?? {}; } catch {}
     const before = wasRemote ? Object.values(plans).find(matches) ?? null : null;
     const manualAt = Object.values(plans).find(matches)?.manualAt;
     for (const k of Object.keys(plans)) if (matches(plans[k])) delete plans[k];
@@ -905,7 +905,7 @@ async function leaveNow({ chat, chatKey, who, avatar, msgs, last, how = null }) 
         }
     }
     // 理去向期间原文可能已撤回、角色也可能又离场；迟到的结果不能盖回去。
-    try { plans=JSON.parse(store.getMeta(`away_plan:${chatKey}`) ?? '{}') ?? {}; } catch { plans={}; }
+    try { plans=JSON.parse(store.getRawMeta(`away_plan:${chatKey}`) ?? '{}') ?? {}; } catch { plans={}; }
     // 离场那一楼这一版的字还在（主件 text），记下的去向还是这一份（同样的字）
     const now = store.historyOf(chatKey);
     if (now.where({ origin: chatKey, pos: last.pos, fp: last.fp, sid: last.sid, anchor: 'text' }) !== last.pos || store.currentMessages(chatKey)[last.pos]?.hidden
@@ -1050,6 +1050,8 @@ async function settleOnce({ chat, chatKey, messages, last, tl, who, avatar, unan
             addSettle({ storyId: chat.story_id, fp, type: '心里', text: `${who}等回音没等到：${w.note}`, holder: avatar ?? `name:${who}`, holderName: who, audience: [who], about: who });
             if (w.result === '放下') addSettle({ storyId: chat.story_id, fp, type: '改变', duration: '几天', text: `${who}把这件事放下了：${w.note}`, holder: avatar ?? `name:${who}`, holderName: who, audience: [who], about: who });
         }
+        // T169 ⑦：plans 是读口过滤过的（离场被判失效的去向不算），写回时把过滤掉的原样带上，不悄悄删
+        for (const [k, p] of Object.entries(JSON.parse(store.getRawMeta?.(`away_plan:${chatKey}`) ?? '{}') ?? {})) if (!Object.hasOwn(plans, k)) plans[k] = p;
         store.setMeta(`away_plan:${chatKey}`, JSON.stringify(Object.fromEntries(Object.entries(plans).filter(([, p]) => !p?.seed || p.who === who))));
         // 刚走没多久（同一格里，span 以"同一"开头）、不是没人接那种、他走时说的事还没到办的时候：结算说要联系也先按下——记成他心里的，不挂门上
         // （试玩 10/11：他下午刚道别说明天复查，过了一个时段就又发消息问药劲散没散；两条消息前才分开，不像人）

@@ -1,12 +1,12 @@
 import { eventId, inspect, rowsFromChat } from './presence-events.mjs';
 import { isCamera, speakerOf, inUse } from './sync.mjs';
+import { sameText } from './source-valid.mjs';
 
 const object = value => value != null && typeof value === 'object' && !Array.isArray(value);
 const stamp = value => JSON.stringify(value, (_, v) => object(v)
     ? Object.fromEntries(Object.keys(v).sort().map(key => [key, v[key]])) : v);
 const validId = id => typeof id === 'string' && id.trim() !== '';
 const validSlot = slot => Number.isSafeInteger(slot) && slot >= 0;
-const segments = (metadata, avatar) => metadata.contextIsolation?.anchors?.[avatar]?.segments;
 const draft = m => stamp([speakerOf(m), m.mes, m.swipe_id, m.swipes, m.swipe_info, m.hidden, m.is_system, m.is_user, m.send_date]);
 const keyMatches = (chat, { avatar, source, opKey }) => chat.flatMap((message, at) =>
     [message?.extra?.rpePresence ?? []].flat().filter(event => event?.avatar === avatar
@@ -45,40 +45,26 @@ function acceptedAt(chat, roster, match, generating = null) {
     return beforeLeave?.state !== 'absent';
 }
 
-function closed(metadata, { chatKey, avatar, boundary }) {
-    const list = segments(metadata, avatar);
-    return metadata.rp_emergence?.chatKey === chatKey && Array.isArray(list)
-        && list.filter(segment => stamp(segment) === boundary).length === 1;
-}
-
 const outcome = (stage, reason, status = 'uncovered') => ({ status, stage, reason });
 
-export function captureManualLeave({ chat, metadata, avatar }, segment, message) {
-    const at = segment.to - 1, boundary = stamp(segment);
-    const anchor = metadata.contextIsolation?.anchors?.[avatar], revision = anchor?.rpeManualRevision;
-    const signature = row => stamp([draft(row), row.rpeSourceId, row.extra?.rpeSourceId]);
-    const original = signature(message);
-    return { segment, message, current: () => chat.length === at + 1 && chat[at] === message
-        && metadata.contextIsolation?.anchors?.[avatar] === anchor && anchor?.rpeManualRevision === revision
-        && anchor?.segments?.includes(segment) && stamp(segment) === boundary && signature(message) === original };
-}
-
-export function writeManualLeave({ chat, metadata, chatKey, avatar }, segment, message, { roster, generating, newId, opKey = newId }) {
-    const at = segment.to - 1, boundary = stamp(segment), proof = { chatKey, avatar, boundary };
+// T169 第 1 组：手动离场只在第 at 楼记一条 manual-leave 事件（挂楼，D-418 补），不碰存下来的区间。
+// 承载楼没有 swipe_id（玩家楼常见）时 sw 记 null；指纹照旧要对上（确认楼那条挂版读法会核）。读法见 presence-events.mjs 的 overlayManualLeaves。
+const unslotted = m => !['swipe_id', 'swipes', 'swipe_info'].some(key => Object.hasOwn(m ?? {}, key));
+export function writeLeaveEvent({ chat, avatar }, at, { roster, generating, newId, opKey = newId }) {
     const reject = reason => outcome('prepare', reason);
-    if (!validSlot(at) || chat[at] !== message || !closed(metadata, proof)
-        || !segments(metadata, avatar).includes(segment)) return reject('close-proof-changed');
-
+    const message = validSlot(at) ? chat[at] : null;
+    if (!message) return reject('carrier-invalid');
     const row = rowsFromChat(chat, null, generating)[at], extra = message?.extra;
-    if (!row?.fp || row.hidden || row.is_system || row.revisionPending || !validSlot(row.swipe_id)
-        || !validSlot(message?.swipe_id) || extra != null && !object(extra)) return reject('carrier-invalid');
+    const sw = validSlot(row?.swipe_id) && validSlot(message.swipe_id) ? row.swipe_id : unslotted(message) ? null : undefined;
+    if (!row?.fp || row.hidden || row.is_system || row.revisionPending || sw === undefined
+        || extra != null && !object(extra)) return reject('carrier-invalid');
     const sources = idsOf(chat, 'rpeSourceId');
     if (!sources) return reject('instance-id-conflict');   // 同号、顶层与 extra 相异、畸形号都拒（只认 rpeSourceId）
     const existing = extra?.rpeSourceId ?? message.rpeSourceId;
     const key = opKey(), sid = existing ?? newId();
     if (!validId(key) || !validId(sid) || existing == null && sources.has(sid)) return reject('instance-id-conflict');
 
-    const carrier = { sid, fp: row.fp, sw: row.swipe_id, send_date: message.send_date ?? null };
+    const carrier = { sid, fp: row.fp, sw, send_date: message.send_date ?? null };
     const event = { schema: 1, source: 'manual-leave', avatar, opKey: key, carrier,
         version: 1, action: 'leave', way: null, deps: [] };
     event.id = eventId(event);
@@ -98,61 +84,43 @@ export function writeManualLeave({ chat, metadata, chatKey, avatar }, segment, m
         candidate[at] = { ...message, extra: Object.defineProperties({ ...extra }, patch) };
     }
     if (!acceptedAt(candidate, roster, { at, event: prior?.event ?? event }, generating)) return reject(replay ? 'op-conflict' : 'presence-rejected');
-
-    const receipt = { ...proof, at, draft: draft(message), event: structuredClone(event), roster: structuredClone(roster), replay };
     if (!replay) Object.defineProperties(message.extra ??= {}, patch);
-    return { status: replay ? 'replay' : 'attached', receipt };
+    return { status: replay ? 'replay' : 'attached', event, replay };
 }
 
-export async function verifyManualLeave(receipt, { current, read }) {
-    const unknown = reason => outcome('verify', reason, 'unverified');
-    const { at, event, roster, replay } = receipt;
-    let disk;
-    try {
-        if (!current()) return unknown('window-changed');
-        disk = await read();
-    } catch { return unknown('read-failed'); }
-    if (!current()) return unknown('window-changed');
-
-    const { metadata, messages } = disk;
-    if (!closed(metadata, receipt) || !idsOf(messages, 'rpeSourceId'))
-        return unknown('archive-boundary');
-    const [match, ...copies] = keyMatches(messages, event);
-    if (!match || copies.length || stamp(match.event) !== stamp(event) || draft(messages[match.at]) !== receipt.draft)
-        return unknown('archive-carrier');
-    if (!acceptedAt(messages, roster, match)) return unknown('archive-presence');
-    if (!current()) return unknown('window-changed');
-    if (match.at !== at) return { ...unknown('archive-moved'), movedTo: match.at, segmentTo: at + 1 };
-    return outcome('verify', 'archive-confirmed', replay ? 'already-saved' : 'saved');
-}
-
-export function manualLeaveWriter(proof, { current, prepare, read, report, schedule, write = writeManualLeave }) {
-    let ready, result;
-    try { ready = prepare(); }
-    catch { ready = false; }
-    return {
-        capture(segment, message) {
-            if (!current()) return;
-            try {
-                const options = ready && prepare();
-                result = options ? write(proof, segment, message, options) : outcome('prepare', 'ineligible');
-            } catch { result = outcome('prepare', 'writer-failed'); }
-        },
-        finish(closeStatus) {
-            if (!result) return;
-            const { receipt, ...prepared } = result;
-            result = null;
-            const record = checked => report({ avatar: proof.avatar, opKey: receipt?.event.opKey, at: receipt?.at, closeStatus, ...checked });
-            if (!receipt) { record(prepared); return; }
-            schedule(async () => {
-                let checked;
-                try { checked = await verifyManualLeave(receipt, { current, read }); }
-                catch { checked = outcome('verify', 'verify-failed', 'unverified'); }
-                if (checked.status !== 'unverified' && !current()) checked = outcome('verify', 'window-changed', 'unverified');
-                record(checked);
-            });
-        },
-    };
+// T169 第 2 组②：自动离场只记发生了什么——后台判出的离场（opKey＝后台事件编号）挂在推出它的那一楼上，挂版（D-418 补）：
+// 编号、指纹、稿位都对上才算；后台判它失效（undo）时同一条链上再记一版 undo。不存区间快照，不撤区间。读法见 presence-events.mjs。
+// 返回 { status: 'attached'|'replay'|'stale'|'none', reason }；写不上返回 uncovered。
+// undo 不看 at：按编号在整窗找这条链（核对在场时她可能挑了别的楼）。
+const verdictChain = (m, avatar, opKey) => [m?.extra?.rpePresence ?? []].flat().filter(e => e?.source === 'message-verdict' && e.avatar === avatar && e.opKey === opKey);
+export function writeVerdictLeave({ chat, avatar }, at, { opKey, action = 'leave', generating = null, newId }) {
+    const reject = reason => outcome('prepare', reason);
+    if (action === 'undo') at = chat.findIndex(m => verdictChain(m, avatar, opKey).length);
+    if (action === 'undo' && at < 0) return { status: 'none' };
+    const message = validSlot(at) ? chat[at] : null;
+    if (!message || !validId(opKey) || !validId(avatar)) return reject('carrier-invalid');
+    const extra = message.extra, list = extra?.rpePresence;
+    if (extra != null && !object(extra) || list != null && !Array.isArray(list)) return reject('event-slot-invalid');
+    const last = verdictChain(message, avatar, opKey).reduce((a, b) => (b.version > (a?.version ?? 0) ? b : a), null);
+    if (action === 'undo' && last.action === 'undo') return { status: 'none' };
+    if (last && last.action === action) return { status: 'replay', event: last };
+    const row = rowsFromChat(chat, null, generating)[at];
+    const sw = validSlot(message.swipe_id) && row?.swipe_id === message.swipe_id ? message.swipe_id : unslotted(message) ? null : undefined;
+    if (!row?.fp || row.hidden || row.is_system || row.revisionPending || sw === undefined) return action === 'undo' ? { status: 'stale' } : reject('carrier-invalid');
+    if (last && (!sameText(last.carrier?.fp, row.fp) || last.carrier?.sw !== sw || last.carrier?.sid !== extra?.rpeSourceId)) return { status: 'stale' };   // 承载楼改过：读时已不认
+    const sources = idsOf(chat, 'rpeSourceId');
+    if (!sources) return reject('instance-id-conflict');
+    const existing = extra?.rpeSourceId ?? message.rpeSourceId, sid = existing ?? newId();
+    if (!validId(sid) || existing == null && sources.has(sid)) return reject('instance-id-conflict');
+    const carrier = { sid, fp: row.fp, sw }, version = (last?.version ?? 0) + 1;
+    const event = { schema: 1, source: 'message-verdict', avatar, opKey, carrier, version, action, way: null, deps: [{ ...carrier }],
+        ...(action === 'undo' ? { targetVersion: last.version } : {}) };
+    event.id = eventId(event);
+    const target = message.extra ??= {};
+    if (!Object.isExtensible(target)) return reject('event-slot-invalid');
+    target.rpePresence = [...(list ?? []), event];
+    if (target.rpeSourceId == null) target.rpeSourceId = sid;
+    return { status: 'attached', event };
 }
 
 const idSlot = (obj, field) => [obj != null && Object.hasOwn(obj, field), obj?.[field]];
@@ -189,13 +157,16 @@ export function captureSegmentOpen(proof, anchor, segment, message, { generating
 }
 
 export function segmentOpenFailure(capture, result, generating) {
-    if (result?.status === 'achieved') return 'already-open';
-    if (!capture || result?.status !== 'applied' || result.segment !== capture.segment) return 'open-unconfirmed';
-    const { chat, metadata, chatKey, avatar, at, anchor, segment, message } = capture;
-    if (metadata.rp_emergence?.chatKey !== chatKey || metadata.contextIsolation?.anchors?.[avatar] !== anchor
-        || !Array.isArray(anchor.segments) || !anchor.segments.includes(segment)
-        || segment.to !== null || segment.from !== at + 1 || anchor.segments.filter(s => s && s.to == null).length !== 1
-        || stamp(segment) !== capture.boundary || stamp(anchor.rpeManualRevision) !== capture.revision) return 'segment-changed';
+    if (!capture?.standalone) {   // T169：手动 /进场不开段（standalone），只核载体楼
+        if (result?.status === 'achieved') return 'already-open';
+        if (!capture || result?.status !== 'applied' || result.segment !== capture.segment) return 'open-unconfirmed';
+        const { metadata, chatKey, avatar, at, anchor, segment } = capture;
+        if (metadata.rp_emergence?.chatKey !== chatKey || metadata.contextIsolation?.anchors?.[avatar] !== anchor
+            || !Array.isArray(anchor.segments) || !anchor.segments.includes(segment)
+            || segment.to !== null || segment.from !== at + 1 || anchor.segments.filter(s => s && s.to == null).length !== 1
+            || stamp(segment) !== capture.boundary || stamp(anchor.rpeManualRevision) !== capture.revision) return 'segment-changed';
+    }
+    const { chat, at, message } = capture;
     if (chat[at] !== message) return 'carrier-moved';
     if (Object.hasOwn(message, 'revisionPending')) return 'carrier-invalid';
     if (!plainExtra(message.extra)) return 'event-slot-invalid';
@@ -252,6 +223,45 @@ export function writeSegmentOpen(capture, { result, roster, generating, publicat
     if (ineligible) return reject(ineligible);
     if (!prior && !Reflect.set(message, 'extra', nextExtra)) return reject('event-slot-invalid');
     return prior ? outcome('prepare', 'exact-replay', 'replay') : { status: 'attached' };
+}
+
+// T169 第 2 组（二）：手动 /进场只在当时最后一楼挂一条 segment-open 事件（挂楼，D-418 补），不碰存下来的区间。
+// 复用门那条的捕获和核验，只是不要开段结果（standalone）。读法见 presence-events.mjs 的 overlayManualLeaves（进场从下一楼起在）。
+export function writeEnterEvent({ chat, avatar, way }, { roster, generating, newId }) {
+    const at = chat.length - 1, opKey = newId();
+    const capture = captureSegmentOpen({ chat, avatar, opKey, way }, null, { from: at + 1 }, chat[at], { generating, newId });
+    if (capture.status) return capture;
+    const result = writeSegmentOpen({ ...capture, standalone: true }, { roster, generating });
+    return result.status === 'attached' ? { status: 'attached', at, event: capture.event } : result;
+}
+// 进场没走完（同步失败、后台没确认）时摘掉刚挂、还没保存过的那条：只在内存里退这一步，和以前 finally 把区间还原成 before 同一回事，不记账
+export function dropEnterEvent(chat, { at, event }) {
+    const extra = chat[at]?.extra, list = extra?.rpePresenceOpen;
+    if (!Array.isArray(list) || !list.includes(event)) return false;
+    if (list.length === 1) delete extra.rpePresenceOpen; else extra.rpePresenceOpen = list.filter(e => e !== event);
+    return true;
+}
+// T169 ③：自动准备只记发生了什么——发令前在触发楼（进场那一楼的前一楼）挂一条 segment-open 进场，opKey＝后台执行编号，读时从下一楼起在（同手动进场）。
+// 不开段、不记段指纹；这条还算不算由后台对账答（presence.mjs registerPreparationOverlay，只在内存）。同一执行重试时认已有的那条。
+export function writePreparationOpen({ chat, avatar, way }, at, { opKey, generating = null, newId }) {
+    const reject = reason => outcome('prepare', reason), message = validSlot(at) ? chat[at] : null;
+    if (!message || !validId(opKey) || !validId(avatar) || !['当面', '电话', '消息'].includes(way)) return reject('carrier-invalid');
+    const extra = message.extra, list = extra?.[openColumn];
+    if (extra != null && !object(extra) || list != null && !Array.isArray(list)) return reject('event-slot-invalid');
+    const prior = list?.find(e => e?.source === 'segment-open' && e.avatar === avatar && e.opKey === opKey);
+    if (prior) return { status: 'replay', at, event: prior };
+    const row = rowsFromChat(chat, null, generating)[at];
+    const sw = validSlot(message.swipe_id) && row?.swipe_id === message.swipe_id ? message.swipe_id : unslotted(message) ? null : undefined;
+    if (!row?.fp || row.hidden || row.is_system || row.revisionPending || sw === undefined) return reject('carrier-invalid');
+    const sources = idsOf(chat, 'rpeSourceId'), existing = extra?.rpeSourceId ?? message.rpeSourceId, sid = existing ?? newId();
+    if (!sources || !validId(sid) || existing == null && sources.has(sid)) return reject('instance-id-conflict');
+    const event = { schema: 2, source: 'segment-open', avatar, opKey, id: null, version: 1, action: 'enter', way, deps: [], carrier: { sid, fp: row.fp, sw } };
+    event.id = eventId(event);
+    const target = message.extra ??= {};
+    if (!Object.isExtensible(target)) return reject('event-slot-invalid');
+    target[openColumn] = [...(list ?? []), event];
+    target.rpeSourceId ??= sid;
+    return { status: 'attached', at, event };
 }
 
 export function segmentOpenArrivalFailure(got, remote, { avatar, chatKey, mode, way, bucket }) {

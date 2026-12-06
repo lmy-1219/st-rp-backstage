@@ -112,15 +112,21 @@ export function dumpWindow(store, chatKey, { records = null, situation = null } 
     // 以及各读口按 pos/fp 过滤的口径一致（读口各自判，这里统一按"那一楼还是不是那条"）。数组滤元素，按人名/编号分键的对象滤值；滤空了当没有。
     // 楼号取 pos，没有 pos 的取 at（settled_contact 这类 at＝楼号）；arrived 的 at 是进场后的下一楼，另按 at-1
     const posOf = (e, shift = 0) => Number.isInteger(e?.pos) ? e.pos : Number.isInteger(e?.at) ? e.at - shift : null;
-    const deadAt = (e, shift = 0) => e && typeof e === 'object' && !Array.isArray(e) && posOf(e, shift) != null && typeof e.fp === 'string' && posOf(e, shift) >= 0
-        && !(msgs[posOf(e, shift)] && h.sees(chatKey, posOf(e, shift), e.fp, e.sid));   // 旧记录问主件（楼号加指纹、改稿链）
+    // T169 第 3 组：at／anchor 是 { pos, fp } 的（事件余响、推演余响，读口 liveMap／liveAt 按它核）取里面那一楼
+    const refOf = e => e && typeof e === 'object' && !Array.isArray(e) && typeof e.fp === 'string' && posOf(e, 0) != null ? null
+        : [e?.at, e?.anchor].find(x => x && typeof x === 'object' && Number.isInteger(x.pos) && typeof x.fp === 'string') ?? null;
+    const deadAt = (e, shift = 0) => e && typeof e === 'object' && !Array.isArray(e) && (refOf(e) ? !(msgs[refOf(e).pos] && h.sees(chatKey, refOf(e).pos, refOf(e).fp, refOf(e).sid))
+        : posOf(e, shift) != null && typeof e.fp === 'string' && posOf(e, shift) >= 0
+        && !(msgs[posOf(e, shift)] && h.sees(chatKey, posOf(e, shift), e.fp, e.sid)));   // 旧记录问主件（楼号加指纹、改稿链）
     const liveValue = (v, shift = 0) => {
         if (Array.isArray(v)) { const r = v.filter(e => !deadAt(e, shift)); return r.length ? r : null; }
         if (!v || typeof v !== 'object') return v;
         if (deadAt(v, shift)) return null;
         const vals = Object.values(v);
-        if (vals.length && vals.every(x => x && typeof x === 'object' && posOf(x, shift) != null && typeof x.fp === 'string')) {
-            const r = Object.fromEntries(Object.entries(v).filter(([, x]) => !deadAt(x, shift)));
+        const anchored = x => x && typeof x === 'object' && !Array.isArray(x) && (refOf(x) || posOf(x, shift) != null && typeof x.fp === 'string');
+        if (vals.length && vals.every(x => anchored(x) || Array.isArray(x) && x.length && x.every(anchored))) {
+            const r = Object.fromEntries(Object.entries(v).map(([k, x]) => [k, Array.isArray(x) ? x.filter(e => !deadAt(e, shift)) : deadAt(x, shift) ? null : x])
+                .filter(([, x]) => x != null && !(Array.isArray(x) && !x.length)));
             return Object.keys(r).length ? r : null;
         }
         return v;
@@ -132,18 +138,17 @@ export function dumpWindow(store, chatKey, { records = null, situation = null } 
             return v == null ? out : { '-': json(v) };
         }
         const base = entry.scope === 'story' ? (SETUP_META.has(entry.prefix) ? setupKey : PROGRESS_META.has(entry.prefix) ? progressKey : storyId) : chatKey;
-        if (entry.prefix === 'arrivals') {   // 进场记账是"顺着父窗读"的：sourceProjection 读同局各窗，只到分叉点
-            const list = [];
-            for (const origin of h.keys) {
-                const own = origin === chatKey;
-                const raw = json(own ? store.getMeta(`arrivals:${origin}`) : store.getRawMeta(`arrivals:${origin}`));
-                if (!Array.isArray(raw)) continue;
-                for (const e of raw) if (h.sees(origin, Number(e.at) - 1, e.fp, e.sid, 'version')) list.push(e);
-            }
+        if (entry.prefix === 'arrivals') {   // 进场记账是"顺着父窗读"的：sourceProjection 读同局各窗，只到分叉点（和 store.readMeta 顺父窗读共用 inheritedMeta）
+            const list = store.inheritedMeta(chatKey, 'arrivals', '', (hh, origin, e) => hh.sees(origin, Number(e.at) - 1, e.fp, e.sid, 'version'), true)
+                .flatMap(({ raw, keep }) => Array.isArray(raw) ? raw.filter(keep) : []);
             const live = list.length ? list : null;
             return live == null ? out : { '-': live };
         }
-        for (const key of metaRows(entry.prefix)) {
+        // 按窗的键：本窗没有、父窗（到分叉点）有的，照读口（store.getMeta 顺父窗读，T169 第 3 组）问本窗自己的键名
+        const own = entry.scope === 'window' ? new Set([...metaRows(entry.prefix), ...h.keys.slice(1).flatMap(o => metaRows(entry.prefix)
+            .filter(k => k.slice(entry.prefix.length + 1).startsWith(o) && [':', undefined].includes(k[entry.prefix.length + 1 + o.length]))
+            .map(k => `${entry.prefix}:${chatKey}${k.slice(entry.prefix.length + 1 + o.length)}`))]) : metaRows(entry.prefix);
+        for (const key of own) {
             const rest = key.slice(entry.prefix.length + 1);
             let name = null, value;
             if (entry.scope === 'window' || entry.scope === 'story') {
@@ -162,7 +167,7 @@ export function dumpWindow(store, chatKey, { records = null, situation = null } 
             } else continue;
             value = store.getMeta(key);
             if (value == null) continue;
-            value = liveValue(json(value), entry.prefix === 'arrived' ? 1 : 0);
+            value = liveValue(json(value), ['arrived', 'away_plan'].includes(entry.prefix) ? 1 : 0);   // T169：去向的 at 也是下一楼（同 validAwayPlan）
             if (value == null) continue;
             if (entry.prefix === 'replan_of') value = planNo.get(Number(value)) ?? value;
             out[name] = value;

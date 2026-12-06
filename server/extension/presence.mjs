@@ -1,5 +1,6 @@
 // 生成时只保留说话人亲历的在场区间；只修改 ST 给拦截器的临时聊天数组。
-import { fingerprintMessage, rewindLeaveSegment, undoBoardSegmentEdit } from './sync.mjs';
+import { rewindLeaveSegment, undoBoardSegmentEdit, boardEditFor, boardRecordMatches } from './sync.mjs';
+import { overlayManualLeaves } from './presence-events.mjs';
 const DEFAULT_KEEP_BEFORE = 1;
 const DEFAULT_BRIEF = '[以上对话你不在场，没有听见。你从这一刻起才到场。你只知道你自己本来就知道的事，以及你现在亲眼看见、亲耳听见的。其余的一切你只能猜，而且可能猜错。]';
 const note = mes => ({ name: '场景', is_user: false, is_system: false, mes, extra: {}, send_date: '' });
@@ -298,8 +299,84 @@ function effectiveOf(meta, dates, given = null) {
 
 // 读口：第四轮起所有窗都直接返回原始记录（认领之后分支窗和普通窗没有区别）。
 // 还没认领的分支窗不另立读法：前端的 anchorsUnknown() 在这段时间返回 true，生成时按看不见处理（和「在场资料还没同步好」同一个状态）。
+// T169 第 1 组：窗口读口＝存下来的区间＋本窗消息上挂楼的手动离场事件（overlayManualLeaves）。没有事件时原样返回同一个对象。
+// 同步给后台的区间也取这一份（index.js anchorMap）：后台拿到的是叠好的结果，事件本身不同步，后台看不出哪段是事件盖出来的。
+// T169 第 2 组①（主窗 12/05 裁定 A）：面板纠正也在这里叠，windowAnchors 仍是唯一读口（classify、发令查在场、presentAt 都看得见）。
+// 认人要名册、群名单、证据，留在 index.js：启动时 registerBoardOverlay(fn) 注册钩子。
+//   fn(c) → null 或 [{ avatar, name, at, status, evidence, resident }]：第 at 楼起他「在场／远程／不在／外头」（status），
+//   evidence 是这个人的佐证端点（截短在场段用），resident 是他没有区间时算不算从头在场。叠法同原来对账的投影：按楼号顺序逐条 boardEditFor。
+// 旧纠正账 rpeBoardApplied 遗留只读、不再写：有钩子时先在读出来的副本上把它投影过的改动撤掉（undoLedger，不落盘），再按消息上现有的标记重叠。
+// 没注册钩子（后台复用、测试环境）或钩子不答这个窗时和以前一字不差。
+// 钩子只答它自己那个窗（不是就返回 null）；同一进程里有几个页面（测试）时各注册各的，取第一个答了的。返回注销函数。
+const boardOverlays = new Set();
+export function registerBoardOverlay(fn) { if (typeof fn === 'function') boardOverlays.add(fn); return () => boardOverlays.delete(fn); }
+// T169 ③：自动准备的进场记录（segment-open，opKey＝「prep:执行编号|起点差」）这一刻算不算、从哪一楼起，
+// 答案是对账时后台回的（来源还在不在、他后来自己开口、后来的进场），只放在前端内存里：fn(c) → null 或 Map(opKey → { at })。不落盘。
+// 没答（刚写上、还没对过账）时按挂版核对：承载楼的编号、指纹、稿位都对上才算。
+const preparationOverlays = new Set();
+export function registerPreparationOverlay(fn) { if (typeof fn === 'function') preparationOverlays.add(fn); return () => preparationOverlays.delete(fn); }
+function preparationReader(c) {
+    let answers = null;
+    for (const fn of preparationOverlays) if ((answers = fn(c)) != null) break;
+    // opKey 以「prep:」开头、尾巴是「|起点差」的是自动准备（手动进场的 opKey 是随机编号，不会撞上）
+    return { owns: id => /^prep:.*\|-?\d+$/.test(id), offset: id => Number(id.slice(id.lastIndexOf('|') + 1)), answer: id => answers?.get?.(id) };
+}
+function overlayBoard(anchors, chat, marks) {
+    if (!Array.isArray(marks) || !marks.length) return anchors;
+    const dates = (chat ?? []).map(m => (m?.send_date == null ? null : String(m.send_date)));
+    const list = marks.filter(m => m && Number.isInteger(m.at)).map(m => ({ ...m, pos: m.at })).sort((a, b) => a.pos - b.pos), out = { ...(anchors ?? {}) };
+    for (const mark of list) {
+        const rec = out[mark.avatar];
+        if (rec != null && (!record(rec) || !Array.isArray(rec.segments))) continue;
+        const initial = rec?.segments ?? (mark.resident ? [{ from: 0, fromDate: '', to: null, toDate: '' }] : []);
+        // 在场标记那一楼已经有一段存下来的从这里起（标记之后的写入口在叠出来的那段上写了封段、换段）：那段就是标记的延续，
+        // 只把盖过这一楼的旧段截到这一楼，不再另开、也不让旧段在后面复活（同原来投影一次、后来的写入口接着写的结果）
+        const at = i => { const d = dates.indexOf(String(i ?? '')); return d >= 0 ? d + 1 : null; };
+        const from = s => (s.fromDate ? at(s.fromDate) ?? s.from : s.from);
+        const taken = ['在场', '远程'].includes(mark.status) && initial.some(s => record(s) && from(s) === mark.pos);
+        const segments = taken ? initial.map(s => record(s) && from(s) < mark.pos && (s.to == null || s.to > mark.pos) ? { ...s, to: mark.pos, toDate: dates[mark.pos - 1] ?? '' } : s)
+            : boardEditFor(initial, mark, list, dates, mark.evidence).after;
+        out[mark.avatar] = { ...(rec ?? { name: mark.name }), segments };
+    }
+    return out;
+}
+// 旧纠正账倒序撤不动的人（原来对账会把他标成待核对、冻住；账删了以后读时同法算出来，不落盘）。同步包也照这个扣掉他身上的旧标记
+export function ledgerFrozen(c) {
+    const raw = c?.chatMetadata?.contextIsolation?.anchors, ledger = c?.chatMetadata?.rpeBoardApplied;
+    if (!record(raw) || !record(ledger) || !Object.keys(ledger).length) return new Set();
+    // 旧账上已经标着待核对的人（同原来 frozenBoardAvatars）＋倒序撤不动的人
+    return new Set([...Object.values(ledger).filter(r => r?.review).map(r => r.avatar), ...undoLedger(raw, ledger).report.failed.map(f => f.avatar)]);
+}
 export function windowAnchors(c) {
-    return c?.chatMetadata?.contextIsolation?.anchors;
+    const meta = c?.chatMetadata, prep = preparationReader(c);
+    let raw = meta?.contextIsolation?.anchors;
+    let marks = null;
+    for (const fn of boardOverlays) if ((marks = fn(c)) != null) break;
+    if (marks == null) return overlayManualLeaves(raw, c?.chat, prep);
+    // 旧账（同原来对账的 rebase）：账上投影过、标记还在且没变的，存下来的区间里已经有它（后来的写入口也接着写过），不撤不重叠；
+    // 某人只要有一条变了（标记没了、改了、新加了），他的旧账倒序撤到撤不动为止，再按眼下的标记重叠。撤不动的那条起保持原样（旧账上的待核对）
+    const ledger = record(meta?.rpeBoardApplied) ? meta.rpeBoardApplied : {};
+    if (record(raw) && Object.keys(ledger).length) {
+        // 旧账上待核对的人冻住（同原来 frozenBoardAvatars）：不撤不重叠，他身上没带编号的旧标记不叠
+        const held = new Set(Object.values(ledger).filter(r => r?.review).map(r => r.avatar));
+        const byKey = new Map(marks.map(m => [m.key, m])), rebase = new Set(marks.filter(m => !ledger[m.key]).map(m => m.avatar));
+        // 同原来对账：标记没了／改了、没投影上，或者按眼下的边界重算出来和当初投影的不一样（新版本修了投影法），这个人都要重叠
+        const dates = (c.chat ?? []).map(m => (m?.send_date == null ? null : String(m.send_date))), all = marks.map(m => ({ ...m, pos: m.at }));
+        // 只比楼号边界：日期是后来版本补填的（T166），只差日期不算投影变了（原来对账会顺手写回，读时不写，比日期会让旧窗每次都重叠）
+        const ends = list => JSON.stringify((list ?? []).map(s => [s.from, s.to]));
+        const moved = (id, r) => r.applied && r.edit && byKey.has(id) && ends(boardEditFor(r.edit.before, { ...byKey.get(id), pos: byKey.get(id).at }, all, dates, byKey.get(id).evidence).after) !== ends(r.edit.after);
+        for (const [id, r] of Object.entries(ledger)) if (r && !r.review && (!boardRecordMatches(byKey.get(id), r) || r.undone || !r.applied || moved(id, r))) rebase.add(r.avatar);
+        for (const a of held) rebase.delete(a);
+        const settled = new Set(Object.keys(ledger).filter(id => byKey.has(id) && !rebase.has(ledger[id]?.avatar)));
+        marks = marks.filter(m => !settled.has(m.key));
+        const { anchors, report } = undoLedger(raw, Object.fromEntries(Object.entries(ledger).filter(([, r]) => rebase.has(r?.avatar))));
+        for (const f of report.failed) if (record(anchors[f.avatar])) anchors[f.avatar] = { ...anchors[f.avatar], segments: f.segments };
+        raw = anchors;
+        // 撤不动的人＝旧账上的待核对（原来对账会给他标 review、冻住）：他身上没带编号的旧标记不再叠，带编号的新纠正照叠（同原来 takesOver）
+        const frozen = ledgerFrozen(c);
+        marks = marks.filter(m => !(frozen.has(m.avatar) && !m.decision));
+    }
+    return overlayBoard(overlayManualLeaves(raw, c?.chat, prep), c?.chat, marks);
 }
 
 // 截到 k 条：丢掉未来起点、打开未来终点。末条保留楼上有日期证据的进场仍属于共有经历。
@@ -338,9 +415,9 @@ function writeInPlace(target, next) {
 // ruler：量尺（tests/extension/t158-ruler.test.mjs）里哪一例在用它；带走的键 ruler 为 null
 export const BRANCH_KEY_RULES = {
     'contextIsolation': { registry: 'E2', rule: '撤+截', ruler: ['手动离场与返场', '纠正拉进', '手动拉进', '自动准备', '第k-1条纠正', '第k条纠正'], why: '在场区间：先撤纠正账里的改动（原样区间上倒序），再按切点折算（branchBase / 旧分支按日期取证）；撤不动的角色区间保持原样' },
-    'rpeBoardApplied': { registry: 'E4', rule: '撤+删', ruler: ['第k-1条纠正', '第k条纠正', '跨切点纠正链', '未applied的decision'], why: '纠正账：认领第一步撤完后整本清空；本窗消息上还在的标记由对账当新纠正重放。备份在 rpeBranchLedgerBackup' },
-    'rpeLeaveEvents': { registry: 'E4', rule: '截', ruler: ['手动离场与返场'], floor: r => r?.after?.to, why: '离场回执：结束边界晚于切点时撤回并截掉' },
-    'rpeExecution': { registry: 'E4', rule: '截', ruler: ['自动准备'], floor: e => e?.at, why: '接话执行账：按记账楼数截，撤回失去来源的自动准备' },
+    'rpeBoardApplied': { registry: 'E4', rule: '撤+删', ruler: ['第k-1条纠正', '第k条纠正', '跨切点纠正链', '未applied的decision'], why: '纠正账，遗留只读，不再写（T169 ①：纠正由窗口读口按消息上的标记叠）：她已有的旧账，认领第一步照旧撤完后清空；没认领的窗由读口在副本上撤' },
+    'rpeLeaveEvents': { registry: 'E4', rule: '截', ruler: ['手动离场与返场'], floor: r => r?.after?.to, why: '离场回执，遗留只读，不再写（T169 ②：自动离场改记在推出它的那一楼上，挂版，读口叠）：她已有的旧回执，结束边界晚于切点时照旧撤回并截掉' },
+    'rpeExecution': { registry: 'E4', rule: '截', ruler: ['自动准备'], floor: e => e?.at, why: '接话执行账：按记账楼数截。T169 ③：新的自动准备记在触发楼的进场记录上（删楼、切分支跟着楼走，不用截），账上只剩 open／muteOwned；旧格式 preparation.owner／segments 遗留只读，不再写，截法只给旧数据用' },
     'rpeLeaveRetries': { registry: 'E4', rule: '待判', ruler: null, why: '离场重试计数：不影响谁在场，本轮不动，原样带走' },
     'rpeCardChoices': { registry: 'E4', rule: '待判', ruler: null, why: '认卡选择：按 chatKey 分桶，别窗的桶无人读；本轮不动' },
     'rpeMuteRecovery': { registry: 'E4', rule: '待判', ruler: null, why: '静音找回记录：本轮不动' },
@@ -352,14 +429,14 @@ export const BRANCH_KEY_RULES = {
     'rpeConfirmHint': { registry: 'E5', rule: '带走', ruler: null, why: '删楼提示：读的一边要求 hint.chatKey 等于本窗，别窗的提示读不到' },
     'rpeConfirmReverted': { registry: 'E5', rule: '带走', ruler: null, why: '确认退回标记：读的一边要求 opKey、楼位、指纹与本窗消息上的确认记录一致，对不上就无效' },
     'rpeBranchCut': { registry: 'E5', rule: '带走', ruler: null, why: '本窗切点标记（认领时写）；判定不读，只用于旧分支补认领' },
-    'rpeBranchClaim': { registry: 'E5', rule: '带走', ruler: null, why: '认领章（认领时写）' },
+    'rpeBranchClaim': { registry: 'E5', rule: '带走', ruler: null, why: '认领章（认领时写 chatKey、at）；旧章里的 undo（撤销报告、静音计划）遗留只读，不再写，也不再结算（T169 ④）' },
     'rpeBranchBase': { registry: 'E5', rule: '删', ruler: null, why: '第二轮遗留键，认领时删' },
-    'rpeBranchParentAnchors': { registry: 'E5', rule: '带走', ruler: null, why: '新分支区间备份：只许认领写入、restoreBranchBackup 读' },
-    'rpeBranchLegacyAnchors': { registry: 'E5', rule: '带走', ruler: null, why: '旧分支区间备份：同上' },
-    'rpeBranchLedgerBackup': { registry: 'E5', rule: '带走', ruler: null, why: '纠正账备份：同上' },
+    'rpeBranchParentAnchors': { registry: 'E5', rule: '带走', ruler: null, why: '遗留只读，不再写（T169 第 2 组删写入口，主窗 12/05）：旧版认领留下的新分支区间备份，她已有的原样带走，代码不读' },
+    'rpeBranchLegacyAnchors': { registry: 'E5', rule: '带走', ruler: null, why: '遗留只读，不再写：旧分支区间备份，同上' },
+    'rpeBranchLedgerBackup': { registry: 'E5', rule: '带走', ruler: null, why: '遗留只读，不再写：纠正账备份，同上' },
     'main_chat': { registry: 'E5', rule: '带走', ruler: null, why: 'ST 写的分支标记；只许接入和认领这条路读' },
 };
-// 备份键：判定代码一律不许读（tests/extension/t158-keys.test.mjs 扫描）
+// 遗留备份键：不再写、也不许读（tests/extension/t158-keys.test.mjs 扫描）
 export const BACKUP_KEYS = ['rpeBranchParentAnchors', 'rpeBranchLegacyAnchors', 'rpeBranchLedgerBackup'];
 
 // 第一步「撤」：对纠正账里有改动记录的每个角色，在原样区间上按 pos 倒序用现有的 undoBoardSegmentEdit 撤销（不分父窗还是本窗），再把账清空。
@@ -396,21 +473,6 @@ export function undoLedger(anchors, journal) {
     return { anchors: next, report };
 }
 
-// 备份只许「恢复」读：把认领前的区间和纠正账原样放回去，并摘掉认领章（供人工回退用，判定代码不调用）
-export function restoreBranchBackup(c) {
-    const meta = c?.chatMetadata, anchors = meta?.contextIsolation?.anchors;
-    const saved = meta?.rpeBranchLegacyAnchors ?? meta?.rpeBranchParentAnchors;
-    if (!record(saved) || !record(anchors)) return false;
-    writeInPlace(anchors, structuredClone(saved));
-    if (record(meta.rpeBranchLedgerBackup)) {
-        const journal = meta.rpeBoardApplied ??= {};
-        for (const key of Object.keys(journal)) delete journal[key];
-        Object.assign(journal, structuredClone(meta.rpeBranchLedgerBackup));
-    }
-    delete meta.rpeBranchClaim;
-    return true;
-}
-
 // 在原样区间上撤账，再截到前 k 条。随后同步会重放保留楼上的纠正并结算静音。
 export function cutFuture(c, k, { chatKey, tail = false, legacy = false } = {}) {
     const meta = c.chatMetadata, rules = BRANCH_KEY_RULES;
@@ -437,13 +499,9 @@ export function cutFuture(c, k, { chatKey, tail = false, legacy = false } = {}) 
                         rewindLeaveSegment(segments, { ...r, later });
                     }
                 }
+                // 执行账只按楼数截、结算它解过的静音；不按段指纹删段（T169 ④：新准备挂在触发楼上跟着楼走，旧格式段所有权遗留只读，同 ③）
                 const prep = r.preparation;
-                if (key === 'rpeExecution' && prep) {
-                    if (!prep.muteRelinquished && (prep.muteOwned || prep.wasDisabled && !prep.disabledAfter)) affected.add(r.avatar);
-                    const sourceGone = prep.owner?.source && !c.chat.slice(0, k).some(m => m.extra?.rpeSourceId === prep.owner.source);
-                    if (segments && prep.segmentOwned && sourceGone)
-                        base[r.avatar].segments = segments.filter(s => !prep.segments?.includes(fingerprintMessage({ mes: JSON.stringify(s) }, r.avatar)));
-                }
+                if (key === 'rpeExecution' && prep && !prep.muteRelinquished && (prep.muteOwned || prep.wasDisabled && !prep.disabledAfter)) affected.add(r.avatar);
                 delete book[id];
             }
         }
@@ -467,22 +525,16 @@ export function cutFuture(c, k, { chatKey, tail = false, legacy = false } = {}) 
         const prior = mark.cutMutes?.chatKey === chatKey ? mark.cutMutes.avatars : [];
         mark.cutMutes = { chatKey, avatars: [...new Set([...prior, ...affected].filter(Boolean))], ...(tail ? { tail: k } : {}) };
     }
-    return hasLedger ? { undone: report.undone.length, skipped: report.skipped.length,
-        failed: report.failed.map(({ avatar, pos, status, reason }) => ({ avatar, pos, status, reason })) } : {};
+    return {};
 }
 
-// 认领前备份原样记录，盖章后由原对账重放本窗消息上的纠正。
+// 认领：按切点截区间、撤纠正账，盖认领章；随后由原对账重放本窗消息上的纠正。（T169：不再写认领前备份）
 export function claimBranch(c, { k = null, chatKey, legacy = false, standalone = false } = {}) {
     const meta = c?.chatMetadata;
     if (!meta || chatKey == null || claimedFor(meta, chatKey)) return false;
-    const anchors = meta.contextIsolation?.anchors;
-    if (record(anchors)) {
-        if (!standalone) meta[legacy ? 'rpeBranchLegacyAnchors' : 'rpeBranchParentAnchors'] = structuredClone(anchors);
-        if (record(meta.rpeBoardApplied) && Object.keys(meta.rpeBoardApplied).length)
-            meta.rpeBranchLedgerBackup = structuredClone(meta.rpeBoardApplied);
-    }
     delete meta.rpeBranchBase;
-    const undo = cutFuture(c, standalone ? null : k, { chatKey, legacy });
-    meta.rpeBranchClaim = { chatKey, at: Number.isSafeInteger(k) ? k : null, ...(undo.failed ? { undo } : {}) };
+    // T169 ④：认领章只记「这一窗已按切点认过」，不再记撤销报告（rpeBranchClaim.undo 遗留只读，不再写，也没人读）
+    cutFuture(c, standalone ? null : k, { chatKey, legacy });
+    meta.rpeBranchClaim = { chatKey, at: Number.isSafeInteger(k) ? k : null };
     return true;
 }
