@@ -19,6 +19,8 @@ import { sameName } from './setup.mjs';
 import { visOf, wayOf } from './visibility.mjs';
 import { arrivalState, confirmFloorOf } from './landing.mjs';
 import { isCard } from '../extension/sync.mjs';
+import { cardMeta } from './cast.mjs';
+import { setupKeyOfChat } from './setup-key.mjs';
 import { messageIn } from '../extension/source-valid.mjs';
 
 const DONE = new Set(['shown', 'used']);
@@ -39,7 +41,7 @@ export function availableWays(store, chatKey, who, userName, messages = store.cu
     let anchors = null;
     try { anchors = JSON.parse(store.requireChat?.(chatKey)?.anchors ?? 'null'); } catch {}
     for (const a of Array.isArray(arrivals) ? arrivals : []) if (same(a.who, who) && store.knockLiveFor?.(chatKey)?.(a, { phase: 'prepare' }) !== false && (arrivalState(a, messages, arrivals, anchors, store.knockLiveFor?.(chatKey), 'prepare', confirmFloorOf(store, chatKey)) === 'live')) add(a.way ?? a.how);
-    try { const c = JSON.parse(store.getMeta?.(`settled_contact:${chatKey}:${who}`) ?? 'null'); if (c && live(c)) add(c.way); } catch {}
+    try { const chat = store.requireChat(chatKey), c = JSON.parse(cardMeta(k => store.getMeta?.(k), 'settled_contact', chat, who, null, store.getCast?.(setupKeyOfChat(store, chat)) ?? []).value ?? 'null'); if (c && live(c)) add(c.way); } catch {}
     return [...ways];
 }
 const bare = t => { const s = tidy(t); return s.match(/「([^」]+)」/)?.[1].trim() || s; };

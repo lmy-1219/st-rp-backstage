@@ -9,6 +9,7 @@
 // 题材无关：种类、调性是通用的，具体是什么事由模型按这一局的设定写（D-37）。
 import { createHash } from 'node:crypto';
 import { scaleOf, DAY } from './timescale.mjs';
+import { knownIn } from './records.mjs';
 // 时间尺度（章程 G2）：这里的"天"是这一局的单位，"周"是 timescale 的 perWeek 格（天＝7 天；年尺度＝10 年），
 // 持续的事拖多久、走完多久以内补一句"过去了"也按那张表（天：14～42 天、14 天）。不给尺度就是天，和以前一样。
 
@@ -137,7 +138,7 @@ const mentionsArea = (talk, area) => { const t = String(talk ?? '').replace(/\s+
 // place：镜头此刻所在（场面表的地方）；talk：玩家这句；heard(kind, key)：这个剧情日／这件事他已经听过了没有（"听说"每剧情日一次，"过去了"一次）。
 // 返回 { lines, told: [{ k, kind }] }，told 是这次给了的，由调用的人记下。同时只给一件（最近起的那件优先）。
 export function longGive(events, { day, lastPos = null, name, sameName = (a, b) => a === b, when = () => '', place = '', talk = '', heard = () => false, timeScale = DAY }) {
-    const knows = e => !e.谁会知道.length || e.谁会知道.some(w => sameName(w, name));
+    const knows = e => !e.谁会知道.length || knownIn(e.谁会知道, name, sameName);
     const lines = [], told = [];
     const live = activeLong(events, day, { lastPos }).filter(knows).map(e => {
         const here = hasArea(e) && inArea(place, e.地点);

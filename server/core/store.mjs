@@ -4,16 +4,16 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { liveEpisodes } from './episodes.mjs';
-import { arrivalBasis, sourceProjection, sourceRows, liveAnchors, cutBranchAnchors, setSourceContext } from './landing.mjs';
+import { arrivalBasis, sourceProjection, sourceRows, liveAnchors, cutBranchAnchors, setSourceContext, presenceOpts, presentIn } from './landing.mjs';
 import { identifyNode, createMenuVerifier } from './held.mjs';
 import { currentMenuRecords, menuRecordVersion, shownMenuProofLive } from './menu-evidence.mjs';
-import { decideRecordKnowledge, recordAudienceFor, legacyMenuCopies } from './records.mjs';
+import { decideRecordKnowledge, recordAudienceFor, legacyMenuCopies, knowsByName } from './records.mjs';
 import { visibilityTag, visOf, visibleTo, wayOf } from './visibility.mjs';
 import { measure } from './request-timing.mjs';
 import { weekOf } from './drift.mjs';
 import { messageBasis } from './source-basis.mjs';
 import { freshChain, freshAncestorIn, legacySame, sourceView, sameText, sameSource, sameFloor } from '../extension/source-valid.mjs';
-import { sameIdentity } from './cast.mjs';
+import { sameIdentity, cardMeta } from './cast.mjs';
 import { activeRoster } from '../extension/sync.mjs';
 import { META } from './state-registry.mjs';
 
@@ -601,6 +601,7 @@ export function openStore(file) {
         const window = currentMessages(chatKey).filter(m => m.pos <= through);
         const messages = new Map(window.map(m => [m.pos, m])), userName = window.findLast(m => m.is_user)?.name;
         const jobs = projected ? null : new Set(q('select id from extract_jobs where chat_key = ?').all(chatKey).map(row => row.id));
+        const presentAt = presenceAtFor(chatKey, window);
         const sourceOf = record => {
             if (record.status !== 'ok' || record.source_basis || jobs && (record.source_unknown !== false || !jobs.has(record.job_id))) return null;
             const message = messages.get(record.pos);
@@ -611,7 +612,15 @@ export function openStore(file) {
                 || (ref.sw !== message.sw && !(ref.legacy && ref.sw == null)) || (ref.revision != null && ref.revision !== message.doorRevision))) return null;
             return message;
         };
-        return record => decideRecordKnowledge(record, reader, { speakerName, names, sourceOf, stableNameAt, same, userName, projected });
+        return record => decideRecordKnowledge(record, reader, { speakerName, names, sourceOf, stableNameAt, same, userName, projected, presentAt });
+    }
+    // 某张卡某一楼在不在场（问在场主件，口径 B）；这个窗从没送过区间（系统不管）返回 null（N-40）
+    function presenceAtFor(chatKey, messages) {
+        const chat = requireChat(chatKey), anchors = fromJson(chat.anchors);
+        if (anchors == null) return null;
+        const members = fromJson(chat.members) ?? [], arrivals = fromJson(getRawMeta(`arrivals:${chatKey}`)) ?? [];
+        const opts = presenceOpts(messages, { arrivals, group: !!chat.group_id, members });
+        return (avatar, pos) => presentIn(anchors, avatar, pos, opts);
     }
 
     function newChat({ storyId, parentKey = null, stChatId, groupId, label }) {
@@ -1063,7 +1072,7 @@ export function openStore(file) {
                 const candidates = memo('authorization_sources', prefix, () => {
                     if (!q("select 1 from sqlite_master where type = 'table' and name = 'records'").get()) return [];
                     const check = memo('source_reader', chatKey, () => sourceReader(chatKey));
-                    const audienceFor = memo('record_audience', chatKey, () => recordAudienceFor(db, chatKey));
+                    const audienceFor = memo('record_audience', chatKey, () => recordAudienceFor(db, chatKey, setupKeyOf));
                     return sourceRows(db, chatKey, { through }).rows.flatMap(row => {
                         const bases = [row.source_basis, ...(JSON.parse(row.known ?? '[]') ?? []).map(k => k?.basis)].filter(Boolean);
                         if (!bases.every(check)) return [];
@@ -1074,7 +1083,7 @@ export function openStore(file) {
                     ? recordKnowledgeFor({ chatKey, avatar: reader, kind: 'card' }, { speakerName: name, through, projected: true }) : null;
                 const sources = candidates.filter(row => !ownAftermath || row.type !== '余波' || row.holder === reader)
                     .map(row => [row.id, row.pos, row.holder, !name ? [...new Set(row.audience)].sort()
-                        : decide ? decide(row).allow : name === row.holder_name || row.audience.includes(name)]);
+                        : decide ? decide(row).allow : knowsByName(row, name)]);
                 const instances = memo('authorization_messages', prefix, () => {
                     const fresh = memo('fresh_links', '', () => new Map(q("select key, value from meta where key glob 'fresh_from:*'").all().map(r => [r.key, r.value])));
                     return messages.slice(0, through + 1).map(m => ({ m, tag: visOf(m), instance: [m.pos, m.fp, m.sent_at, m.hidden, m.mark, null, m.sw, m.boardMark, m.doorRevision, fresh.get(`fresh_from:${m.fp}`)] }));
@@ -1374,7 +1383,7 @@ export function openStore(file) {
         if (!sourceLive(chatKey, { pos: source.pos, fp: source.fp, day: source.day })) return false;
         if (source.kind === 'contact') {
             let current = null;
-            try { current = JSON.parse(getMeta(`settled_contact:${chatKey}:${entry.who}`) ?? 'null'); } catch {}
+            try { current = JSON.parse(cardMeta(getMeta, 'settled_contact', requireChat(chatKey), entry.who, entry.avatar, getCast(setupKeyOf(chatKey))).value ?? 'null'); } catch {}
             return !!current && current.at === source.pos && (sameFloor({ sid: current.sid, chat: 0 }, { sid: source.sid, chat: 0 }) ?? sameMessage(current.fp, source.fp)) && (current.basisDay ?? source.day) === source.day && (source.step == null || current.step === source.step);
         }
         if (source.kind === 'pocket') {
@@ -1400,8 +1409,8 @@ export function openStore(file) {
                 && (!source || dayLive(source.pos, source.day, source.part)));
             let step = true;
             if (source?.kind === 'contact') {
-                const person = getCast(requireChat(chatKey).story_id).find(p => p.avatar === basis.avatar);
-                const current = person && fromJson(getRawMeta(`settled_contact:${chatKey}:${person.name}`));
+                const cast = getCast(setupKeyOf(chatKey)), person = cast.find(p => p.avatar === basis.avatar);
+                const current = person && fromJson(cardMeta(getRawMeta, 'settled_contact', requireChat(chatKey), person.name, person.avatar, cast).value);
                 step = source.step == null ? null : !!current && current.at === source.pos && (sameFloor({ sid: current.sid, chat: 0 }, { sid: source.sid, chat: 0 }) ?? sameMessage(current.fp, source.fp))
                     && (current.basisDay ?? source.day) === source.day && current.step === source.step
                     && (rawBasis || !current.timeBasis || timeProofLive(chatKey, current.timeBasis));
@@ -1827,7 +1836,7 @@ export function openStore(file) {
                     known: fromJson(r.known) ?? [], matter: fromJson(r.matter), life: fromJson(r.life), promise: fromJson(r.promise) }));
             const copies = legacyMenuCopies(db, chatKey);
             const visible = rows.filter(r => !copies.has(r.id) && (!r.source_basis || check(r.source_basis)) && !r.known.some(k => k?.basis && !check(k.basis)));
-            const audienceFor = memo('record_audience', chatKey, () => recordAudienceFor(db, chatKey));
+            const audienceFor = memo('record_audience', chatKey, () => recordAudienceFor(db, chatKey, setupKeyOf));
             for (const r of visible) r.audience = audienceFor(r);
             const links = q(`select l.* from record_links l join chats c on c.story_id = l.story_id where c.key = ?`).all(chatKey);
             return currentMenuRecords({ visible, messages, links, through });

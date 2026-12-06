@@ -12,6 +12,7 @@ import { contactChannelHint } from './arrival.mjs';
 import { sameName } from './setup.mjs';
 import { personOf } from './relations.mjs';
 import { rankByOverlap } from './recall.mjs';
+import { knowsByName } from './records.mjs';
 import { isCard } from '../extension/sync.mjs';
 
 const CAMERA_NAME = '旁白';
@@ -55,7 +56,7 @@ export function offstageFacts({ visible = [], since = 0, roster = [], rel = null
         const direct = carded.filter(e => sameName(e.name, r.about, names));
         const party = direct.length ? [] : membersOf(rel, r.about, names).map(n => carded.find(e => sameName(e.name, n, names))).filter(Boolean);
         for (const e of [...direct, ...party]) {
-            if (sameName(e.name, r.holder_name, names) || (r.audience ?? []).some(a => sameName(a, e.name, names))) continue;
+            if (knowsByName(r, e.name, (a, b) => sameName(a, b, names))) continue;
             // 内容里得点到他（或他那一伙）的名：关于谁填串了的不收
             const called = [e.name, ...(direct.length ? [] : [r.about]), ...(personOf(rel, e.name, names)?.又名 ?? [])].filter(Boolean);
             if (!called.some(n => String(r.text).includes(n))) continue;
@@ -77,7 +78,7 @@ export function reachDeliveries({ visible = [], since = 0, roster = [] } = {}) {
     for (const r of visible) {
         if (!(r.id > since) || !r.reach || RELAY.test(r.text)) continue;
         const e = carded.find(x => sameName(x.name, r.reach, names));
-        if (!e || sameName(e.name, r.holder_name, names) || (r.audience ?? []).some(a => sameName(a, e.name, names))) continue;
+        if (!e || knowsByName(r, e.name, (a, b) => sameName(a, b, names))) continue;
         out.push({ source: r.id, fp: r.fp, type: '做', text: `${e.name}这边收到了（送到${personWord(e.name)}那儿、带给${personWord(e.name)}的）：${tidy(r.text)}`.slice(0, 220), holder: e.avatar, holderName: e.name, audience: [e.name], about: e.name, keys: r.keys ?? [],
             matter: { kind: '收到', title: clip(tidy(r.text), 24), entry: '镜头外', who: e.name }, links: [{ to: r.id, kind: TOLD_LINK }] });
     }
@@ -101,7 +102,7 @@ export function informCandidates({ visible = [], since = 0, first = false, roste
             const place = String(p?.地盘 ?? '').trim();
             if (!called.some(n => String(r.text ?? '').includes(n)) && !(place.length >= 2 && String(r.text ?? '').includes(place))) continue;
             const same = n => !!n && [e.name, ...(p?.又名 ?? [])].some(a => sameName(a, n, names));
-            if (same(r.holder_name) || (r.audience ?? []).some(same)) continue;
+            if (knowsByName(r, e.name, a => same(a))) continue;
             const key = `${r.id}:${e.name}`;
             if (seen.has(key)) continue;
             seen.add(key);
@@ -209,7 +210,7 @@ export function parseAsk(text) {
 // 他知道的里和这句最沾边的几条（按字面、检索词），加上最近的几条
 export function knownFor(visible, { name, text, roster = [], when = () => '' , max = 10 }) {
     const names = roster.map(e => e.name);
-    const mine = visible.filter(r => !['时间', '了结'].includes(r.type) && (sameName(r.holder_name, name, names) || (r.audience ?? []).some(a => sameName(a, name, names)))).map(r => ({ ...r, quotes: r.quotes ?? [], keys: r.keys ?? [] }));
+    const mine = visible.filter(r => !['时间', '了结'].includes(r.type) && knowsByName(r, name, (a, b) => sameName(a, b, names))).map(r => ({ ...r, quotes: r.quotes ?? [], keys: r.keys ?? [] }));
     const hit = rankByOverlap(mine, text).filter(x => x.score > 0).slice(0, max).map(x => x.r);
     const recent = mine.slice(-4);
     return [...new Set([...hit, ...recent])].sort((a, b) => a.pos - b.pos).map(r => `${when(r)}${when(r) ? '：' : ''}${r.text}`);

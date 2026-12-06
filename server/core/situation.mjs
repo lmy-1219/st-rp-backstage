@@ -14,6 +14,7 @@ import { personWord } from './pronoun.mjs';
 import { enteredSince } from './landing.mjs';
 import { assertKnockReader } from './store.mjs';
 import { toldOf } from './matters.mjs';
+import { knownIn } from './records.mjs';
 import { scaleOf, scaleNote, DAY } from './timescale.mjs';
 import { sameText, messageIn } from '../extension/source-valid.mjs';
 // 时间尺度（章程 G2）：按年、按月走的局，"一个剧情日推一次"就是一年、一个月推一次；"第几天""几天后"按那个单位读（提示词开头说一句）。
@@ -267,7 +268,7 @@ export function moveLive(move, { records = [], messages = [], arrivals = [], anc
             const list = Array.isArray(arrivals) ? arrivals : Object.values(arrivals ?? {});
             const avatar = avatarOf?.(move.who) ?? list.find(e => e && (e.who === move.who) && e.avatar)?.avatar ?? null;
             if (enteredSince(pos, { who: move.who, avatar, messages, anchors, arrivals: list, knockLive, confirmFloor })) return false;
-            if (records.some(r => r.pos > pos && ['说', '做'].includes(r.type) && samePerson(r.holder_name, move.who) && (r.audience ?? []).some(a => samePerson(a, principal)))) return false;
+            if (records.some(r => r.pos > pos && ['说', '做'].includes(r.type) && samePerson(r.holder_name, move.who) && knownIn(r.audience, principal, samePerson))) return false;
         }
     }
     return true;

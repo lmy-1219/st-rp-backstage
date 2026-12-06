@@ -16,7 +16,8 @@ import { amountsIn } from './money.mjs';
 import { dueOf } from './promises.mjs';
 
 import { emptySegment } from './landing.mjs';
-import { sameName, knowsRow } from './setup.mjs';
+import { sameName } from './setup.mjs';
+import { knowsSetupRow } from './records.mjs';
 import { setupKeyFor, setupKeyOfChat } from './setup-key.mjs';
 import { activeRoster, isCard } from '../extension/sync.mjs';
 
@@ -186,7 +187,7 @@ export function awayPlansOf(store, chatKey, { messages = null } = {}) {
 export function openingLines(data, { knower, same = (a, b) => a === b, today = 0, startDay = 0, lastPos = 0, gone = () => false, userName = null } = {}) {
     if (!knower) return [];
     const sub = s => String(s ?? '').replace(/\{\{user\}\}/g, userName ?? '玩家');
-    const rows = rowsOf(data).map(x => ({ ...x, 谁: sub(x.谁), 是: sub(x.是), 谁知道: (x.谁知道 ?? []).map(sub) })).filter(x => knowsRow(x, knower, same));
+    const rows = rowsOf(data).map(x => ({ ...x, 谁: sub(x.谁), 是: sub(x.是), 谁知道: (x.谁知道 ?? []).map(sub) })).filter(x => knowsSetupRow(x, knower, same));
     const firstDay = today <= startDay;
     const scene = firstDay && lastPos < OPEN_SCENE;
     const out = [];

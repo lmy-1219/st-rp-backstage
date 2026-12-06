@@ -10,6 +10,7 @@ import { personWord } from './pronoun.mjs';
 export const CARRY_TURNS = 3;    // "这场戏"：他之后这么多次开口以内
 export const CARRY_SPAN = 16;    // 且隔着不超过这么多条、没换剧情日
 import { scaleOf, relativeUnit } from './timescale.mjs';
+import { knowsByName } from './records.mjs';
 
 const LINGER_DAYS = { 几天: 3, 几周: 14 };
 const MAX_LINGER = 3;
@@ -135,9 +136,8 @@ const lingerFor = (duration, timeScale) => { const ts = scaleOf(timeScale), d = 
 // 平常戏里出的事：记账的"改变"里持续几天、几周的（受了惊吓、心里结了疙瘩、伤没好透……），在那几天里接着给，
 // 只给他知道的、和他或用户有关的，已经滚出前台上文的；这一格已经当旧事给了的不重复。
 export function lingerLines(records, { name, userName = null, dayOf, today, lastPos, skip = new Set(), timeScale = null, when = d => dayWord(d, timeScale) || scaleOf(timeScale).this + '早些时候' }) {
-    const knows = r => r.holder_name === name || (r.audience ?? []).includes(name);
     const about = r => [name, userName].some(n => n && (r.holder_name === n || (r.about ?? '').includes(n) || String(r.text).includes(n)));
-    const picked = records.filter(r => r.type === '改变' && LINGER_DAYS[r.duration] != null && knows(r) && about(r) && !skip.has(r.id)
+    const picked = records.filter(r => r.type === '改变' && LINGER_DAYS[r.duration] != null && knowsByName(r, name) && about(r) && !skip.has(r.id)
         && r.pos < lastPos - RECENT_WINDOW && today - dayOf(r.pos) <= lingerFor(r.duration, timeScale))
         .sort((a, b) => b.pos - a.pos).slice(0, MAX_LINGER).sort((a, b) => a.pos - b.pos);
     if (!picked.length) return [];

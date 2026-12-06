@@ -26,7 +26,7 @@ import { sameName, activeIntimate } from './setup.mjs';
 
 import { narrationOf } from './timeline.mjs';
 import { confirmedContacts } from './contact-verdict.mjs';
-import { resolveIdentity, sameIdentity, messageIsPerson } from './cast.mjs';
+import { resolveIdentity, sameIdentity, messageIsPerson, cardMeta } from './cast.mjs';
 import { isPrivate } from './visibility.mjs';
 import { setupKeyFor, setupKeyOfChat } from './setup-key.mjs';
 import { activeRoster, isCard } from '../extension/sync.mjs';
@@ -412,7 +412,7 @@ export function sourceStep(store, chatKey, k) {
     if (!source) return null;
     let pos = k.sourceAt?.pos ?? source.pos ?? k.at - 1, fp = k.sourceAt?.fp ?? source.fp ?? k.fp, day = store.confirmedDayAt?.(chatKey, pos) ?? null, step = null, sid = null;
     if (source.type === 'contact') {
-        const current = read(store, `settled_contact:${chatKey}:${k.who}`, null);
+        const chat = store.requireChat(chatKey), current = JSON.parse(cardMeta(store.getMeta, 'settled_contact', chat, k.who, k.avatar, store.getCast(setupKeyOfChat(store, chat))).value ?? 'null');
         if (!current) return null;
         pos = current.at; fp = current.fp; day = current.basisDay ?? day; step = current.step ?? null; sid = current.sid ?? null;
     } else if (source.type === 'pocket') {
@@ -626,8 +626,8 @@ export function dropAwayPlan(store, chatKey, who, by, avatar = null) {   // 导�
 // 他这回的来意过去了；他心里记一笔没人理（只他知道，挂在定下作废的那条上，删了就没这回事）
 function lapseKnock(store, records, chatKey, k, { chat, messages, names, userName }) {
     const same = (a, b) => sameName(a, b, names);
-    const key = `settled_contact:${chatKey}:${k.who}`;
-    const c = read(store, key, null);
+    const at = cardMeta(store.getMeta, 'settled_contact', chat, k.who, k.avatar, store.getCast(setupKeyOfChat(store, chat)));
+    const key = `settled_contact:${chatKey}:${at.id}`, c = JSON.parse(at.value ?? 'null');
     if (c?.usedAt && sameSource({ pos: num(c.usedAt.pos), fp: c.usedAt.fp }, { pos: k.at - 1, fp: k.fp })) write(store, key, { ...c, used: false, usedAt: null, missed: (c.missed ?? 0) + 1 });
     if (k.source?.type === 'pocket' && Number.isInteger(k.source.id) && store.updateMenu) {
         const m = (store.menuOf?.(chatKey) ?? []).find(x => x.id === k.source.id);

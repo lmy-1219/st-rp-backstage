@@ -29,7 +29,7 @@ import { rankByOverlap } from './recall.mjs';
 import { moneyLines, balances, balanceText, namedParties } from './money.mjs';
 import { talksMoney } from './pricing.mjs';
 import { buildLedger } from './money.mjs';
-import { autoRoster, mentionedIn, ROLES, addFaces, promotionCandidates } from './cast.mjs';
+import { autoRoster, mentionedIn, ROLES, addFaces, promotionCandidates, cardMeta } from './cast.mjs';
 import { sameName } from './setup.mjs';
 import { CAST_PROMOTION_DEFAULTS, MODEL_GROUPS, VOICE_GUIDANCE } from './config.mjs';
 import { voiceLibrary, voiceName } from './fresh.mjs';
@@ -473,7 +473,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
                     const twice = from === 'settle' && holds.some(h => h.who === target && h.from === 'settle');
                     store.setMeta(`arrival_hold:${chatKey}`, JSON.stringify([...holds.slice(-9), { who: target, at: last?.pos ?? 0, from }]));
                     if (twice) {
-                        try { const c = JSON.parse(store.getMeta(`settled_contact:${chatKey}:${target}`) ?? 'null'); if (c) store.setMeta(`settled_contact:${chatKey}:${target}`, JSON.stringify({ ...c, used: true, ...(last ? { usedAt: { pos: last.pos, fp: last.fp } } : {}) })); } catch {}
+                        try { const chat = store.requireChat(chatKey), at = cardMeta(store.getMeta, 'settled_contact', chat, target, null, store.getCast(setupKeyOfChat(store, chat))), c = JSON.parse(at.value ?? 'null'); if (c) store.setMeta(`settled_contact:${chatKey}:${at.id}`, JSON.stringify({ ...c, used: true, ...(last ? { usedAt: { pos: last.pos, fp: last.fp } } : {}) })); } catch {}
                         const chat = store.requireChat(chatKey);
                         if (last && records?.addDerived) records.addDerived({ storyId: chat.story_id, fp: last.fp, type: '心里', text: `${target}联系过，没人理。`, holder: `name:${target}`, holderName: target, audience: [target], about: target });
                     }

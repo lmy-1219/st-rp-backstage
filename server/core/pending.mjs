@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import { assertKnockReader } from './store.mjs';
 import { validAwayPlan } from './arrival.mjs';
 import { promiseOf, stageOf, settledTwins, settledByDoing, relatedTo, sameOccasion, LAPSED } from './promises.mjs';
-import { expiredTodo, timedOut, askedOther, answeredTodo, recordKnownTo } from './recall.mjs';
+import { expiredTodo, timedOut, askedOther, answeredTodo } from './recall.mjs';
+import { knowsByName } from './records.mjs';
 import { buildLedger, samePerson, sameParty, namedParties } from './money.mjs';
 import { entryOf, ifTakenOf, ifSunkOf } from './planner.mjs';
 import { settledMatter } from './matters.mjs';
@@ -19,7 +20,8 @@ import { scaleOf } from './timescale.mjs';
 // timeline.scale：这一局的时间尺度（章程 G2）；"第几天""已等几天"、过期按它（没有就是天）
 import { normalizeRelations, personOf } from './relations.mjs';
 import { setupKeyFor, setupKeyOfChat } from './setup-key.mjs';
-import { activeRoster } from '../extension/sync.mjs';
+import { activeRoster, isCard } from '../extension/sync.mjs';
+import { cardMeta } from './cast.mjs';
 import { sameText, messageIn } from '../extension/source-valid.mjs';
 
 const arr = value => Array.isArray(value) ? value : value && typeof value === 'object' ? Object.values(value) : [];
@@ -107,7 +109,7 @@ function todoItems(records, messages, board, timeline, userName, same, boardAt =
             else if (expiredTodo(r, (num(timeline?.today) ?? 0) - dayAt(timeline, r.pos), scaleOf(timeline?.scale))) { status = '失效'; statusAt = num(timeline?.today) ?? null; }
         }
         const who = targets.length ? targets : audience;
-        const why = action ? result ? `${result.outcome}（#${result.pos}）` : response && recordKnownTo(response, userName, same) ? '已回应，尚无办成记录' : '尚无办成记录' : status === '有回音' ? `对方 #${statusAt} 回了` : status === '失效' ? '过了时候' : '';
+        const why = action ? result ? `${result.outcome}（#${result.pos}）` : response && knowsByName(response, userName, same) ? '已回应，尚无办成记录' : '尚无办成记录' : status === '有回音' ? `对方 #${statusAt} 回了` : status === '失效' ? '过了时候' : '';
         out.push(base({ id: `ask:${r.id}`, kind: '要求', text: r.text, who, with: who, owner: asker, since: r.pos, source: { type: r.type, id: r.id }, status, statusAt, why, settledBy: action ? result?.id : answer?.id }));
         if (remote && !action) out.push(base({ id: `wait:${r.id}`, kind: '等回音', text: r.text, who: [asker], with: who, owner: asker, since: r.pos, source: { type: r.type, id: r.id }, status, statusAt, why: status === '有回音' ? `第${statusAt}条有回音` : `已等${scaleOf(timeline?.scale).span(Math.max(0, (num(timeline?.today) ?? 0) - dayAt(timeline, r.pos))).replace(' ', '')}`, settledBy: answer?.id }));
     }
@@ -224,6 +226,16 @@ export function foldPending(input = {}) {
 
 const pendingCache = new Map();
 
+// 联系清单的一个键是谁的：先认卡（按卡存的键是那张卡的 avatar），再认名册（按名字存的旧键，只读兼容；
+// 同一个人在名册里有几条时，在用的条目里先认用户建的、再认有关系值的、再认第一条，都没有就取名字对上的第一条）
+function contactOwnerCardFirstThenRoster(cast, key, same) {
+    const byCard = cast.find(x => x.avatar === key && isCard(x));
+    if (byCard) return byCard;
+    const named = cast.filter(x => x.name === key || same(x.name, key));
+    const active = activeRoster(named);
+    return active.find(x => x.set_by === 'user') ?? active.find(x => Number.isFinite(x.bond)) ?? active[0] ?? named[0];
+}
+
 // 给前台的事账读口：所有输入从同一窗口的只读状态取，失败时由调用方退回旧逻辑。
 export function pendingFor(store, records, chatKey, { anchor = null, present = [], recentUser = '', timeline = null } = {}) {
     const chat = store.requireChat(chatKey);
@@ -238,7 +250,7 @@ export function pendingFor(store, records, chatKey, { anchor = null, present = [
         // 记下的去向，加上开局单里开场不在场的人（opening.mjs）
         away: JSON.stringify(awayPlansOf(store, chatKey, { messages: all })),
         arrived: store.getMeta?.(`arrived:${chatKey}`) ?? '',
-        contacts: JSON.stringify((store.getCast?.(setupKeyOfChat(store, chat)) ?? []).map(c => [c.name, store.getMeta?.(`settled_contact:${chatKey}:${c.name}`) ?? ''])),
+        contacts: JSON.stringify((store.getCast?.(setupKeyOfChat(store, chat)) ?? []).map((c, _, cast) => [c.name, cardMeta(k => store.getMeta?.(k), 'settled_contact', chat, c.name, isCard(c) ? c.avatar : null, cast).value ?? ''])),
         // 他后来自己进了场，结算写的联系就作废（landing.enteredSince）：隔离区间、进场记录变了都要重算
         anchors: chat.anchors ?? '', confirmFloor: confirmFloorOf(store, chatKey),
         arrivals: (store.getRawMeta ?? store.getMeta)?.(`arrivals:${chatKey}`) ?? '',
@@ -275,10 +287,11 @@ export function pendingFor(store, records, chatKey, { anchor = null, present = [
     if (!rows.length) rows = cast.map(c => ({ key: `${prefix}${c.name}`, value: store.getMeta(`${prefix}${c.name}`) })).filter(r => r.value);
     for (const r of rows) {
         const name = r.key.slice(prefix.length);
+        // 按卡存的（T170）认那张卡；按名字存的旧值只读兼容（照旧认人），那张卡已经有按卡存的就不再看旧的
         // 同一个人在名册里有两条（用户建的全名一条、程序早先按旧卡名自动加的短名一条，试玩 10/12）：认用户建的那条
-        const c = (list => (l => l.find(x => x.set_by === 'user') ?? l.find(x => Number.isFinite(x.bond)) ?? l[0] ?? list[0])(activeRoster(list)))(cast.filter(x => x.name === name || same(x.name, name)));
-        if (!c) continue;
-        try { const v = JSON.parse(r.value ?? 'null'); if (v && store.basisLive?.(chatKey, v.at, v.basisDay) !== false && !(keyed.get(c.name)?.at > v.at)) keyed.set(c.name, { ...v, who: c.name, avatar: c.avatar ?? null }); } catch {}
+        const c = contactOwnerCardFirstThenRoster(cast, name, same);
+        if (!c || name !== c.avatar && rows.some(x => x.key === `${prefix}${c.avatar}`)) continue;
+        try { const v = JSON.parse(r.value ?? 'null'), id = c.avatar ?? c.name; if (v && store.basisLive?.(chatKey, v.at, v.basisDay) !== false && !(keyed.get(id)?.at > v.at)) keyed.set(id, { ...v, who: c.name, avatar: c.avatar ?? null }); } catch {}
     }
     contacts.push(...keyed.values());
     let anchors = null, arrivals = [];
@@ -305,7 +318,7 @@ export function playerView(store, records, chatKey) {
     const visible = records.visible(chatKey);
     const byId = new Map(visible.map(r => [r.id, r]));
     const players = [[...messages].reverse().find(m => m.is_user)?.name, ...(store.playerNames?.(chat.story_id, chatKey) ?? [])].filter(Boolean);
-    const known = r => !!r && players.some(name => recordKnownTo(r, name));
+    const known = r => players.some(name => knowsByName(r, name));
     const safeText = r => {
         let text = r.raw_text;
         const target = byId.get(r.ref_id);

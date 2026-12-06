@@ -1,4 +1,5 @@
 import { personWord } from './pronoun.mjs';
+import { knowsByName } from './records.mjs';
 // 旁人眼里两人是什么样（用户 10/9："这个关系只当做当事人视角的观察，影响该角色判断"）：
 // 他只从自己当场看见过的两人互动里得出一个印象——常一起出现、举止亲近、一方很护着另一方、当面拌过嘴、互相打趣——不给任何具体的事。
 // 只看他在场、两人也都在场的那几条（记录的主人是其中一个、另一个也在场、说的是对方）；心里话不算。见过不到两回的不给。
@@ -17,9 +18,8 @@ export function pairImpressions(visible, { viewer, people = [], same = (a, b) =>
     const out = [];
     for (let i = 0; i < here.length; i++) for (let j = i + 1; j < here.length; j++) {
         const [a, b] = [here[i], here[j]];
-        const inAud = (r, n) => same(r.holder_name, n) || (r.audience ?? []).some(x => same(x, n));
         const says = (r, other) => same(r.about, other) || aliases(other).some(n => n && String(r.text ?? '').includes(n));
-        const seen = visible.filter(r => r.job_id != null && r.type !== '心里' && r.type !== '余波' && inAud(r, viewer) && inAud(r, a) && inAud(r, b)
+        const seen = visible.filter(r => r.job_id != null && r.type !== '心里' && r.type !== '余波' && [viewer, a, b].every(n => knowsByName(r, n, same))
             && ((same(r.holder_name, a) && says(r, b)) || (same(r.holder_name, b) && says(r, a))));
         if (seen.length < 2) continue;
         const bits = [seen.length >= 4 ? '常一起出现' : '见过两人一起', ...SIGNS.filter(([, re]) => seen.some(r => re.test(r.text))).map(([w]) => w)];

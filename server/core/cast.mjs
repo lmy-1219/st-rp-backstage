@@ -5,7 +5,7 @@
 //   新面孔   ——没有卡、这一局里新长出来的人（规划者列出来要用的，或者记账里反复出现的）：能牵头、会来联系、有亲疏；前台把他写出来（D-107）
 //   可能登场 ——还没在这个故事里出场的卡；给了"钩子"（什么情况下会找上门）才会被递出去
 //   不用     ——不属于这个故事、或是迭代留下的旧版本
-import { resolveIdentity, activeRoster, inUse } from '../extension/sync.mjs';
+import { resolveIdentity, activeRoster, inUse, isCard } from '../extension/sync.mjs';
 export { resolveIdentity };
 export const ROLES = ['主要', '常联系', '新面孔', '路过', '可能登场', '不用'];
 export const ROLE_WEIGHT = { 主要: 4, 常联系: 3, 新面孔: 2, 可能登场: 1, 路过: 0, 不用: 0 };
@@ -82,6 +82,18 @@ export function mentionedIn(text) {
 // 联系判定认身份用的名册：去掉"不用"的旧版本卡——本局明确选了的（card_choices）除外；新面孔（face:）照留。
 // cardChoices 是 { 名字: 头像 | { avatar } }，由联系判定读取后传入。
 export const identityRoster = (cast, { cardChoices = {} } = {}) => activeRoster(cast, { choices: cardChoices });
+
+// 按卡作键的那几笔（settled、settled_contact，T170 批 5）：键＝前缀:窗:id，id＝卡（avatar），按卡判；没卡（新面孔）照旧是名字。返回 { id, value }，写回由调用方拼字面前缀。
+// 旧档只读兼容：卡键还没写过时读旧的名字键，只认这个名字照主件认到的那张（群内唯一在用，否则名册唯一在用；总规则集第 2 条）；旧读法只这一处。
+export function cardMeta(read, prefix, chat, who, avatar, roster = []) {
+    let members = null; try { members = JSON.parse(chat?.members ?? 'null'); } catch {}
+    const chatKey = chat?.key, live = activeRoster(roster), owner = (members && resolveIdentity(live, { name: who }, { members }).person) || resolveIdentity(live, { name: who }).person;
+    avatar ??= isCard(owner) ? owner.avatar : null;
+    if (avatar && !isCard(live.find(e => e.avatar === avatar))) avatar = null;
+    const own = read(`${prefix}:${chatKey}:${avatar || who}`);
+    if (own != null || !avatar || !who) return { id: avatar || who, value: own };
+    return { id: avatar, value: owner?.avatar === avatar ? read(`${prefix}:${chatKey}:${who}`) : null };
+}
 
 // 按唯一的精确身份找档，不按包含关系或档位猜人。
 export function roleOf(roster, name, { cardChoices = {} } = {}) {

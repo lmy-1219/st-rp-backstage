@@ -1,5 +1,6 @@
 import { personWord } from './pronoun.mjs';
 import { sameName } from './setup.mjs';
+import { knowsByName, knownIn } from './records.mjs';
 import { personOf } from './relations.mjs';
 // 钱：从"钱"型记录算出谁欠谁、谁答应给谁、谁开了价还没成、最近的进出。
 // 纪律（白皮书 §7.1、事实书 skill）：没明说金额不动账；报价不扣款；说定≠付了；欠着的钱还了才减。
@@ -48,7 +49,6 @@ export const STAGES = ['报价', '说定', '付了', '欠着', '还了', '花了
 // 现钱真动了的几种：付了、花了、还了、得了（钱到了收款人手上）；报价、说定、欠着不算
 const CASH = new Set(['付了', '花了', '还了', '得了']);
 
-const knows = (r, name) => r.holder_name === name || (r.audience ?? []).includes(name);
 // 缓存前提：名册和关系表当只读用；内容变了就换新对象，不要原地修改。
 // 资料对象换了就重新判；同一份资料下复用结果，避免反复扫描关系表。
 const SAME_MEMO = new WeakMap(), NO_REL = {}, EMPTY_ROSTER = [];
@@ -125,7 +125,7 @@ export function dedupeCash(rows, identity = {}) {
 // 账本：按时间走一遍。knower 给了就只看他知道的；named 是名册（"外人"按同一方认）。
 export function buildLedger(records, { knower = null, named = [], roster = named, relation = null } = {}) {
     const identity = { roster, relation };
-    const rows = dedupeCash(records.filter(r => r.type === '钱' && r.money && (!knower || knows(r, knower))).sort((a, b) => a.pos - b.pos || a.id - b.id), identity);
+    const rows = dedupeCash(records.filter(r => r.type === '钱' && r.money && (!knower || knowsByName(r, knower))).sort((a, b) => a.pos - b.pos || a.id - b.id), identity);
     const same = (a, b) => sameParty(a, b, named, identity);
     const quotes = [], deals = [], debts = [], moves = [];
     // 报价：同两方之间后面定了、付了、赊了，这价就谈完了，数目不用一样（吓回原价的那三百关不掉一千八的开价）；
@@ -175,7 +175,7 @@ export function balances(records, { start = [], people = [], knower = null, rost
         return out.get(k);
     };
     names.forEach(of);
-    for (const r of dedupeCash(records.filter(r => r.type === '钱' && r.money && CASH.has(r.money.stage) && (!knower || knows(r, knower))).sort((a, b) => a.pos - b.pos || a.id - b.id), identity)) {
+    for (const r of dedupeCash(records.filter(r => r.type === '钱' && r.money && CASH.has(r.money.stage) && (!knower || knowsByName(r, knower))).sort((a, b) => a.pos - b.pos || a.id - b.id), identity)) {
         const m = r.money;
         const a = of(m.from), b = of(m.to);
         if (a && a !== b) { a.out += m.amount; a.moves++; }
@@ -195,7 +195,7 @@ export function balanceLines(records, { name, start = [], currency = '', roster 
     const lines = [];
     for (const s of start ?? []) {
         const mine = samePerson(s.谁, name, identity);
-        if (!mine && !(s.谁知道 ?? []).some(n => samePerson(n, name, identity))) continue;
+        if (!mine && !knownIn(s.谁知道, name, (a, b) => samePerson(a, b, identity))) continue;
         const x = balances(records, { start: [s], knower: name, ...identity })[0];
         if (x?.now == null) continue;
         lines.push(mine ? `· ${name}自己手上大概还有 ${money(x.now, currency)}` : `· 据${name}所知，${x.name}手上大概还有 ${money(x.now, currency)}（${personWord(name)}不在场时的进出不算）`);

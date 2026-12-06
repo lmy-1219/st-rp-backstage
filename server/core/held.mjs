@@ -3,6 +3,7 @@ import { setupKeyFor, progressKeyFor, correctionCount } from './setup-key.mjs';
 import { MENU_EVIDENCE_PROTOCOL, menuEvidenceVersion, menuBoundaryEvidence, citedMenuProof } from './menu-evidence.mjs';
 import { activeRoster } from '../extension/sync.mjs';
 import { messageIn } from '../extension/source-valid.mjs';
+import { knowsByName, knownIn } from './records.mjs';
 // 心里压着的事（用户 10/16，小说转卡那边做开局单时的发现："不止是误会，主要是认知错位和角色性格以及剧情条件的关系，这是剧情节奏和拉扯的来源……
 // 同样的还影响'报喜不报忧'这种事——角色心里有事/遇到了事，什么情况会说，不说的时候是什么表现，说的时候会挑在什么场景/时间"）。
 // 他知道一件事、心里压着一件事（误会、秘密、坏消息、心意、打算），不等于他会说。每件旁边带一个处置：说不说、不说时往哪漏、什么条件才说、挑什么场合。
@@ -233,7 +234,7 @@ export function secretCandidates(store, chatKey, records = null) {
     const leaked = activeLeaks(store, records, chatKey), rows = [];
     for (const x of setup?.前史 ?? []) {
         if (x.过时 || !x.不让谁知道?.length || !x.谁知道?.length) continue;
-        const denied = x.不让谁知道.includes('除知道的人以外') ? people.filter(n => !x.谁知道.includes(n)) : x.不让谁知道.filter(n => people.includes(n) && !x.谁知道.includes(n));
+        const denied = x.不让谁知道.includes('除知道的人以外') ? people.filter(n => !knownIn(x.谁知道, n)) : x.不让谁知道.filter(n => people.includes(n) && !knownIn(x.谁知道, n));
         rows.push({ source: 'setup', 事: x.事, 知道: x.谁知道, 不让: denied });
     }
     const plan = store.lastReadyPlan(chatKey), node = effectivePlanNode(store, chatKey, plan);
@@ -250,7 +251,7 @@ export function recordSecretLeaks(store, { chatKey, candidates, leaks, evidence 
         const match = candidates.find(x => x.事 === row.事 && x.不让.includes(row.谁知道了));
         if (!match || current.concat(accepted).some(x => x.事 === row.事 && x.谁知道了 === row.谁知道了) || /猜|怀疑|可能|推测/.test(row.怎么 ?? '') || flat(row.依据).length < 3) continue;
         // 必须引用实际记下的证据，且这条事实确实到了该人：说话的受众、亲历者或亲自说出的事实。
-        const proof = evidence.find(r => !r.fabricated && !r.guess && ['说', '做', '改变', '了结'].includes(r.type) && !/不知道|不知情|没听见|没看到|未得知|只是猜|怀疑/.test(row.依据) && flat(r.text).includes(flat(row.依据)) && (person(r.holder_name ?? r.holder) === row.谁知道了 || (r.audience ?? []).map(person).includes(row.谁知道了)));
+        const proof = evidence.find(r => !r.fabricated && !r.guess && ['说', '做', '改变', '了结'].includes(r.type) && !/不知道|不知情|没听见|没看到|未得知|只是猜|怀疑/.test(row.依据) && flat(r.text).includes(flat(row.依据)) && knowsByName({ ...r, holder_name: r.holder_name ?? r.holder }, row.谁知道了, (a, b) => person(a) === b));
         if (!proof || !Number.isInteger(proof.id)) continue;
         accepted.push({ 事: row.事, 谁知道了: row.谁知道了, 怎么: str(row.怎么).slice(0, 150), 依据: str(row.依据).slice(0, 300), 谁漏的: proof.type === '说' ? person(proof.holder_name ?? proof.holder) : '', source: match.source, proof: proof.id, at });
     }
@@ -281,5 +282,5 @@ export function heldLines({ name, items = [] }) {
 export function saidSince(x, records, { name, since = -1, same = (a, b) => a === b }) {
     const to = str(x.对谁);
     return records.some(r => r.type === '说' && r.pos > since && same(r.holder_name, name)
-        && (!to || (r.audience ?? []).some(a => same(a, to))) && overlap(x.事, r.text) >= 0.5);
+        && (!to || knownIn(r.audience, to, same)) && overlap(x.事, r.text) >= 0.5);
 }

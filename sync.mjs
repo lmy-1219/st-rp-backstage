@@ -864,10 +864,9 @@ export function readBoardMarks(c, { boardCast, chatKey }, group, fallback, posit
         const m = c.chat[pos];
         if (!m || m.is_system || m.hidden) continue;
         for (const [key, value] of Object.entries(m.extra?.rp_board?.people ?? {})) {
-            const choices = scope.filter(p => p.avatar === key || p.name === key);
-            const inGroup = choices.filter(p => group.members.includes(p.avatar));
-            const saved = c.chatMetadata.rpeCardChoices?.[chatKey]?.[key]?.avatar;
-            const ch = scope.find(p => p.avatar === key) ?? (inGroup.length === 1 ? inGroup[0] : scope.find(p => p.avatar === saved) ?? (choices.length === 1 ? choices[0] : null));
+            // 认人问主件 resolveIdentity（T170）：精确文件、本局选择、群内唯一在用；群外唯一不再认（总规则集第 2 条：找到唯一一个在用的才算）
+            const ch = resolveIdentity(scope, scope.some(p => p.avatar === key) ? { avatar: key } : { name: key },
+                { members: group.members, identityChoices: c.chatMetadata.rpeCardChoices?.[chatKey] ?? {} }).person;
             const status = typeof value === 'object' ? value?.status : value;
             if (!ch || !['在场','远程','不在','外头'].includes(status)) continue;
             const fp = fingerprintMessage(m, speakerOf(m, fallback));
@@ -883,7 +882,7 @@ export function readBoardMarks(c, { boardCast, chatKey }, group, fallback, posit
 export function boardOverlayInput(c, state, group, fallback, { imported = null, firstSnapshot = null } = {}) {
     if (!group || !Array.isArray(group.members) || !c?.chatMetadata || !Array.isArray(c.chat)) return null;
     const journal = c.chatMetadata.rpeBoardApplied ?? {};
-    // 认人照面板标记口径 readBoardMarks（不是 resolveIdentity：群外唯一也认），批 5 知情时统一
+    // 认人照主件 resolveIdentity（readBoardMarks，T170 统一）
     const marks = [...readBoardMarks(c, state, group, fallback).values()]
         .filter(m => !(journal[m.key]?.review && boardRecordMatches(m, journal[m.key])));
     const evidence = marks.some(m => ['在场', '远程'].includes(m.status)) ? imported?.() : null;

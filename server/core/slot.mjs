@@ -1,5 +1,5 @@
 import { measure } from './request-timing.mjs';
-import { partsText, partsSources, recordParts } from './records.mjs';
+import { partsText, partsSources, recordParts, knowsByName, knownIn, knowsSetupRow } from './records.mjs';
 import { personWord, renderPronouns, playerWord, playerContext } from './pronoun.mjs';
 import { registerPromptDefaults, promptText, promptOptionsFor, DEFAULT_TIER, DEFAULT_PACK } from './prompt-slots.mjs';
 // 发言前给当前角色的那一格材料。
@@ -8,7 +8,7 @@ import { registerPromptDefaults, promptText, promptOptionsFor, DEFAULT_TIER, DEF
 // 组装失败或超时退回纯程序那一格，且不钉住（下次再试）。"接线测试"开着时换成一句测试话。
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { selectMaterial, renderPlain, finish, dayIndex, relativeDay, timeSkipIn, expiredTodo, placeRecall, faceRecall, recordKnownTo } from './recall.mjs';
+import { selectMaterial, renderPlain, finish, dayIndex, relativeDay, timeSkipIn, expiredTodo, placeRecall, faceRecall } from './recall.mjs';
 import { isPrivate, visibleTo } from './visibility.mjs';
 import { declarationGroupsOf, memberReaderKind } from './store.mjs';
 import { renderNarrative, narrativeState } from './assemble.mjs';
@@ -30,7 +30,7 @@ import { keepWay, wayOnly } from './fresh.mjs';
 import { factionLedger, factionSlotLines, factionBrief, nameResolver, samePerson } from './factions.mjs';
 import { situationReader, situationNow, dueEchoes, moveLive, situationPrompt, deliverDue, situationSlotLines, situationBrief, repLines } from './situation.mjs';
 import { closeness, roleOf, BOND_DEFAULT, mentionedIn, resolveIdentity, sameIdentity, messageIsPerson } from './cast.mjs';
-import { slotLines, sameName, reserveOpen, toText as setupText, backstoryText, staleBackstory, knowsRow, heldBackstory, activeIntimate, checkIntimate } from './setup.mjs';
+import { slotLines, sameName, reserveOpen, toText as setupText, backstoryText, staleBackstory, heldBackstory, activeIntimate, checkIntimate } from './setup.mjs';
 import { heldLines, activeLeaks, withSecretLeaks, secretLeakLines, effectivePlanNode, nodeContext, nodeProjection, correctionRev } from './held.mjs';
 import { openingLines, bodyRows, OPEN_SCENE } from './opening.mjs';
 // 规划简报里的主角团、还没下文的口子（章程 K1）
@@ -362,7 +362,7 @@ export function bodyGuardFor(store, records, chatKey, { anchor = null, recentUse
     const upto = messages.at(-1)?.pos ?? null;
     const notes = foldState((store.stateNotesOf?.(chatKey) ?? []).filter(n => upto == null || n.pos <= upto), same, { lastPos: upto });
     const who = knower ?? user;   // 没说是谁（镜头）：照玩家知道的
-    const knows = r => same(r.holder_name, who) || (r.audience ?? []).some(a => same(a, who));
+    const knows = r => knowsByName(r, who, same);
     // 他的余波（前几格留下的，挂在那一格的条数上）、回来那一段（挂在离开那一条之后）
     const derived = [];
     if (speaker && knower && !camera && gate.mode === 'open') {
@@ -920,7 +920,7 @@ export function episodeBlock(store, records, chatKey, { name, text = '', hits = 
 const ASK_WINDOW = 150;
 export function askLines(visible, { name, openIds, lastPos = 0, when = () => '' }) {
     const rows = visible.filter(r => r.type === '说' && r.unfinished && openIds.has(r.id) && r.holder_name && r.holder_name !== name
-        && (r.audience ?? []).includes(name) && lastPos - r.pos <= ASK_WINDOW).slice(-2);
+        && knownIn(r.audience, name) && lastPos - r.pos <= ASK_WINDOW).slice(-2);
     return rows.length ? [`${name}还想知道的（别人上回没讲完；有空当可以追问、对一对自己知道的，正说到别的要紧事就先放着）：`, ...rows.map(r => `· ${r.text}（${when(r)}）`)] : [];
 }
 
@@ -956,7 +956,7 @@ const AGREED_MAX = 4;
 export function agreedLines(records, { name, dayOf = () => 0, today = 0, when = relativeDay, closed = new Set() }) {
     // 拼上去的每一句（答、同一句里还说的）单独过"他知不知道"（场记章程第 1 条，试玩 10/10：玩家独自对别人说的话，
     // 被当成他那条要求的"答"拼给了他）——他不知道的就不拼，只给主句
-    const knowsIt = r => !!r && (r.holder_name === name || (r.audience ?? []).includes(name));
+    const knowsIt = r => knowsByName(r, name);
     const known = records.filter(r => r.standing && knowsIt(r))
         .filter(r => !closed.has(r.id))
         .sort((a, b) => b.pos - a.pos).slice(0, AGREED_MAX).sort((a, b) => a.pos - b.pos);
@@ -1072,10 +1072,10 @@ export function cameraKnowledgeLines({ roster, board, visible = [], rel = null, 
         .sort((a, b) => (b.bond ?? BOND_DEFAULT[b.role] ?? 1) - (a.bond ?? BOND_DEFAULT[a.role] ?? 1));
     const entries = [...present.map(e => ({ e, scope: 'present' })), ...remote.map(e => ({ e, scope: 'remote' })), ...mentioned.map(e => ({ e, scope: 'mentioned' }))].slice(0, 8);
     const rows = entries.map(({ e, scope }) => {
-        const source = scope === 'mentioned' ? visible.filter(r => !['心里', '余波'].includes(r.type) && recordKnownTo(r, player, same)) : visible;
+        const source = scope === 'mentioned' ? visible.filter(r => !['心里', '余波'].includes(r.type) && knowsByName(r, player, same)) : visible;
         const picked = faceRecall({ visible: source, name: e.name, same, lastPos, max: scope === 'mentioned' ? 3 : 4 });
         const lines = picked.map(r => {
-            const head = `· ${String(when(r)).slice(0, 30)}：`, tail = recordKnownTo(r, player, same) ? '' : '（玩家不知道）';
+            const head = `· ${String(when(r)).slice(0, 30)}：`, tail = knowsByName(r, player, same) ? '' : '（玩家不知道）';
             return `${head}${String(r.text || r.about || '').replace(/[。．.]+$/, '').slice(0, Math.max(0, 80 - head.length - tail.length))}${tail}`;
         });
         const label = e.群体 ? e.call || e.name : call(e.name) || e.name;
@@ -1111,7 +1111,7 @@ async function memorySlot(store, records, { chatKey, speaker, speakerName, ancho
         const old = visible.filter(r => !guard || guard.keep(r));
         const privateAt = r => messages.some(m => isPrivate(m) && (sameText(m.fp, r.fp) || m.pos === r.pos));
         // 地点兜底只放共同可用的公开记录；私信/心里/余波留在各人的格里。
-        const publicRows = old.filter(r => recordKnownTo(r, player, same) && faces.every(e => recordKnownTo(r, e.name, same))
+        const publicRows = old.filter(r => [player, ...faces.map(e => e.name)].every(n => knowsByName(r, n, same))
             && !['心里', '余波'].includes(r.type) && !privateAt(r));
         const publicEpisodes = episodes.filter(e => player && (e.present ?? []).some(n => same(n, player)) && faces.every(f => (e.present ?? []).some(n => same(n, f.name)))
             && !messages.some(m => isPrivate(m) && m.pos >= e.from_pos && m.pos <= e.to_pos));
@@ -1440,8 +1440,8 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
     const lifeRows = [...(lifeData?.生活现状 ?? []), ...bodyRows(lifeData)].map(asUser);
     if (!camera) {
         const same = (a, b) => sameName(a, b, rosterNames) || (!!rel && !!personOf(rel, a, rosterNames) && personOf(rel, a, rosterNames) === personOf(rel, b, rosterNames));
-        const seed = seedOf(lifeRows, x => knowsRow(x, name, same));
-        const sheet = lifeSheet(fed.filter(r => r.holder_name === name || (r.audience ?? []).includes(name)), { same, names: [...rosterNames, userName].filter(Boolean), seed });
+        const seed = seedOf(lifeRows, x => knowsSetupRow(x, name, same));
+        const sheet = lifeSheet(fed.filter(r => knowsByName(r, name)), { same, names: [...rosterNames, userName].filter(Boolean), seed });
         // 住处取料只认场面表里的结构化镜头地点。
         const scene = board?.camera?.place ?? '';
         // 他是发消息、打电话来的：人不在那处住处，家里的样子不给（试玩 10/6：他在摊子上发短讯，那一格写着"这处住处现在的样子，镜头就在这儿"）
@@ -1457,7 +1457,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
         add(0, homeLines(sheet, { present, scene, same, names: [...rosterNames, userName].filter(Boolean), board }), 'base', 'scene');
         // 在场的人身上一直带着的（没好的旧伤、靠药撑着……）：照玩家知道的（用户 10/9，开局单"人物开场状态"的身体）
         if (userName) {
-            const known = lifeSheet(fed.filter(r => r.holder_name === userName || (r.audience ?? []).includes(userName)), { same, names: [...rosterNames, userName], seed: seedOf(lifeRows, x => knowsRow(x, userName, same)) });
+            const known = lifeSheet(fed.filter(r => knowsByName(r, userName)), { same, names: [...rosterNames, userName], seed: seedOf(lifeRows, x => knowsSetupRow(x, userName, same)) });
             add(0, lifeLines(known, { name: userName, present, same, names: [...rosterNames, userName], only: '身体' }), 'base', 'scene');
         }
     }
@@ -1564,7 +1564,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
             const label = pos => timeTag(seenTimeline.dayOf(pos), { start: seenTimeline.start, today: seenTimeline.today, timeScale: seenTimeline.scale });
             const canonOf = n => personOf(rel, n, rosterNames)?.名 ?? String(n ?? '').trim();
             const meC = canonOf(name);
-            const relRecs = visible.filter(r => r.type === '关系' && r.relation?.with && (r.holder_name === name || (r.audience ?? []).includes(name)));
+            const relRecs = visible.filter(r => r.type === '关系' && r.relation?.with && knowsByName(r, name));
             const snaps = (drama ? store.readyPlans?.(chatKey) ?? [] : []).flatMap(p => { const n = effectivePlanNode(store, chatKey, p); return (n?.关系 ?? []).filter(x => canonOf(x.谁) === meC && x.现在).map(x => ({ pos: p.anchor_pos ?? -1, text: x.现在, from: '规划', with: canonOf(x.对谁) })); });
             // 规划交的"这一段留下的"（第 4 步）：那一步走出来了，带分量；3 是转折，一直留着
             const lefts = (drama ? store.readyPlans?.(chatKey) ?? [] : []).flatMap(p => { const n = effectivePlanNode(store, chatKey, p); return (n?.留下 ?? []).filter(x => canonOf(x.谁) === meC && x.留下的).map(x => ({ pos: (p.anchor_pos ?? 0) - 0.5, text: x.留下的, from: '规划留下', weight: x.分量, with: canonOf(x.对谁) })); });
@@ -1697,13 +1697,15 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
         // 老数据只有 used: true，照旧算用过
         const impAnchor = (anchor ? uptoAnchor(messages, anchor) : messages).at(-1) ?? null;
         const spent = !!imp?.used && (typeof imp.usedAt !== 'object' || !imp.usedAt ? true
-            : sameText(messages[imp.usedAt.pos]?.fp, imp.usedAt.fp) && !!messages[imp.usedAt.pos + 1] && !messages[imp.usedAt.pos + 1].is_user && sameName(messages[imp.usedAt.pos + 1].name, imp.usedBy, rosterNames));
+            : sameText(messages[imp.usedAt.pos]?.fp, imp.usedAt.fp) && !!messages[imp.usedAt.pos + 1] && !messages[imp.usedAt.pos + 1].is_user && (imp.usedByAvatar ? messages[imp.usedAt.pos + 1].speaker === imp.usedByAvatar : sameName(messages[imp.usedAt.pos + 1].name, imp.usedBy, rosterNames)));
         // 兴头挂在那一楼上（旧读法含改稿链：去复读换过字照认），问主件 version
         const alive = imp && !spent && !!imp.at && (store.historyOf?.(chatKey).sees(chatKey, imp.at.pos, imp.at.fp, imp.at.sid) ?? messages.some(m => m.pos === imp.at.pos && sameText(m.fp, imp.at.fp))) && lastPos - imp.at.pos <= IMPULSE_LIFE;
         // 念头和就地的（冒一句、问你、斗嘴、顺手、亲近）只给起头的那个人；来邀、街上的事给哪个开口的都行
         const own = imp && (imp.kind === '念头' || IN_PLACE.has(imp.kind));
         // 发消息、打电话来的人不拿兴头：那是给在这儿的人的（试玩 10/7："往干燥暖和的后座里挤"给了在路口打电话的人，他就自己钻进了车里）
-        const mine = alive && !remote && (own ? sameName(imp.who, name, rosterNames) || imp.who === name : true);
+        // 是不是起头那个人：兴头带了卡就按卡比（T170 批 5，同名两张卡不互拿）；旧的没带卡照名字（旧档只读）
+        const isHim = imp && (imp.avatar && !camera ? imp.avatar === speaker : sameName(imp.who, name, rosterNames) || imp.who === name);
+        const mine = alive && !remote && (own ? isHim : true);
         if (mine) {
             // 念头、就地的是起头那个人的；来邀、街头的事是这地方的（旁白也拿）
             const looseNow = imp.kind === '顺手' && imp.loose?.id && visible.some(r => r.id === imp.loose.id && r.pos >= lastPos - 1);
@@ -1711,7 +1713,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
                 { visible, lastPos, players: [userName, ...(store.playerNames?.(storyId, chatKey) ?? [])].filter(Boolean), names: rosterNames, span: paceFor(store, chatKey).sinkMsgs }) : false;
             const commit = () => {
                 if (planner?.record === false) return;
-                store.setMeta(`impulse:${chatKey}`, JSON.stringify({ ...imp, used: true, usedBy: name, usedAt: impAnchor ? { pos: impAnchor.pos, fp: impAnchor.fp } : null }));
+                store.setMeta(`impulse:${chatKey}`, JSON.stringify({ ...imp, used: true, usedBy: name, usedByAvatar: camera ? null : speaker, usedAt: impAnchor ? { pos: impAnchor.pos, fp: impAnchor.fp } : null }));
                 // 交出去的往事算讲过了：同一件一局只讲一回（D-112）
                 if (imp.kind === '冒一句' && imp.tale?.text) {
                     let told = [];
@@ -1719,7 +1721,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
                     store.setMeta(`told:${progressKeyFor(store, chatKey)}`, JSON.stringify([...told, { who: imp.who, n: imp.tale.n, text: imp.tale.text, at: lastPos, fp: messages.at(-1)?.fp }].slice(-80)));
                 }
             };
-            add(own ? 1 : 2, guard.lines(impulseLines(imp, { userName: userName ?? '玩家', knownWhy: !camera && sameName(imp.who, name, rosterNames) ? imp.knownWhy : '' })), 'now', own ? 'person' : 'scene',
+            add(own ? 1 : 2, guard.lines(impulseLines(imp, { userName: userName ?? '玩家', knownWhy: !camera && isHim ? imp.knownWhy : '' })), 'now', own ? 'person' : 'scene',
                 { kind: 'impulse', carry: !!looseNow, sourceKey: `impulse:${imp.at?.pos}:${imp.who}:${imp.kind}`,
                     rank: [1, recent ? 0 : 1, own ? 1 : 2, 0, 0], commit });
         }
@@ -1830,7 +1832,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
         const upto = anchor ? uptoAnchor(messages, anchor) : messages;
         if (skip && firstAfterSkip(skip, upto)) {
             const same = (a, b) => sameName(a, b, rosterNames);
-            const knows = r => camera || same(r.holder_name, name) || (r.audience ?? []).some(a => same(a, name));
+            const knows = r => camera || knowsByName(r, name, same);
             const settled = visible.filter(r => r.type === '做' && r.pos >= skip.pos && /这段时间：/.test(r.text ?? '') && knows(r));
             const missed = (store.menuOf?.(chatKey) ?? []).filter(m => /^sunk/.test(m.status) && m.settled_pos === skip.pos && m.why === SKIP_MISSED && (camera || m.who === WORLD || same(m.who, name)))
                 .map(m => ({ who: m.who, surface: m.surface, sink: m.sink || ifSunkOf(m) }));
@@ -3273,7 +3275,7 @@ function menuFor(store, chatKey, { records = null, isCarded = () => false, scene
         const r = m.cause?.type === 'record' ? visible.find(x => x.id === m.cause.id)
             : m.cause?.type === 'menu_result' ? menuResultRecord(visible, m.cause.id) : null;
         const knower = camera ? userName : speaker;
-        if (!r || !knower || !(r.holder_name === knower || same(r.holder_name, knower) || (r.audience ?? []).some(x => x === knower || same(x, knower)))) return '';
+        if (!knowsByName(r, knower, (a, b) => a === b || same(a, b))) return '';
         return retime(String(r.text ?? '').slice(0, 120), dayOf?.(r.pos) ?? today, today, menuTs);
     };
     const shownAs = m => warmItem(maskName({ ...dated(m), causeText: causeText(m), early_why: m.early_why && m.who === speaker ? retime(m.early_why, m.pocket_day ?? today, today, menuTs) : '' }, stranger(m.who)));

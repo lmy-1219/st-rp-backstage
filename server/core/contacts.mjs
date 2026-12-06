@@ -7,8 +7,8 @@ import { buildLedger, namedParties } from './money.mjs';
 import { expiredTodo } from './recall.mjs';
 import { roleOf, ROLE_WEIGHT } from './cast.mjs';
 import { isOpenMatter, LEAD, INTENT } from './matters.mjs';
+import { knowsByName, knownIn } from './records.mjs';
 
-const knows = (r, name) => r.holder_name === name || (r.audience ?? []).includes(name);
 const mentions = (r, names) => names.some(n => n && (r.holder_name === n || r.text.includes(n) || r.about === n
     || r.money?.from === n || r.money?.to === n));
 const QUIET = new Set(['路过', '不用']);
@@ -29,11 +29,11 @@ export function absentPeople({ records, messages, present, userName = null, open
         if (here.has(person)) continue;
         const entry = roleOf(roster, person);
         if (entry && QUIET.has(entry.role)) continue;
-        const seen = records.filter(r => knows(r, person));
+        const seen = records.filter(r => knowsByName(r, person));
         const ledger = buildLedger(records, { knower: person, named: namedParties(roster, userName), roster: roster.map(e => e.name) });
         const openMoney = new Set([...ledger.debts, ...ledger.deals, ...ledger.quotes].map(r => r.id));
         // 碰上了、还没下文的事，他和在场的人（玩家）都知道的，也算他那边挂着的事（章程 #2：来联系得有这样的由头）
-        const sharedOpen = r => isOpenMatter(r) && r.matter.kind !== LEAD && r.matter.kind !== INTENT && (r.audience ?? []).some(a => here.has(a));
+        const sharedOpen = r => isOpenMatter(r) && r.matter.kind !== LEAD && r.matter.kind !== INTENT && [...here].some(n => knownIn(r.audience, n));
         const threads = seen.filter(r => sharedOpen(r) || mentions(r, [...here])).filter(r =>
             sharedOpen(r)
             || (r.type === '想法' && openIdeaIds.has(r.id) && r.holder_name === person)
@@ -86,7 +86,7 @@ export function contactLines(pick, { when, lastSeen, knower = null, same = (a, b
         `· ${p}还没在这个故事里出现过。${pick.hook}`,
         `· ${p}这次按已写明的方式${way}来到眼前；${p}只知道自己的经历和确实收到的消息。`,
     ];
-    const known = r => !knower || r?.holder_name && same(r.holder_name, knower) || (r?.audience ?? []).some(n => same(n, knower));
+    const known = r => !knower || knowsByName(r, knower, same);
     const reason = known(pick.reason) ? pick.reason : null;
     if (!reason && !pick.hook) return [];
     return [

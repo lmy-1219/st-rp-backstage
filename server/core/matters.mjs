@@ -9,6 +9,7 @@ import { personWord } from './pronoun.mjs';
 // 局势传到主角这边的消息也算一件（situation.deliverDue 记的时候就标上）。
 import { entryOf, reachedFor, weakPair, WORLD, ifSunkOf, ifTakenOf } from './planner.mjs';
 import { plainOf } from './promises.mjs';
+import { knowsByName } from './records.mjs';
 
 export const MATTER_FRESH_DAYS = 3;   // 只有他知道的，这几天里他每次开口都带着
 const MATTER_MAX = 4, FRESH_MAX = 3, HIT_MAX = 3;
@@ -48,7 +49,6 @@ export const INTENT = '来意';
 export const MISSED = '没人接';
 // 只记给他自己、不因为他提起过就算别人知道的那几种（牵头的、来意、没人接）
 const PRIVATE = new Set([LEAD, INTENT, MISSED]);
-const knows = (r, name, same) => same(r.holder_name, name) || (r.audience ?? []).some(a => same(a, name));
 
 // 进场时那条来由记录（main.arrive 用；挂在他那条回复上，landing.relinkArrivals 跟着挪，删了就没这回事）
 export function intentRecord({ storyId, fp, who, how = '', why, holder = null }) {
@@ -199,7 +199,7 @@ function matterFollowups(r, visible, name, same) {
         return keys.filter(k => words.includes(k)).length >= 2;
     };
     const followups = visible.filter(x => x.id !== r.id && x.pos > r.pos && !x.superseded_by && !x.guess && !x.fabricated
-        && ['说', '做', '改变', '了结'].includes(x.type) && knows(x, name, same) && related(x))
+        && ['说', '做', '改变', '了结'].includes(x.type) && knowsByName(x, name, same) && related(x))
         .sort((a, b) => a.pos - b.pos || a.id - b.id);
     return followups.length <= 3 ? followups : [followups[0], ...followups.slice(-2)];
 }
@@ -210,7 +210,7 @@ export function stageLines({ menu = [], visible = [], name, knower = name, speak
         && entryOf(m) !== '镜头外' && !(m.status === 'shown' && m.settled_by && same(m.settled_by, speaker)))
         // 他自己那份（牵头的、来意）不算场上的：来意是还没说出口的，不当"已经拿出来了"
         .map(m => ({ m, r: visible.find(x => x.matter?.menu === m.id && !PRIVATE.has(x.matter.kind)) }))
-        .filter(({ r }) => r && isOpenMatter(r) && knows(r, knower, same));
+        .filter(({ r }) => r && isOpenMatter(r) && knowsByName(r, knower, same));
     if (!on.length) return { lines: [], menus: new Set() };
     const tidy = t => String(t ?? '').trim().replace(/[。．.]+$/, '');
     return {
@@ -224,8 +224,8 @@ export function stageLines({ menu = [], visible = [], name, knower = name, speak
 // 后来知道的人也算：知道的人说起过它（记账记下的"说"，对得上这件事），当时听着的人就知道了
 // senseOf(id)：按意思（向量）和玩家这句有多近（recall 那一步算的，0～1；没开向量就是 0）——换了说法也认得出在说它
 const knowsItFor = (visible, same) => {
-    const told = r => visible.filter(x => x.pos > r.pos && x.type === '说' && knows(r, x.holder_name, same) && toldOf(r, x.text, [x.holder_name, ...(x.audience ?? []), ...(r.audience ?? []), r.holder_name, r.matter?.who])).flatMap(x => x.audience ?? []);
-    return (r, n) => knows(r, n, same) || (!PRIVATE.has(r.matter?.kind) && told(r).some(a => same(a, n)));
+    const told = r => visible.filter(x => x.pos > r.pos && x.type === '说' && knowsByName(r, x.holder_name, same) && toldOf(r, x.text, [x.holder_name, ...(x.audience ?? []), ...(r.audience ?? []), r.holder_name, r.matter?.who])).flatMap(x => x.audience ?? []);
+    return (r, n) => knowsByName(r, n, same) || (!PRIVATE.has(r.matter?.kind) && told(r).some(a => same(a, n)));
 };
 
 // 他和玩家之间有没有一件"碰上了、还没下文"的事（知道的人里同时有他和玩家）：有就返回最近的一件，没有返回 null。
@@ -234,7 +234,7 @@ export function sharedMatter(visible, { person, userName, same = (a, b) => a ===
     if (!person || !userName) return null;
     const knowsIt = knowsItFor(visible, same);
     // 他得是亲历的（他牵头的、当时在场的），听说的不算（试玩 10/10：玩家把丙的事讲给了甲，门上就挂了甲"可能来联系"）
-    return visible.filter(r => isOpenMatter(r) && !PRIVATE.has(r.matter.kind) && knows(r, person, same) && knowsIt(r, userName)).sort((a, b) => a.pos - b.pos || a.id - b.id).at(-1) ?? null;
+    return visible.filter(r => isOpenMatter(r) && !PRIVATE.has(r.matter.kind) && knowsByName(r, person, same) && knowsIt(r, userName)).sort((a, b) => a.pos - b.pos || a.id - b.id).at(-1) ?? null;
 }
 
 export function mattersFor(visible, { name, same = (a, b) => a === b, dayOf = () => 0, today = 0, talk = '', userName = null, senseOf = () => 0 }) {

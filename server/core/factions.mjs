@@ -8,11 +8,11 @@
 // 谁知道：每条记录的 audience（当时在场的人），加上约定的当事人、出面谈的人、归属说的那个人。
 // 给角色的只用他知道的那些记录；给规划者的全给，并写明谁知道实情。
 import fs from 'node:fs';
+import { knowsByName } from './records.mjs';
 
 export const FACTION_TYPES = ['协议', '归属', '立场'];
 export const DEAL_STAGES = ['谈着', '说定', '在办', '了了', '违约', '破裂'];
 const CLOSED = new Set(['了了', '破裂']);
-const knows = (r, name) => r.holder_name === name || (r.audience ?? []).includes(name);
 const clip = (s, n) => String(s ?? '').trim().slice(0, n);
 // 名字后面带的括号注释（"某某（某公司）"）去掉：同一个人、同一家前后写法对得上。
 export const bareName = s => String(s ?? '').replace(/[（(][^）)]*[）)]/g, '').trim();
@@ -50,7 +50,7 @@ export const dealKey = (parties, title) => `${[...parties].sort().join('↔')}�
 export function factionLedger(records, { view = null, resolve = bareName, dayOf = null } = {}) {
     // 他知道：当时在场；或者他是约定的一方、出面谈的人；归属说的就是他。
     const isHim = n => samePerson(bareName(n), view);
-    const his = r => knows(r, view) || (r.type === '协议' && [...(r.faction.parties ?? []), ...(r.faction.via ?? [])].some(isHim)) || (r.type === '归属' && isHim(r.faction.who));
+    const his = r => knowsByName(r, view) || (r.type === '协议' && [...(r.faction.parties ?? []), ...(r.faction.via ?? [])].some(isHim)) || (r.type === '归属' && isHim(r.faction.who));
     const rs = records.filter(r => FACTION_TYPES.includes(r.type) && r.faction && r.status !== 'rejected' && (!view || his(r))).sort((a, b) => a.pos - b.pos || a.id - b.id);
     const deals = new Map(), allegiances = new Map(), stances = new Map();
     const day = r => (dayOf ? dayOf(r.pos) : null);

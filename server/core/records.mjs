@@ -5,7 +5,7 @@ import { isSelfLabel } from '../extension/sync.mjs';
 import { parseOutput } from './extract.mjs';
 import { sourceRows, presenceOpts, presentIn } from './landing.mjs';
 import { menuMatterNeedsResult } from './menu-evidence.mjs';
-import { recordKnownTo } from './recall.mjs';
+import { setupKeyOfChat } from './setup-key.mjs';
 
 // 记录（证据账）：每条都挂在一条消息（局＋指纹）上，带原文片段、谁的说法、当时谁在场。
 // 一个窗口能看到哪些记录，只看它当前序列里还有没有那条消息——改稿删稿后旧记录自动不可见。
@@ -137,7 +137,8 @@ function canAuthorizeListener(channel, proof, name, legacyReaders) {
 }
 
 // 证据投影与普通记账共用现有身份/在场口径，不另认一套受众。
-export function recordAudienceFor(db, chatKey) {
+// setupKeyOf：store.setupKeyOf 由调用方传进来（不自己查 setup_split）；没给时经 setup-key.mjs 那一处回退。
+export function recordAudienceFor(db, chatKey, setupKeyOf = null) {
     const q = sql => db.prepare(sql);
     const chat = q('select members, anchors, story_id, group_id from chats where key = ?').get(chatKey);
     let members = [], anchors = null, arrivals = [];
@@ -157,7 +158,8 @@ export function recordAudienceFor(db, chatKey) {
     const privateAt = new Map(messages.filter(row => row.vis)
         .map(row => [row.pos, { ...row, extra: { rp_vis: row.vis } }])
         .filter(([, message]) => isPrivate(message)));
-    const cast = privateAt.size ? q('select avatar, name from cast where story_id = ?').all(q('select 1 from meta where key = ?').get(`setup_split:${chatKey}`) ? chatKey : chat.story_id) : [];
+    const setupKey = setupKeyOfChat({ setupKeyOf }, { key: chatKey, story_id: chat.story_id });
+    const cast = privateAt.size ? q('select avatar, name from cast where story_id = ?').all(setupKey) : [];
     const roster = [...new Map([...cast, ...members].map(member => [member.avatar, member])).values()];
     const userName = messages.findLast(m => m.is_user)?.name;
     const legacyListeners = record => {
@@ -187,10 +189,18 @@ export function recordAudienceFor(db, chatKey) {
     };
 }
 
+// 知情主件的名字读法（没有卡身份的读者、旧档）：全系统只这一处。same 由调用方给（各自的认人口径）。
+const eq = (a, b) => a === b;
+export const knownIn = (names, name, same = eq) => !!name && (names ?? []).some(n => same(n, name));
+export const knowsByName = (r, name, same = eq) => !!r && !!name && (same(r.holder_name, name) || knownIn(r.audience, name, same));
+// 开局单那一行（玩家写的话，名字只用来找人，总规则集第 2 条）：他是那人、「谁知道」里有他、或写着所有人
+export const knowsSetupRow = (x, name, same = eq) => !!name && (same(x?.谁, name) || (x?.谁知道 ?? []).includes('所有人') || knownIn(x?.谁知道, name, same));
+
 // record 须是已过现有来源检查的普通账，audience 须是当前投影后的数组。
-export function decideRecordKnowledge(record, reader, { speakerName, names, sourceOf, same, userName, projected, stableNameAt = () => projected }) {
+// presentAt(avatar, pos)：在场主件的读口，由 store.recordKnowledgeFor 传进来；同名多卡时那一楼在场的才算听到（批 5，第 5 条）。没给（系统不管的窗）照旧拿不准。
+export function decideRecordKnowledge(record, reader, { speakerName, names, sourceOf, same, userName, projected, stableNameAt = () => projected, presentAt = null }) {
     if (!Array.isArray(record.audience)) return { allow: false, reason: 'source-pending' };
-    const known = recordKnownTo(record, speakerName, same);
+    const known = knowsByName(record, speakerName, same);
     const legacy = { allow: known, reason: known ? 'legacy-name' : 'denied' };
     const { avatar, kind } = reader;
     if (projected && (!known && record.holder !== avatar || record.job_id == null || record.source_basis)) return legacy;
@@ -213,11 +223,11 @@ export function decideRecordKnowledge(record, reader, { speakerName, names, sour
     if (projected && record.source_unknown) return { allow: false, reason: 'source-pending' };
     if (!known || personal) return { allow: false, reason: 'denied' };
     const labels = record.audience.filter(label => label && same(label, speakerName)).map(label => ({ label, ...names(label) }));
-    const unique = labels.filter(({ status, avatars }) => status === 'unique' && avatars.next().value === avatar);
-    if (!unique.length) {
-        const ambiguous = labels.some(({ status, avatars }) => status === 'multiple' && [...avatars].includes(avatar));
-        return { allow: false, reason: ambiguous ? 'ambiguous-name' : 'identity-pending' };
-    }
+    const shared = labels.filter(({ status, avatars }) => status === 'multiple' && [...avatars].includes(avatar));
+    const here = presentAt && shared.length ? presentAt(avatar, record.pos) : null;
+    if (here === false) return { allow: false, reason: 'absent' };
+    const unique = [...labels.filter(({ status, avatars }) => status === 'unique' && avatars.next().value === avatar), ...(here ? shared : [])];
+    if (!unique.length) return { allow: false, reason: shared.length ? 'ambiguous-name' : 'identity-pending' };
     const stable = unique.filter(({ label }) => stableNameAt?.(record, label));
     if (!stable.length) return { allow: false, reason: 'identity-pending' };
     if (privateSource && !visibleTo({ message: source, viewer, roster: [viewer] })
@@ -228,8 +238,8 @@ export function decideRecordKnowledge(record, reader, { speakerName, names, sour
 
 export function openRecords(db) {
     db.exec(SCHEMA);
-    let sourceLive = null, sourceReader = null;
-    const setSourceLive = (fn, reader = null) => { sourceLive = fn; sourceReader = reader; };
+    let sourceLive = null, sourceReader = null, setupKeyOf = null;
+    const setSourceLive = (fn, reader = null, keyOf = null) => { sourceLive = fn; sourceReader = reader; setupKeyOf = keyOf; };
     const liveSource = (known, chatKey, check) => !sourceLive || !known?.some(k => k?.basis && !(check ? check(k.basis) : sourceLive(chatKey, k.basis)));
     // 读缓存（10/16 提速，和 store.memo 一个道理）：同一连接上写过就清；visible 一轮里被叫几十次
     const changesQ = db.prepare('select total_changes() n'), externalQ = db.prepare('pragma data_version');
@@ -430,7 +440,7 @@ export function openRecords(db) {
         const rows = sourceRows(db, chatKey, { status, type, through: through ?? Infinity, rawBasis }).rows;
         const copies = memo('legacyMenuCopies', chatKey, () => legacyMenuCopies(db, chatKey));
         const out = rows.filter(r => !copies.has(r.id)).map(r => ({ ...r, quotes: JSON.parse(r.quotes), audience: JSON.parse(r.audience), keys: r.keys ? JSON.parse(r.keys) : [], money: r.money ? JSON.parse(r.money) : null, relation: r.relation ? JSON.parse(r.relation) : null, clock: r.clock ? JSON.parse(r.clock) : null, wide: r.wide ? JSON.parse(r.wide) : [], faction: r.faction ? JSON.parse(r.faction) : null, promise: r.promise ? JSON.parse(r.promise) : null, known: r.known ? JSON.parse(r.known) : [], lesson: r.lesson ? JSON.parse(r.lesson) : null, life: r.life ? JSON.parse(r.life) : null, rep: r.rep ? JSON.parse(r.rep) : null, matter: r.matter ? JSON.parse(r.matter) : null })).filter(r => rawBasis || (liveSource(r.known, chatKey, check) && (!r.source_basis || !check || check(r.source_basis))));
-        const audience = memo('recordAudience', chatKey, () => recordAudienceFor(db, chatKey));
+        const audience = memo('recordAudience', chatKey, () => recordAudienceFor(db, chatKey, setupKeyOf));
         for (const r of out) r.audience = audience(r);
         if (status !== 'ok') return out;
         const { closed, answered, superseded, outgoing } = linksOf(chatKey, rawBasis, through);

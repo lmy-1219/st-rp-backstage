@@ -17,6 +17,7 @@ import { LIFE_KINDS } from './life.mjs';
 import { scaleOf, unitOf, partsOf, DAY_PARTS } from './timescale.mjs';
 import { paceCell, paceWords } from './tempo.mjs';
 import { HOLD_KEYS, holdOf, isHeld, secretKeepNote } from './held.mjs';
+import { knownIn } from './records.mjs';
 
 // 主角团（章程 K1）：故事围着转的那几个人（名字，含玩家的角色）→ 规划简报；规划围着他们排（crewOf）
 export const SECTIONS = ['基调', '类别', '主角团', '玩家性别', '档位', '玩法', '开场', '时间', '节奏', '钱', '生活现状', '开场状态', '原则', '前史', '走向', '口径', '主线', '储备线', '亲密线', '意向', '其他'];
@@ -32,8 +33,6 @@ const KIND_WORDS = [
     [/住处|住哪/, '住处'], [/家里/, '家里'], [/衣服|穿着/, '衣服'], [/东西|车|资产|家当|随身/, '东西'], [/钱|现金|存款/, '钱'],
 ];
 export const kindOf = raw => KIND_WORDS.find(([re]) => re.test(String(raw ?? '')))?.[1] ?? null;
-// 他知不知道这一条：是他自己的、"还有谁知道"里有他、或写着所有人
-export const knowsRow = (x, name, same = (a, b) => a === b) => !!name && (same(x?.谁, name) || (x?.谁知道 ?? []).some(k => k === '所有人' || same(k, name)));
 
 export const SETUP_SYSTEM = [
     '用户交来一份开局稿（大纲、开场稿、设定都可能），要交给一个长篇角色扮演的后台。你的活是把它分到下面这些格子里：',
@@ -703,7 +702,7 @@ export function slotLines(data, { name, present = [], talk = '', roster = [], pi
     const tone = data.口径.filter(x => same(x.谁, name) && around(x.对谁));
     if (tone.length) lines.push(`${name}对眼前这些人的称呼和态度（用户定的）：`, ...tone.map(x => `· 对${x.对谁}：${x.怎么}`));
     // 某人记得的版本：知道这个版本的人都给，注明是谁的说法（本人就是"他记得的样子"）。
-    const knows = data.前史.filter(x => !x.过时 && (!x.谁知道.length || x.谁知道.some(p => same(p, name))));
+    const knows = data.前史.filter(x => !x.过时 && (!x.谁知道.length || knownIn(x.谁知道, name, same)));
     const whose = x => {
         if (x.层 !== '某人记得的版本') return '';
         const owners = names(x.谁的版本);
@@ -733,8 +732,8 @@ export function slotLines(data, { name, present = [], talk = '', roster = [], pi
 export function heldBackstory(data, { name, present = [], roster = [] }) {
     if (!data?.前史?.length) return [];
     const same = (a, b) => sameName(a, b, roster);
-    return data.前史.filter(x => !x.过时 && isHeld(x) && x.谁知道.length && x.谁知道.some(p => same(p, name)))
-        .map(x => ({ 事: x.事, 对谁: present.filter(p => !same(p, name) && !x.谁知道.some(k => same(k, p))).join('、'), ...holdOf(x), ...secretCell(x) }));
+    return data.前史.filter(x => !x.过时 && isHeld(x) && knownIn(x.谁知道, name, same))
+        .map(x => ({ 事: x.事, 对谁: present.filter(p => !same(p, name) && !knownIn(x.谁知道, p, same)).join('、'), ...holdOf(x), ...secretCell(x) }));
 }
 
 // ---------- 分格 ----------

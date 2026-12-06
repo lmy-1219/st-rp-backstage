@@ -1,6 +1,6 @@
 import { personWord, renderPronouns, playerWord } from './pronoun.mjs';
 import { driveLines } from './drive.mjs';
-import { TEXT_PARTS, recordParts, materialSources, sliceParts, partsText, partsSources } from './records.mjs';
+import { knowsByName, knownIn, TEXT_PARTS, recordParts, materialSources, sliceParts, partsText, partsSources } from './records.mjs';
 import { registerPromptDefaults, promptText, promptTier } from './prompt-slots.mjs';
 // 规划（白皮书 §5.5、§5.7；N-88：一个主线节点规划一次）：规划者读本局的账，交回一个节点的规划——
 // 局面（生活、工作、人际关系眼下怎样、往后很长一段时间会怎样）＋这个节点的目标（怎样算成、怎样算落空）＋节点里各条线会出的事＋往后的方向。
@@ -14,7 +14,6 @@ import { briefSection, activeIntimate, checkIntimate } from './setup.mjs';
 import { HOLD_KEYS, holdOf, effectivePlanNode, nodeContext, nodeBasis, confirmedFacts, factKnownTo, validNodeRevision, verificationProofLive, correctionRev } from './held.mjs';
 import { briefSection as relationsSection } from './relations.mjs';
 import { repairQuotes } from './extract.mjs';
-import { recordKnownTo } from './recall.mjs';
 import { diceLines } from './dice.mjs';
 import { profileParts } from './profile.mjs';
 import { RETIRES_POCKET, hisReply } from './store.mjs';
@@ -683,7 +682,7 @@ export function commitVerification(store, chatKey, snapshot, result) {
             if (!directAssertion(u, row.value.状态 === '机会已到过' ? heart.开口条件 : heart.事)) return false;
             if (u.fact) return factKnownTo(u.fact, heart.谁) && (row.value.状态 !== '已说出' || !heart.对谁 || factKnownTo(u.fact, heart.对谁));
             const r = u.record;
-            return row.value.状态 !== '已说出' || (r?.type === '说' && r.holder_name === heart.谁 && (!heart.对谁 || r.audience?.includes(heart.对谁)));
+            return row.value.状态 !== '已说出' || (r?.type === '说' && r.holder_name === heart.谁 && (!heart.对谁 || knownIn(r.audience, heart.对谁)));
         })) continue;
         if (!fresh.some(r => JSON.stringify(r) === JSON.stringify(value))) fresh.push(value);
     }
@@ -2107,7 +2106,7 @@ function linkedProjection(first, m, visible, viewer, same, leadId = null, strict
     const rows = visible.filter(r => sources.some(s => (r.id === s.id || r.idea_ref === s.id) && (r.pos == null || s.pos == null || r.pos >= s.pos))
         || ((r.matter?.menu === m.id || (leadId != null && r.matter?.menu === leadId)) && (r.pos == null || r.pos >= firstPos)))
         .sort((a, b) => a.pos - b.pos || a.id - b.id);
-    if (rows.some(r => !recordKnownTo(r, viewer, same))) return null;
+    if (rows.some(r => !knowsByName(r, viewer, same))) return null;
     const parts = rows.map(r => ({ text: String(r.text ?? '').trim(), pos: r.pos }));
     if (parts.some(p => !p.text || p.text.length > 180 || (strictSentence && /[^。！？!?；;]$/.test(p.text) && p.text.length > 120))
         || parts.map(p => p.text).join('；').length > 400) return null;
@@ -2120,7 +2119,7 @@ export function entryProjection(m, { viewer, visible = [], same = (a, b) => a ==
         if (!player) return same(basis.self, viewer) && String(m.errand ?? '').trim()
             ? { text: String(m.errand).trim(), mode: 'self', parts: [{ text: String(m.errand).trim(), day: m.said_day }] } : null;
         const said = visible.filter(r => r.type === '说' && same(r.holder_name, basis.self)
-            && (r.matter?.menu === m.id || (m.cause?.type === 'record' && m.cause.id === r.id)) && recordKnownTo(r, viewer, same)).at(-1);
+            && (r.matter?.menu === m.id || (m.cause?.type === 'record' && m.cause.id === r.id)) && knowsByName(r, viewer, same)).at(-1);
         return said ? linkedProjection(said, m, visible, viewer, same) : null;
     }
     if (!basis) {
@@ -2128,7 +2127,7 @@ export function entryProjection(m, { viewer, visible = [], same = (a, b) => a ==
         const leads = menu.filter(x => x.plan_id === m.plan_id && x.title === m.lead && ['shown', 'used'].includes(x.status));
         if (leads.length !== 1) return null;
         const lead = leads[0];
-        const said = visible.filter(r => r.type === '说' && same(r.holder_name, lead.who) && recordKnownTo(r, viewer, same)
+        const said = visible.filter(r => r.type === '说' && same(r.holder_name, lead.who) && knowsByName(r, viewer, same)
             && (r.matter?.menu === lead.id || (r.pos === lead.settled_pos && String(r.text).trim() === String(lead.surface).trim()))).at(-1);
         return said ? linkedProjection(said, m, visible, viewer, same, lead.id) : null;
     }

@@ -134,7 +134,9 @@ export function admitImpulse(v, { present = [], offstage = [], userName = '玩�
     const me = v.kind === '邀约' ? known(offstage, v.who) : v.kind === '念头' || inPlace ? known(present, v.who) : null;
     if ((v.kind === '念头' || v.kind === '邀约' || inPlace) && !me) return null;
     const since = x => pos - (x.at?.pos ?? -Infinity);
-    if (me && recent.some(x => x.who === me.name && since(x) < (inPlace ? inPlaceGap : personGap))) return null;
+    // 刚冒过的是不是他：两边都有卡按卡比（T170 批 5，同名两张卡各算各的）；旧的没存卡照名字（旧档只读）
+    const his = x => me && (x.avatar && me.avatar ? x.avatar === me.avatar : x.who === me.name);
+    if (me && recent.some(x => his(x) && since(x) < (inPlace ? inPlaceGap : personGap))) return null;
     let to = null;
     if (v.kind === '斗嘴' || v.kind === '亲近') {
         to = !v.to || v.to === userName || v.to === '玩家' ? userName : known(present, v.to)?.name ?? null;
@@ -145,7 +147,7 @@ export function admitImpulse(v, { present = [], offstage = [], userName = '玩�
     if (v.kind === '邀约' && !route) return null;
     if (v.kind === '亲近') {
         if (to === userName && ['点头之交', '陌生'].includes(me.level)) return null;
-        if (recent.some(x => x.kind === '亲近' && x.who === me.name && x.to === to && since(x) < closeGap)) return null;
+        if (recent.some(x => x.kind === '亲近' && his(x) && x.to === to && since(x) < closeGap)) return null;
     }
     let tale = null;
     if (v.kind === '冒一句' && v.tale) {

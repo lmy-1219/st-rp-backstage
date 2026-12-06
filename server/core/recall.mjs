@@ -6,7 +6,7 @@ import { personWord, renderPronouns } from './pronoun.mjs';
 // repeatedPhrases 留着备用，不再放进格子（否定式提醒对前台无效）。
 
 import { elapsedUnits, relativeUnit, scaleOf, DAY, timeEvidence, FORWARD } from './timescale.mjs';
-import { similar } from './records.mjs';
+import { similar, knowsByName } from './records.mjs';
 import { uniqueSentences } from './mood.mjs';
 
 const RECENT_WINDOW = 30;      // 最近这么多条消息里的事前台自己看得见，不再重复
@@ -262,7 +262,6 @@ function overlapRatio(a, b) {
     return shared / Math.min(ga.size, gb.size);
 }
 
-const knows = (r, name) => r.holder_name === name || (r.audience ?? []).includes(name);
 const quote = r => r.quotes.length ? `（原话：「${r.quotes[0]}」）` : '';
 const involves = (r, names) => names.some(n => n && ((r.about ?? '').includes(n) || r.text.includes(n) || r.holder_name === n));
 
@@ -464,7 +463,7 @@ export function selectMaterial({ name, present = [], messages, records: given, o
     const today = toDay(lastPos + 0.5);   // 最后一条之后刚离开过（离开记在那条之后半格）：回来先开口的这一轮，今天已经是离开之后
     // tag(第几格, 今天)：场记里说"哪天"的同一种写法（timeline.timeTag）；没给照旧说离今天多远
     const when = r => (tag ? tag(toDay(r.pos), today) : relativeDay(today - toDay(r.pos), timeScale));
-    const mine = records.filter(r => knows(r, name) || r.holder === avatar && knowsRecord?.(r));
+    const mine = records.filter(r => knowsByName(r, name) || r.holder === avatar && knowsRecord?.(r));
     // 最近几条里记的不当"旧事"想（聊天里看得见）；后台替他补记的（镜头外自己碰上的、这段时间干了什么、听说的）不在正文里，最近的也算
     // （试玩 10/7：中介那件交给他、他那条没提，下一条被问起时它还在"最近"里，就没想起来）
     // 最近的也只算他看得见的：那一楼他在不在问主件（sawAt，T166 第 3 组，口径 B：没区间的只认开场开口、单聊那位，空段＝没进过场），没在场（刚进场前、远程）的那部分他看不见，哪怕在最近几条里也算旧事（章程 #9）。
@@ -734,13 +733,12 @@ export function assembleSlot(args) {
 // 旁白演的那个手艺人一直没提订的那件东西用的什么料，写成了普通的——下单那天说的料子、价钱、定金都在账上，只是按"最近四条"挑，挑到的全是这两天催尺寸的话）
 const FACE_MAX = 8;
 const recallWeight = (r, own) => 1 + (r.money || r.type === '钱' ? 3 : 0) + (r.promise || r.todo ? 2 : 0) + (r.type === '了结' ? 2 : 0) + (own && ['说', '做'].includes(r.type) ? 1 : 0);
-export const recordKnownTo = (r, name, same = (a, b) => a === b) => !!name && (same(r.holder_name, name) || (r.audience ?? []).some(n => same(n, name)));
 
 // 旁白演到这个人时，只从他知道的旧账里挑；心里和余波不借旁听扩大到别人。
 export function faceRecall({ visible = [], name, same = (a, b) => a === b, lastPos = Infinity, max = 4 } = {}) {
     const own = r => !!r.holder_name && same(r.holder_name, name);
     const candidates = visible.filter(r => (Number(r.pos) || 0) < lastPos - RECENT_WINDOW && r.type !== '时间'
-        && recordKnownTo(r, name, same) && (!['心里', '余波'].includes(r.type) || own(r)));
+        && knowsByName(r, name, same) && (!['心里', '余波'].includes(r.type) || own(r)));
     const picked = [];
     for (const r of candidates.sort((a, b) => recallWeight(b, own(b)) - recallWeight(a, own(a)) || (Number(b.pos) || 0) - (Number(a.pos) || 0))) {
         if (picked.length >= Math.min(4, max)) break;
