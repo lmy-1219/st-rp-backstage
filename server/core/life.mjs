@@ -40,6 +40,20 @@ const clean = t => String(t ?? '').trim().replace(/[。．.；;]+$/, '');
 const alike = (a, b) => { const x = clean(a), y = clean(b); return !!x && !!y && (x === y || x.includes(y) || y.includes(x) || (Math.min(x.length, y.length) >= 4 && similar(x, y) >= 0.6)); };
 // 住处的名字去掉"某某的"再比（"乙的城东公寓"和"城东公寓"是一处）
 const homeCore = (t, names = []) => { let s = clean(t); for (const n of names) if (n) s = s.split(`${n}的`).join('').split(n).join(''); return s.replace(/^的/, '') || clean(t); };
+// 镜头地点和住处名写法不同时，是不是同一处：只放宽明确的修饰——逗号、括号后的描述、"某某的"、"的"、类型前的"单身"这类、多出来的所属楼名
+// （"地点乙大厦H10公寓"和"H10的单身公寓，约50平米"是一处）；类型词得一样、剩下的标识得一样，同一栋楼里的另一间（H12）、只剩类型词的都不算
+const HOME_TYPE = /(公寓|宿舍|单间|套房|房间|住处|小屋|别墅)$/, TYPE_MOD = /(单身|单人|双人|合租|出租)$/, BUILDING = /(大厦|大楼|楼|小区|花园|苑)$/;
+const homeParts = (t, names) => {
+    const s = homeCore(String(t ?? '').split(/[，,；;（(]/)[0], names).replace(/的/g, ''), type = HOME_TYPE.exec(s)?.[1];
+    const id = type ? s.slice(0, -type.length).replace(TYPE_MOD, '') : '';
+    return id ? { type, id } : null;
+};
+const sameHome = (a, b, names = []) => {
+    const x = homeParts(a, names), y = homeParts(b, names);
+    if (!x || !y || x.type !== y.type) return false;
+    const [s, l] = x.id.length <= y.id.length ? [x.id, y.id] : [y.id, x.id];
+    return s === l || (l.endsWith(s) && BUILDING.test(l.slice(0, -s.length)));
+};
 
 // "坏掉的供暖""没有厨房""旧的沙发"这类写着状况的：新来的那件说的是同一样东西（末两个字对得上、或写在里面），就换掉它
 const STATE_WORD = /^(坏掉的|坏了的|坏的|没有|旧的|破的?)/;
@@ -119,7 +133,7 @@ const OUT_OF_ROOM = /驾驶座|副驾|后座|车里|车上|车内|电梯|货梯|
 export function homeHere(sheet, { scene = '', present = [], same = (a, b) => a === b, names = [], board = null } = {}) {
     if (board?.camera?.place) {
         const p = board.camera.place;
-        const hit = sheet.homes.filter(h => (h.items.length || h.gone.length) && alike(homeCore(h.core, names), p));
+        const hit = sheet.homes.filter(h => (h.items.length || h.gone.length) && (alike(homeCore(h.core, names), p) || sameHome(h.name, p, names)));
         // 场面表认出镜头在别处（主街、店里），就不再按字面猜在不在家里（试玩 10/7：两人在主街上，场记写着"镜头就在 H10 这处住处"）
         const loose = h => { const c = clean(homeCore(h.core, names)), q = clean(p); return c !== q && c.includes(q); };
         return hit.filter(h => !loose(h) || !OUT_OF_ROOM.test(scene) || AT_HOME.test(scene));
