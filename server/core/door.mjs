@@ -6,7 +6,7 @@ import { wayOf, partsBetween } from './arrival.mjs';
 import { confirmedContacts } from './contact-verdict.mjs';
 import { boardFor } from './board.mjs';
 import { pendingFor } from './pending.mjs';
-import { entryOf, awaitingExtract, afterBlocked } from './planner.mjs';
+import { entryOf, awaitingExtract, afterBlocked, supplyVerdict } from './planner.mjs';
 import { sameName } from './setup.mjs';
 import { normalizeRelations, personOf, leaderOf } from './relations.mjs';
 import { absentPeople, pickContact } from './contacts.mjs';
@@ -167,8 +167,13 @@ export function doorAt(input = {}) {
         // 他牵头、已经拿出来了、后半截还等他自己说的（status shown）也在门上：别人不替他交后半截（slot.menuFor）
         // 拿出来那条以后他自己进了场（landing.enteredSince）：这件门上不再挂——他来过了，后半截他在场时自己说（slot.menuFor 照旧给他）
         const pocketAt = m => (m.status === 'shown' ? m.settled_pos ?? m.pocket_pos : m.pocket_pos);
-        const pockets = (memory ? [] : menu).filter(m => ownIdentity(m) && !m.exhausted && (m.status === 'pocket' || m.status === 'shown') && (m.status === 'shown' || !afterBlocked(m, menu, x => x.status, { visible: input.visible, messages })) && (entryOf(m) === '找上门' || ['消息', '电话'].includes(m.entry))
-            && !enteredSince(pocketAt(m), { who, avatar: card.avatar, messages, anchors: input.anchors ?? null, arrivals: input.arrivalHistory ?? input.arrivals ?? [], knockLive: input.knockLive, confirmFloor: input.confirmFloor ?? null }));
+        // 口袋件挂不挂在门上：各条照原样拆成具名判断，仍按原顺序短路求值
+        const notVetoed = m => m.status === 'shown' || supplyVerdict(m).state !== '否决';
+        const inPocket = m => m.status === 'pocket' || m.status === 'shown';
+        const notBlocked = m => m.status === 'shown' || !afterBlocked(m, menu, x => x.status, { visible: input.visible, messages });
+        const comesToDoor = m => entryOf(m) === '找上门' || ['消息', '电话'].includes(m.entry);
+        const notEnteredYet = m => !enteredSince(pocketAt(m), { who, avatar: card.avatar, messages, anchors: input.anchors ?? null, arrivals: input.arrivalHistory ?? input.arrivals ?? [], knockLive: input.knockLive, confirmFloor: input.confirmFloor ?? null });
+        const pockets = (memory ? [] : menu).filter(m => ownIdentity(m) && notVetoed(m) && inPocket(m) && notBlocked(m) && comesToDoor(m) && notEnteredYet(m));
         const reached = !memory && reach && ownIdentity({...reach,who:reach.person ?? reach.who});
         let playerRequest = (input.playerRequests ?? []).find(r => ownIdentity(r));
         const called = playerRequest ? playerRequest.way === '电话' ? '打来电话' : playerRequest.way === '上门' ? '叫他过来' : '发来消息'
@@ -319,7 +324,8 @@ export function doorFor(store, records, chatKey, { present = [], recentUser = ''
     const sameWho = (a, b) => sameName(a, b, names) || (!!rel && !!personOf(rel, a, names) && personOf(rel, a, names) === personOf(rel, b, names));
     const isDone = typeof records?.isDone === 'function' ? fp => records.isDone(chat.story_id, fp) : null;
     const visible = records.visible(chatKey).filter(r => r.pos <= messages.at(-1)?.pos);
-    // 核验耗尽的口袋件（T140b 第三项）：由调用方传入同一份派生资格，门上不再把它当候选；只做标记、不滤出目录（后件依赖照旧按全目录判）
+    // 核验耗尽的口袋件（T140b 第三项）：由调用方传入同一份派生资格，只做标记（exhausted）。T173 1b 起谁有资格上门只问 supplyVerdict：
+    // 耗尽算未知、按可供，照样挂在门上；什么时候叩门仍由 knock 那套判。只做标记、不滤出目录（后件依赖照旧按全目录判）
     const out = exhausted ?? supplyEligibility(store, records, chatKey, planner);
     const menu = awaitingPockets(earlyLeads(store, store.menuOf?.(chatKey) ?? [], timeline, { visible, messages }), { messages, isDone, record: planner?.record !== false, same: sameWho })
         .map(m => out(m) ? { ...m, exhausted: true } : m);

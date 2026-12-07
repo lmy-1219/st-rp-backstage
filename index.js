@@ -481,6 +481,17 @@ export function glanceHtml(glance) {
 }
 
 // 后台给的一句不剧透的提示（比如剧情转向、重新规划了）：蓝色轻提示，每条只提示一次（记在本机，刷新页面也不重复）。
+// 规划那一栏的一行（T173）：生效那一份写了几件、收下几件、没收的按原因各几件；数据是后台 planning.funnel
+export function planFunnelLine(f, esc) {
+    if (!f) return '';
+    const dropped = (f.reasons ?? []).reduce((n, [, c]) => n + c, 0);
+    const parts = [`第 ${esc(String(f.planNumber ?? '？'))} 份：写了 ${f.written} 件，收下 ${f.kept} 件`];
+    if (dropped) parts[0] += `，没收 ${dropped} 件（${f.reasons.map(([why, c]) => `${esc(why)} ${c} 件`).join('、')}）`;
+    if (f.warnings) parts.push(`规整记了 ${f.warnings} 笔`);
+    if (f.handover) parts.push(`新规划接手、未作答的旧件 ${f.handover} 件`);
+    if (f.vetoed) parts.push(`核验否决 ${f.vetoed} 件`);
+    return `<p data-role="plan-funnel">${parts.join('；')}</p>`;
+}
 export function planAttemptsHtml(planning, esc) {
     const entries = { auto: '自动', button: '按钮', supplement: '补规划', handoff: '外援交回', repair: '修格式' };
     const sources = { auto: '自动触发', 'auto-retry': '外援自动重试', 'behind-reroll': '幕后：重新规划', 'pending-reroll': '待处理：重新规划', 'next-node': '要下一个节点的规划', 'panel-repair': '修格式按钮', 'handoff-retry': '外援：再试一次', handoff: '外援交回', button: '旧按钮记录（来源未细分）', repair: '修格式', supplement: '补规划' };
@@ -492,7 +503,7 @@ export function planAttemptsHtml(planning, esc) {
         return '<div><small>请求 ' + (i + 1) + ' · 发出 ' + esc(new Date(r.sentAt).toISOString()) + '<br>响应头 ' + seconds(r.headersAt) + ' · 首数据 ' + seconds(r.firstDataAt) + ' · 首字 ' + seconds(r.firstTextAt) + '<br>末数据 ' + seconds(r.lastDataAt) + ' · ' + (r.endReason === 'error' ? '断在 ' : '结束 ') + (r.endedAt === null ? '进行中' : seconds(r.endedAt)) + ' · 原因 ' + esc([r.errorCode ?? why[r.endReason] ?? '进行中', r.httpStatus ? 'HTTP ' + r.httpStatus : '', r.finishReason].filter(Boolean).join(' / ')) + ' · 收到 ' + (Number(r.receivedBytes) || 0) + ' 字节</small></div>';
     }).join('') || '旧记录无时间点';
     const rows = (planning?.attempts ?? []).map(a => `<tr><td>${esc(a.attemptId)}<br>规划 ${esc(String(a.planId))}</td><td>${esc(sources[a.source] ?? entries[a.entry] ?? a.entry)}</td><td>${esc(a.model ?? '未知')}<br>思考${a.thinks ? '开' : '关'}</td><td>${a.briefChars} / ${a.outputChars}</td><td>${(a.ms / 1000).toFixed(1)} 秒</td><td>${esc(a.stage)}<br>${esc(a.actionSource === 'panel-abandon' ? a.status + '（放弃按钮已放弃）' : a.status)}</td><td>${esc(a.finishReason ?? '未知')}</td><td>${esc(failures[a.failure] ?? a.failure ?? '无')}</td><td>${a.internalRetries}</td><td>${timings(a)}</td><td>${esc(kinds[a.partialKind] ?? '')}${a.hasPartial ? `<button type="button" class="menu_button" data-plan-partial="${esc(a.attemptId)}" title="只读查看已保存半截，建议规划失败时查。">看半截全文</button>` : ''}${a.repaired ? ' · 自动修过格式' : ''}</td></tr>`).join('');
-    return `<h3>最近 20 次规划尝试</h3><p><small>每行是一次逻辑尝试，内部重发另计次数；正文只在本机数据库里；有半截的可以点开看。</small></p><table><thead><tr><th>尝试 / 规划</th><th>入口</th><th>型号 / 思考</th><th>简报 / 输出字数</th><th>耗时</th><th>阶段 / 状态</th><th>结束原因</th><th>失败类别</th><th>内部重发</th><th>请求时间线</th><th>半截与格式</th></tr></thead><tbody>${rows || '<tr><td colspan="11">还没有记录</td></tr>'}</tbody></table>`;
+    return `<h3>最近 20 次规划尝试</h3>${(planning?.funnelHtml ?? '')}<p><small>每行是一次逻辑尝试，内部重发另计次数；正文只在本机数据库里；有半截的可以点开看。</small></p><table><thead><tr><th>尝试 / 规划</th><th>入口</th><th>型号 / 思考</th><th>简报 / 输出字数</th><th>耗时</th><th>阶段 / 状态</th><th>结束原因</th><th>失败类别</th><th>内部重发</th><th>请求时间线</th><th>半截与格式</th></tr></thead><tbody>${rows || '<tr><td colspan="11">还没有记录</td></tr>'}</tbody></table>`;
 }
 export function planStatusText(ps, planning) {
     if (!ps) return '';
@@ -3722,7 +3733,7 @@ function mountPanel() {
             if (action === 'plan-attempts') {
                 const chatKey = state.chatKey, result = await api('status', { chatKey });
                 if (state.chatKey !== chatKey) return;
-                await ctx().callGenericPopup(planAttemptsHtml(result.planning, escapeHtml), ctx().POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true, onOpen: popup => {
+                await ctx().callGenericPopup(planAttemptsHtml({ ...result.planning, funnelHtml: planFunnelLine(result.planning?.funnel, escapeHtml) }, escapeHtml), ctx().POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true, onOpen: popup => {
                     popup.dlg.addEventListener('click', async event => {
                         const attemptId = event.target.closest('[data-plan-partial]')?.dataset.planPartial;
                         if (!attemptId) return;

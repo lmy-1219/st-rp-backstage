@@ -16,6 +16,7 @@ import { freshChain, freshAncestorIn, legacySame, sourceView, sameText, sameSour
 import { sameIdentity, cardMeta } from './cast.mjs';
 import { activeRoster } from '../extension/sync.mjs';
 import { META } from './state-registry.mjs';
+import { isVerifyVeto } from './planner.mjs';
 
 // 按函数对象登记，不导出；只有正式绑定和统一派生 API 能创建合法的来源读口。
 const KNOCK_READERS = new WeakSet();
@@ -41,6 +42,14 @@ const registerReader = reader => { KNOCK_READERS.add(reader); return reader; };
 export const RETIRES_POCKET = new Set(['turn', 'broken', 'shift']);
 // 菜单日志里的"留下"（章程 H3）：新规划的规划者答了留的旧件——不改它在哪一步，只让它换了规划也接着排、接着在口袋里（menuOf）
 export const KEPT = 'kept';
+// 菜单日志里的"新规划接手"（T173）：新规划生效时，旧规划里还排着、规划者没答留／撤／换就看不见了的件，逐件记一步，只留痕——
+// 菜单回放不认这一步（件的去留照旧由 menuOf 的 included 管，2c 再改）
+export const HANDOVER = 'handover';
+export const HANDOVER_WHY = '新规划接手，未作答';
+// 核验否决（T173 1b）：核验收下「前提没了／演过了／办完了」时记一步，why 写是哪一类。和 handover 一样只留痕：
+// 去留照旧由 menuOf 读核验时现算（来源删了、依据变了又核成还成立，件照样回来），菜单回放和 updateMenu 查最近一步都不认它
+export const VETO = 'veto';
+export const TRACE_ONLY = `'${HANDOVER}', '${VETO}'`;
 const PLAN_SOURCES = new Set(['auto','auto-retry','behind-reroll','pending-reroll','next-node','panel-repair','panel-abandon','handoff-retry','handoff','supplement','button','repair']);
 const safePlanSource = value => PLAN_SOURCES.has(value) ? value : null;
 // 请求诊断只收时间、长度与固定原因；任何正文、地址或错误原文都不进这格。
@@ -1798,7 +1807,37 @@ export function openStore(file) {
         const message = [failure && `规划没成功（${labels[failure] ?? '连接断了'}）；${external && autoRetry ? '后台会再试' : '可以点“再试一次”或交外援'}`, external && '规划交给外援了', running && (plan?.reason === 'reroll' ? '正在重新规划' : '正在规划'), timingHint].filter(Boolean).join('。');
         const summary = running ? '在规划……' : pending ? `${activeText}；${persona ? '等你确认人设' : external ? '新的一份没成功，交给外援了' : failure ? '新的一份没成功' : '新的一份暂未开始，等待处理'}` : activeText;
         const repair = !running && planRepairCandidate(chatKey);
-        return { planId: plan?.id ?? null, planNumber: planNumber(plan?.id, chatKey), readyId: ready?.id ?? null, readyNumber, reason: plan?.reason ?? null, pending, canAbandon: !!pending && !running, running: !!running, external, failure, autoRetry, summary, timingHint, message, repairAvailable: !!repair, repairReason: repair?.reason ?? null, attempts };
+        return { planId: plan?.id ?? null, planNumber: planNumber(plan?.id, chatKey), readyId: ready?.id ?? null, readyNumber, reason: plan?.reason ?? null, pending, canAbandon: !!pending && !running, running: !!running, external, failure, autoRetry, summary, timingHint, message, repairAvailable: !!repair, repairReason: repair?.reason ?? null, attempts, funnel: planFunnel(chatKey, ready, readyNumber) };
+    }
+    // 面板调试规划栏那一行（T173）：生效那一份写了几件、收下几件、没收的按原因各几件、规整记了几笔、接手时没作答的旧件几件。
+    // 只读现成的 plan_dropped／plan_warnings／plan_chain_dropped 事件和 menu、menu_log，不新建表；没有 written 的旧规划不出这一行
+    function planFunnel(chatKey, plan, number) {
+        if (!plan) return null;
+        const rows = q("select kind, detail from events where chat_key = ? and kind in ('plan_dropped', 'plan_warnings', 'plan_chain_dropped') order by id").all(chatKey)
+            .map(r => ({ kind: r.kind, d: fromJson(r.detail) })).filter(r => r.d?.plan === plan.id);
+        const written = rows.map(r => r.d.written).find(Number.isSafeInteger);
+        if (written == null) return null;
+        const kind = reason => {
+            const s = String(reason ?? '');
+            if (/^前提为空/.test(s)) return '前提为空';
+            if (/同一拍子/.test(s)) return '和旧件同一拍子';
+            if (/留的旧件已有/.test(s)) return '留的旧件已有';
+            const field = s.match(/^(缺键|空值非法|类型非法|不认识的值|到现场缺内容)：[^；]*/);
+            if (field) return field[0];
+            return s.replace(/^「[^」]*」/, '').split(/[：（；]/)[0].trim() || '其他';
+        };
+        const reasons = new Map();
+        const add = r => reasons.set(kind(r), (reasons.get(kind(r)) ?? 0) + 1);
+        for (const { kind: k, d } of rows) {
+            if (k === 'plan_dropped') (Array.isArray(d.notKept) ? d.notKept : Array.isArray(d.items) && d.written == null ? d.items : []).forEach(add);
+            if (k === 'plan_chain_dropped') add(`前件链不成立：${d.reason ?? ''}`);
+        }
+        const warnings = rows.filter(r => r.kind === 'plan_warnings').reduce((n, r) => n + (Array.isArray(r.d.warnings) ? r.d.warnings.filter(w => /原写|入戏依据无效/.test(String(w))).length : 0), 0);
+        const kept = q('select count(*) n from menu where plan_id = ? and anchor_pos is null').get(plan.id).n;
+        const handover = q('select count(*) n from menu_log where chat_key = ? and status = ? and by_plan = ?').get(chatKey, HANDOVER, plan.id).n;
+        // 核验否决（1b）：这一份的件里，眼下读出来是否决的有几件（读时现算，和菜单一致；veto 步只是留痕，删楼后可能不准，不拿它数）
+        const vetoed = menuOf(chatKey, { all: true }).filter(m => m.plan_id === plan.id && isVerifyVeto(m.verification?.state)).length;
+        return { planId: plan.id, planNumber: number, written, kept, reasons: [...reasons], warnings, handover, vetoed };
     }
     function intimateEvents(table, chatKey) {
         const h = historyOf(chatKey), plans = new Set(readyPlans(chatKey).map(p => p.id));
@@ -1860,15 +1899,19 @@ export function openStore(file) {
     // 交回的菜单落账。旧菜单里还没放出来的由新菜单接手（见 menuOf），口袋里那一样留着。
     // crew、romance、gaps（章程 K1）：规划交回的"主角团""感情线""口子"，存进 node（node.主角团、node.感情线、node.口子；没写的不加这一格）
     // keyPeople（用户 10/12，M 数据约定第 2 条）：规划交回的"要紧的人"（主角团以外有自己打算的，带心思），存进 node.要紧的人；没写的不加这一格
-    function submitPlanCore(id, { goal, node: planNode = null, items: offeredItems, bringNext, raw, dropped = [], olds = [], warnings = [], crew = [], keyPeople = [], romance = '', gaps = [], intimateProgress = [] }, rerollOf = null) {
+    function submitPlanCore(id, args, rerollOf = null) {
+        const { goal, node: planNode = null, items: offeredItems, bringNext, raw, dropped = [], olds = [], warnings = [], crew = [], keyPeople = [], romance = '', gaps = [], intimateProgress = [] } = args;
         const node = planNode ? identifyNode({ ...planNode, ...(crew?.length ? { 主角团: crew } : {}), ...(keyPeople?.length ? { 要紧的人: keyPeople } : {}), ...(romance ? { 感情线: romance } : {}), ...(gaps?.length ? { 口子: gaps } : {}) }, id) : null;
         const plan = planById(id);
         if (!plan) throw new Error('no_such_plan');
         if (plan.status !== 'requested' || !stillWanted(plan)) throw Object.assign(new Error('plan_withdrawn'), { status: 409 });
         // 规划者交回来、没过核对的那几件（缺六格、写到用不上的人……）：记一句，排查时看得见退了哪件、缺什么
-        if (dropped?.length) log(plan.chat_key, 'plan_dropped', { plan: id, items: dropped.map(d => d.reason ?? String(d)).slice(0, 48) });
-        // 只提醒、不退件的（头一格太密……，章程 H5）
-        if (warnings?.length) log(plan.chat_key, 'plan_warnings', { plan: id, warnings: warnings.slice(0, 12) });
+        // written：这一份写了几件；notKept：真没收下的那几件的原因（面板那一行按它分类，T173）；超过 48 条照截，total 记实数
+        const written = Number.isSafeInteger(args.written) ? { written: args.written } : {};
+        const notKept = dropped.filter(d => d?.item && !d.kept).map(d => d.reason ?? String(d));
+        if (dropped?.length) log(plan.chat_key, 'plan_dropped', { plan: id, items: dropped.map(d => d.reason ?? String(d)).slice(0, 48), ...(dropped.length > 48 ? { total: dropped.length } : {}), ...written, notKept: notKept.slice(0, 48) });
+        // 只提醒、不退件的（头一格太密……，章程 H5）；格式规整的每一笔也记在这里（T173）
+        if (warnings?.length) log(plan.chat_key, 'plan_warnings', { plan: id, warnings: warnings.slice(0, 48), ...(warnings.length > 48 ? { total: warnings.length } : {}), ...written });
         const nameOf = x => String(x ?? '').trim();
         // 题带了人名前缀（"某人「题」"）的，拿「」里那几个字对
         const bare = x => { const s = nameOf(x); return s.match(/「([^」]+)」/)?.[1].trim() || s; };
@@ -1951,6 +1994,13 @@ export function openStore(file) {
             for (const old of rerolled) updateMenu(plan.chat_key, old.id, { status: 'void', by: '规划', byPlan: id, why: '被重新规划替换', at: { pos: plan.anchor_pos, fp: plan.anchor_fp } });
             setMeta(`plan_revision:${plan.chat_key}`, String(Number(getMeta(`plan_revision:${plan.chat_key}`) ?? 0) + 1));
         }
+        // 新规划接手（T173 留痕）：旧规划里还排着（转向、弄断、局面变了的连口袋里的）、规划者没答留／撤／换、又不是局势后续或留下的，
+        // 新规划生效后 menuOf 就不再给它——逐件记一步，带原因。只记、不改去留；记在要这份规划的那条消息上，删了跟着不算
+        for (const m of open) {
+            if ((plan.anchor_pos != null && answer.has(m.id)) || follow(m) || m.kept_pos != null) continue;
+            if (m.status === 'waiting' || (retire && m.status === 'pocket'))
+                updateMenu(plan.chat_key, m.id, { status: HANDOVER, by: '规划', byPlan: id, why: HANDOVER_WHY, ...(plan.anchor_pos != null ? { at } : {}) });
+        }
         if (rerollOf || activePlanAttempt(plan.chat_key, id)) setMeta(`notice:${plan.chat_key}`, JSON.stringify({ id: `plan-ready-${id}`, text: '新规划已生效' }));
         return menuOf(plan.chat_key);
     }
@@ -2014,7 +2064,7 @@ export function openStore(file) {
         while (live.has(id) && !chain.has(id)) { chain.add(id); id = Number(getMeta(`replan_of:${id}`)); }
         return chain;
     }
-    // 来源步骤与菜单折叠共用同一份日志存续判断，不递归读取 menuOf/visible。
+    // 来源步骤与菜单折叠共用同一份日志存续判断，不递归读取 menuOf/visible。"新规划接手"那一步只留痕，不参与回放（T173）。
     function sourceMenuSteps(chatKey, items, plans, { speaker = null, settledOnly = false, logUpTo = null, rawBasis = false } = {}, h = historyOf(chatKey), live = new Set(plans.map(p => p.id)), replaced = new Set()) {
         const info = q(`select s.pos, m.is_user, m.speaker, m.name from chat_seq s join chats c on c.key = s.chat_key
                          join messages m on m.story_id = c.story_id and m.fp = s.fp where s.chat_key = ? order by s.pos`).all(chatKey);
@@ -2027,7 +2077,7 @@ export function openStore(file) {
         };
         const ids = plans.map(p => p.id), marks = ids.map(() => '?').join(', ');
         const messages = currentMessages(chatKey);
-        const logs = q(`select l.* from menu_log l join menu m on m.id = l.item_id where m.plan_id in (${marks}) order by l.id`).all(...ids);
+        const logs = q(`select l.* from menu_log l join menu m on m.id = l.item_id where m.plan_id in (${marks}) and l.status not in (${TRACE_ONLY}) order by l.id`).all(...ids);
         const proofs = new Map(logs.map(s => [s.id, fromJson(getMeta(`menu_proof:${s.id}`))]));
         const baseLive = s => (s.by_plan == null || (live.has(s.by_plan) && !replaced.has(s.by_plan))) && (logUpTo == null || s.id <= logUpTo) && h.sees(s.chat_key, s.pos, s.fp, s.sid, 'floor') && (rawBasis || (proofs.get(s.id)?.timeBasis ? timeProofLive(chatKey, proofs.get(s.id).timeBasis) : basisLive(chatKey, s.pos, s.story_day, s.basis_part))) && replied(s);
         const shownLive = (s, p) => shownMenuProofLive(items.find(m => m.id === s.item_id), s, p, messages);
@@ -2143,7 +2193,7 @@ export function openStore(file) {
         // 递出（offered）幂等（T080）：这一件最近一步就是同一处（pos+fp）、同一个人递的，不再写第二行；
         // 左滑重来（同一楼新版）、换人、中间有过别的步，照写；「同一处」＝同一楼同一版的字（主件 text）
         if (patch.status === 'offered') {
-            const last = q('select status, pos, fp, sid, by_name from menu_log where chat_key = ? and item_id = ? order by id desc limit 1').get(chatKey, id);
+            const last = q(`select status, pos, fp, sid, by_name from menu_log where chat_key = ? and item_id = ? and status not in (${TRACE_ONLY}) order by id desc limit 1`).get(chatKey, id);
             if (last && last.status === 'offered' && h.where({ origin: chatKey, pos: last.pos, fp: last.fp, sid: last.sid, anchor: 'text' }) === at.pos && sameText(last.fp, at.fp) && (last.by_name ?? null) === (patch.by ?? null)) return;
         }
         // pending：交给某人那一格里的一步，等他那条回复（见 menuOf）；只有写了是谁的才等

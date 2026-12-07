@@ -431,11 +431,32 @@ export function signalEvaluation(store, chatKey, signal) {
     if (!pending.some(x => JSON.stringify(x) === JSON.stringify(signal))) pending.push(signal);
     return saveEvaluation(store, chatKey, { pending: pending.slice(-20) });
 }
-export const deliveryVerified = (store, chatKey, m, exhausted = null) => !exhausted?.(m) && (!(m.contract === 1 || evaluationState(store, chatKey).enforce)
-    || m.status === 'shown' || m.verification?.state === '还成立');
+// 核验三态读口（T173，ASK-005 1b，D-420①）：这件此刻在核验上算 可供／否决／未知，外加原因。
+// 交付（deliveryVerified）、供给分类（classifySupply）、入袋（pocketGate）、门上谁有资格上门（door.mjs）都只问它，不各写各的判断。
+// 否决只认核验明确答了三类（commitVerification 只收「还成立／前提没了／演过了／办完了／拿不准」五个值，
+// 读出时 held.mjs verifyMenuItem 按依据挑最新一组）：前提没了、演过了、办完了。
+// 未知＝没核过（未核）、拿不准、调用失败或被截断（没落库，读出来仍是未核）、核验耗尽（exhausted），一律按可供。
+// 模型答了别的值（比如「不成立」却说不出属于哪一类）本来就不落库，读出来是未核 → 未知 → 可供。
+// 这是从严选的方向：拿不准就放行，交给现场那一眼判断；不拿一次没核成的调用把件扣下。
+// exhausted 只用来写原因（「别再问」由 verificationAgenda 的 due 管），不拦供给。
+export const VERIFY_VETO = { 前提没了: '核验否决：前提没了', 演过了: '核验否决：已经演过了', 办完了: '核验否决：已经办完了' };
+// 核验答的这一类是不是否决（三类只在 VERIFY_VETO 一处）。写成函数声明：store.mjs 和本文件互相引用，函数声明提升，加载顺序不碍事
+export function isVerifyVeto(state) { return Object.hasOwn(VERIFY_VETO, state ?? ''); }
+export function supplyVerdict(m, { exhausted = null } = {}) {
+    const state = m?.verification?.state;
+    if (state === '还成立') return { state: '可供', reason: '核验还成立' };
+    if (isVerifyVeto(state)) return { state: '否决', reason: VERIFY_VETO[state], kind: state };
+    if (m?.exhausted || exhausted?.(m)) return { state: '未知', reason: `${SUPPLY_EXHAUSTED}，按可供` };
+    return { state: '未知', reason: state === '拿不准' ? '核验拿不准，按可供' : '没核出结论（没核过或调用没成），按可供' };
+}
+const vetoed = (m, opts) => supplyVerdict(m, opts).state === '否决';
+// 返回布尔照旧：可供或未知 → true。合同件／开着核验时，否决的不交付（已露面待应答的照旧交后半截）；其余件照旧不看核验。
+export const deliveryVerified = (store, chatKey, m, exhausted = null) => !(m.contract === 1 || evaluationState(store, chatKey).enforce)
+    || m.status === 'shown' || !vetoed(m, { exhausted });
 export const facesForItems = (faces, items) => faces.filter(f => items.some(m => m.who === f.name || JSON.stringify(m).includes(f.name)));
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-// 无现实时间或末条消息位置；原材料删改、节点修订、确认事实及场面才改变依据。
+// 依据里不放现实时间，也不放末条消息的位置：光是来了一楼新消息，依据不变。依据变，只因为原材料删改（相关的人的记录、新近变化）、
+// 节点修订、确认事实、场面（日子、时段、地点、在场的人等）变了。所以核验耗尽（同一依据下失败到上限）要等依据变了才重新核，不是来一楼就重新核。
 // 全局材料只收相关人物的历史和新近变化；每件再带自己的同件关联记录（结构字段改了也算），无关旧记录改删不重开别件的预算。
 const itemBasis = (m, snapshot) => [menuEvidenceVersion(m), m.ttl, m.ready_day,
     menuLinkedRecords(m, snapshot.evidenceRecords ?? snapshot.history).map(menuRecordVersion)];
@@ -462,7 +483,7 @@ export function verificationAgenda(snapshot, scene, state = {}, nowMs = Date.now
     return rows.map(row => {
         const basis = digest([material, row.content]), old = state.verification?.[row.key];
         const previous = old?.basis === basis ? old : null;
-        // T149a：依据含最近历史和场面，每来一楼就变，previous 随之作废。另记一份只认这一行自身内容的累计账（tally）：
+        // T149a：依据含相关历史、新近变化和场面——来的那一楼记出了相关的新记录或场面变了，依据才变，previous 随之作废。另记一份只认这一行自身内容的累计账（tally）：
         // 内容不变就接着数，不因新来一楼清零；只用于"缺料时核验不再挡补拍"，不改核验结论、不改供给资格。
         const content = digest(row.content ?? null), tally = old?.tally?.content === content ? old.tally : null;
         return { key: row.key, basis, previous, content, tally, due: !previous || (previous.unknown && previous.failures < (state.retryMax ?? 3) && nowMs >= previous.coolUntil) };
@@ -470,6 +491,10 @@ export function verificationAgenda(snapshot, scene, state = {}, nowMs = Date.now
 }
 // 这一行（同一内容）已经有过结果：核出了结论，或者累计没结论到上限。拿它不能再挡住缺料时的补拍（D-298 第四条）。
 export const verificationSettled = (row, max = 3) => !!row?.tally && (!row.tally.unknown || (row.tally.failures ?? 0) >= max);
+// 别再问（T173 1b）：这一行同一内容累计没结论到上限（12/05 那种每次被截断）。不论缺不缺料都不再为它发核验——依据怎么变都一样；
+// 件的内容一变，tally 不认，照常重核。原来这道刹车只在缺料时（stuck）生效，1b 让没核出结论的件算供给以后不再缺料，所以收到这里。
+export const verificationSpent = (row, max = 3) => !!row?.tally?.unknown && (row.tally.failures ?? 0) >= max;
+export const askableAgenda = (agenda, max = 3) => agenda.map(x => (x.due && verificationSpent(x, max) ? { ...x, due: false, spent: true } : x));
 // 缺料补拍（核验没结论时越过核验）两次之间至少隔几楼：配置 planner.stuckBeatGap（默认、范围见 RETRY_AUTO.stuckGap）；每楼都补会把每轮都变成一次规划调用。
 const liveMark = (mark, messages) => !!mark && Number.isInteger(mark.pos)
     && (!Array.isArray(messages) || !messages.length || (mark.fp ? !!messageIn(messages, mark) : messages.some(m => m.pos === mark.pos)));
@@ -480,14 +505,15 @@ export function firstVerificationDue(agenda, state, basis) {
 }
 // 先让冷却、耗尽和已知项让位，再限制请求大小；三个宿主共用同一批编号。
 export function selectVerification(snapshot, { scene = {}, state = {}, keys, nowMs = Date.now() } = {}) {
-    const items = verificationAgenda(snapshot, scene, state, nowMs).filter(x => keys ? keys.includes(x.key) : x.due).slice(0, 20);
+    const items = askableAgenda(verificationAgenda(snapshot, scene, state, nowMs), state.retryMax ?? 3).filter(x => keys ? keys.includes(x.key) : x.due).slice(0, 20);
     const allowedKeys = items.map(x => x.key);
     return { ...snapshot, allowedKeys, menu: snapshot.menu.filter(m => allowedKeys.includes(`事:${m.id}`)),
         hearts: snapshot.hearts.filter(h => allowedKeys.includes(h.编号)), items };
 }
 // 所有入口共用的供给分类；口袋件只暂移自己的容量占位。
-// T140b 第三项（D-300）：本依据下核验未得结论且预算已尽的件暂不作供给。只认 agenda 已按依据配上的那一行（依据变了自然恢复首次核验），
-// 不落新状态、不改 menu.verification。已露面待应答的、已递给某人还在锁期内或等记账确认的（已递出待承接）不在此列。
+// T140b 第三项（D-300）原来让「本依据下核验未得结论且预算已尽」的件暂不作供给；T173（1b，D-420①）起耗尽算未知、按可供，
+// exhaustedSupply 只用来决定别再发起核验（和写原因），不再拦供给。仍然只认 agenda 已按依据配上的那一行，不落新状态、不改 menu.verification。
+// 已露面待应答的、已递给某人还在锁期内或等记账确认的（已递出待承接）不算耗尽。
 export const SUPPLY_EXHAUSTED = '本依据核验未得结论且预算已尽';
 export function exhaustedSupply(agenda, state = {}, { at = null, span = OFFER_HOLD_SPAN, awaiting = m => m.awaiting === true } = {}) {
     const max = state.retryMax ?? 3;
@@ -499,11 +525,12 @@ export function classifySupply(menu, ctx) {
     const waitingGate = pocketGate(menu, ctx);
     return menu.map(m => {
         let kind, reason;
+        const verdict = m.status === 'shown' ? null : supplyVerdict(m, { exhausted: ctx.exhausted });
         if (['void', 'expired', 'used', 'sunk', 'sunk_told'].includes(m.status)) kind = '退出';
         else if (m.purpose === '亲密' && ctx.allowIntimate?.(m) !== true) { kind = '未核'; reason = '核心亲密资格未通过'; }
         else if (m.status === 'shown') kind = '待应答';
-        else if (ctx.exhausted?.(m)) { kind = '未核'; reason = SUPPLY_EXHAUSTED; }
-        else if (m.verification?.state !== '还成立' || !entryOf(m) || (entryOf(m) === '到现场' && !m.place)) kind = '未核';
+        else if (verdict.state === '否决') { kind = '退出'; reason = verdict.reason; }
+        else if (!entryOf(m) || (entryOf(m) === '到现场' && !m.place)) kind = '未核';
         else if (ctx.today < m.ready_day || !triggerTimeReady(m, ctx.part) || afterBlocked(m, menu, x => x.status, ctx)) kind = '未到';
         else if (entryOf(m) === '到现场' && !ctx.place) kind = '未核';
         else if (entryOf(m) === '到现场' && !nearPlace(m, ctx.place)) kind = '不适用';
@@ -531,8 +558,10 @@ export function planningDecision({ snapshot, menu = snapshot.menu, scene, state 
         && (!Number.isFinite(state.refill.until) || !Number.isFinite(scene.at) || scene.at <= state.refill.until);
     const stuck = starved && agenda.some(x => x.due) && (refill || agenda.every(x => !x.due || verificationSettled(x, max)));
     const decided = (kind, why) => result(kind, why, stuck ? { stuck: true } : {});
-    if (!stuck && (snapshot.menu.length || snapshot.hearts.length) && agenda.some(x => x.due)
-        && (firstVerificationDue(agenda, state, basis) || agenda.some(x => x.due && x.previous?.unknown))) return result('verify', '先核旧件与心事');
+    // T173 1b：同一内容已核到上限没结论的行不再问（askableAgenda），缺不缺料都一样；stuck（缺料补拍）的判法照旧用原议程
+    const ask = askableAgenda(agenda, max);
+    if (!stuck && (snapshot.menu.length || snapshot.hearts.length) && ask.some(x => x.due)
+        && (firstVerificationDue(ask, state, basis) || ask.some(x => x.due && x.previous?.unknown))) return result('verify', '先核旧件与心事');
     const full = needsPlan({ lastPlan, nodeOver: verdict?.result, target: snapshot.node?.目标状态 });
     if (full) return decided('full', full);
     if (!lastPlan || lastPlan.status !== 'ready') return decided('wait', '没有就绪节点');
@@ -647,7 +676,13 @@ export function commitVerification(store, chatKey, snapshot, result) {
         if (!Array.isArray(old)) { store.logEvent(chatKey, 'verification_invalid_log', { item: item.id }); continue; }
         const value = { ...proof, state: row.现在, source: JSON.stringify(item.sourceAt ?? null), nodeBasis: snapshot.nodeBasis,
             ...(['办完了', '演过了'].includes(row.现在) ? { protocol: MENU_EVIDENCE_PROTOCOL, candidateVersion: menuEvidenceVersion(item) } : {}) };
-        if (!old.some(r => JSON.stringify(r) === JSON.stringify(value))) store.setMeta(key, JSON.stringify([...old, value]));
+        if (!old.some(r => JSON.stringify(r) === JSON.stringify(value))) {
+            store.setMeta(key, JSON.stringify([...old, value]));
+            // 核验否决留痕（T173 1b）：menu_log 记一步 veto，why 写是哪一类；挂在这次核验看到的最后一楼。只留痕，去留照旧读时现算
+            const last = snapshot.messages?.at(-1);
+            if (Object.hasOwn(VERIFY_VETO, row.现在) && last && store.updateMenu)
+                store.updateMenu(chatKey, item.id, { status: 'veto', why: VERIFY_VETO[row.现在], at: { pos: last.pos, fp: last.fp } });
+        }
         accepted.push({ item: item.id, state: row.现在 });
     }
     const revisions = (result.revisions ?? []).map(r => ({ ...r, type: r?.哪格, ref: r?.哪条, value: r?.现在, origin: 'revision' }));
@@ -1297,6 +1332,8 @@ export const MAX_EVENTS = 12;
 // 新事件的合同；mode 未给时仅用于存量兼容读取，生产请求显式选择 full / beat。
 const eventTextRequired = '线 谁 题 露面 应答 沉底 知情 来由 用在 分量 类别 用意 进场 前提 接了会怎样 没接会怎样 收尾'.split(' ');
 const eventTextEmpty = '露面条件 在哪 谁去 由头 路标 引子 变数'.split(' ');
+// 合同件整件不收的格（T173 先规整再核）：没法知道谁、哪件（题）、露面、应答、进场的；前提为空的先照旧拦（等 1b 再判）
+const CONTRACT_FATAL = ['谁', '题', '露面', '应答', '进场', '前提'];
 const objectOf = v => !!v && typeof v === 'object' && !Array.isArray(v);
 const nonemptyText = v => typeof v === 'string' && !!v.trim();
 function referenceOf(v, sourceIds, assumption = true) {
@@ -1393,7 +1430,14 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
     const items = [], dropped = [], warnings = [];
     // 新面孔（D-107）：这个节点要用到、名册里没有的人。别的故事的人（名册里"不用"的）不收；只记真有事由他牵头的。
     const head = n => String(n).split(/[（(]/)[0].trim();
-    const faces = (Array.isArray(raw['新面孔']) ? raw['新面孔'] : []).map(f => ({ name: str(f?.['名'], 20), who: str(f?.['是谁'], 200),
+    // 合同件的新面孔写成了"名字"键（T173）：规整成"名"，下面照旧过认人
+    const rawFaces = (Array.isArray(raw['新面孔']) ? raw['新面孔'] : []).map(f => {
+        if (!contract || !objectOf(f) || Object.hasOwn(f, '名') || !nonemptyText(f.名字)) return f;
+        warnings.push(`新面孔「${str(f.名字, 20)}」：原写"名字"键，规整成"名"`);
+        const { 名字, ...rest } = f;
+        return { 名: 名字, ...rest };
+    });
+    const faces = rawFaces.map(f => ({ name: str(f?.['名'], 20), who: str(f?.['是谁'], 200),
         ...(str(f?.['称呼'], 20) ? { call: str(f['称呼'], 20) } : {}), ...(str(f?.['熟不熟'], 10) ? { known: !/生/.test(str(f['熟不熟'], 10)) } : {}) }))
         .filter(f => f.name.length >= 2 && f.name !== WORLD && !names.includes(f.name)
             && !foreign.some(n => head(n).length >= 2 && (head(n) === head(f.name) || f.name.includes(head(n)) || head(f.name).includes(head(n)))))
@@ -1420,10 +1464,52 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
         }
         return fail();
     };
-    for (const m of events) {
+    for (const given of events) {
+        let m = given;
         if (contract) {
             const errors = validateEvent(m, { sourceIds });
-            if (errors.length) { dropped.push({ item: m, reason: errors.join('；') }); continue; }
+            // 先规整再核（T173）：只有认不出谁、题、露面、应答、进场，或前提为空的整件不收；其余格规整得了就规整，规整不了留空，整件照收，逐格记一笔
+            const keyOf = e => e.slice(e.indexOf('：') + 1);
+            const fatal = errors.filter(e => e === '事件类型非法' || e.startsWith('到现场缺内容') || CONTRACT_FATAL.includes(keyOf(e)));
+            if (fatal.length) {
+                const onlyPremise = fatal.every(e => keyOf(e) === '前提');
+                dropped.push({ item: m, reason: onlyPremise ? `前提为空（${errors.join('；')}）` : errors.join('；') });
+                continue;
+            }
+            if (errors.length) {
+                m = { ...given };
+                const title = str(given.题, 30);
+                const shown = v => v === undefined ? '没写' : String(JSON.stringify(v)).slice(0, 60);
+                const note = (key, after) => warnings.push(`「${title}」${key}：原写${shown(given[key])}，${after}`);
+                for (const key of new Set(errors.map(keyOf))) {
+                    if (key === '用意') { m.用意 = '氛围'; note(key, '记成氛围'); }
+                    else if ([...eventTextRequired, ...eventTextEmpty, '母题'].includes(key)) { m[key] = ''; note(key, '留空'); }
+                    else if (key === '第几天后') {
+                        const v = given.第几天后, n = typeof v === 'string' && /^\d+$/.test(v.trim()) ? Number(v.trim()) : null;
+                        m.第几天后 = n ?? 0; note(key, n == null ? '留空，按第 0 天算' : `规整成 ${n}`);
+                    } else if (key === '触发') {
+                        // 只收对象里认得的那几格（triggerOf 的对象读法）；写成一句话、数组的分不出是场景、目标还是时间，不猜，留空
+                        const t = objectOf(given.触发) ? triggerOf(given.触发) : null;
+                        m.触发 = t ? Object.fromEntries(Object.entries(t).map(([k, v]) => [{ scene: '场景', goal: '目标', time: '时间' }[k], v])) : null;
+                        note(key, t ? `规整成 ${JSON.stringify(m.触发)}` : '留空');
+                    }
+                    else if (key === '时效') {
+                        // 只认无歧义的两种：前后多了空白的 "当天"，和 {"当天":true} 这样单键、值为 true 的对象；别的（"一直到明天"之类）不猜，留空
+                        const v = given.时效, kinds = TTL_KINDS.filter(k => k !== SCENE_TTL);
+                        const k = typeof v === 'string' ? v.trim() : objectOf(v) && Object.keys(v).length === 1 && v[Object.keys(v)[0]] === true ? Object.keys(v)[0] : '';
+                        m.时效 = kinds.includes(k) ? k : undefined;
+                        note(key, m.时效 ? `规整成 ${m.时效}` : '留空');
+                    } else if (key === '持续条件') {
+                        const rows = Array.isArray(given.持续条件) ? given.持续条件 : null;
+                        m.持续条件 = (rows ?? []).filter(row => objectOf(row) && nonemptyText(row.条件))
+                            .map(row => Object.hasOwn(row, '依据') && !referenceOf(row.依据, sourceIds) ? (({ 依据, ...rest }) => rest)(row) : row);
+                        note(key, rows ? `去掉没写条件的行和对不上的依据，留 ${m.持续条件.length} 行` : '留空');
+                    } else if (key === '入戏依据') { m.入戏依据 = null; note(key, '留空'); }
+                    else if (key === '起因') { delete m.起因; note(key, given.起因 == null || given.起因 === '' ? '视同没写' : '编号对不上，去掉这条引用'); }
+                    else if (key === '跟着约定') { m.跟着约定 = ''; note(key, '编号对不上，去掉这条引用'); }
+                    else if (key === '在哪件之后') { delete m.在哪件之后; note(key, '新件不写这一格，去掉'); }
+                }
+            }
         }
         if (!objectOf(m)) { dropped.push({ item: m, reason: '事件类型非法' }); continue; }
         const rawCause = m?.['起因'];
@@ -1458,14 +1544,15 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
             item.contract = 1;
             item.premise = m.前提.trim(); item.closeText = m.收尾.trim();
             item.conditions = m.持续条件.map(row => ({ condition: row.条件.trim(), ...(row.依据 ? { basis: referenceOf(row.依据, sourceIds) } : {}) }));
-            if (m.入戏依据 !== null && !item.entryBasis) { dropped.push({ item, reason: '引用非法：入戏依据' }); continue; }
+            if (m.入戏依据 !== null && !item.entryBasis) item.entryBasis = null;   // 引用对不上（T173）：去掉这条依据照收，basisOf 已记一笔
         }
         // 用意写成了归不出来的话：记成氛围，照收；收下了在 dropped 里记一句（kept：这件收下了）
         const guessed = !item.purpose && str(m['用意'], 40);
         if (guessed) item.purpose = '氛围';
         if (!item.who || !item.title || !item.surface || !item.respond) { dropped.push({ item, reason: '缺格' }); continue; }
         // 六格里用意、触发、时效、前提缺一不收（退回时报哪件缺什么）；接了会怎样、没接会怎样缺了空着
-        const lacks = [['用意', item.purpose], ['触发', item.trigger], ['时效', item.ttl], ['前提', item.premise]].filter(([, v]) => !v).map(([k]) => k);
+        // 合同件的触发、时效规整不了已留空照收并记过一笔（T173），这里只拦前提
+        const lacks = [['用意', item.purpose], ['触发', item.trigger], ['时效', item.ttl], ['前提', item.premise]].filter(([k, v]) => !v && !(contract && ['触发', '时效'].includes(k))).map(([k]) => k);
         if (cells && lacks.length) { dropped.push({ item, reason: `「${item.title}」缺${lacks.join('、')}` }); continue; }
         const backstage = [item.surface, item.respond, item.know, item.origin].map(t => t.match(BACKSTAGE)?.[0]).find(Boolean);
         if (backstage) { dropped.push({ item, reason: `「${item.title}」写了给后台的话：${backstage}` }); continue; }
@@ -1537,7 +1624,7 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
     }
     const progress = validateIntimateProgress(raw['亲密线进度'], intimate ?? [], intimateProgress);
     dropped.push(...progress.dropped);
-    return { ...(contract ? { mode, empty: events.length === 0, ok: events.length === 0 || kept.length > 0, ...(events.length && !kept.length ? { failure: 'plan_all_rejected' } : {}) } : {}), warnings, goal: str(n?.['目标'] ?? raw['目标'], 300), node, items: kept, bringNext: list(raw['下次带上'], 8, 200), dropped, faces: faces.filter(f => kept.some(i => i.who === f.name || JSON.stringify(i).includes(f.name))), olds: oldsOf(raw['旧件'], { byId: contract }),
+    return { ...(contract ? { mode, empty: events.length === 0, ok: events.length === 0 || kept.length > 0, ...(events.length && !kept.length ? { failure: 'plan_all_rejected' } : {}) } : {}), written: events.length, warnings, goal: str(n?.['目标'] ?? raw['目标'], 300), node, items: kept, bringNext: list(raw['下次带上'], 8, 200), dropped, faces: faces.filter(f => kept.some(i => i.who === f.name || JSON.stringify(i).includes(f.name))), olds: oldsOf(raw['旧件'], { byId: contract }),
         crew: crewPlan, keyPeople, romance, gaps, ...(progress.items.length ? { intimateProgress: progress.items } : {}) };
 }
 
@@ -1877,16 +1964,17 @@ export function stepPocket(menu, { today, part = null, dayOf = null, at = 0, fir
 
 // 普通入袋和兴头提前共用；唯一可免的是候选件的 ready_day。
 // statusOf 让普通步进看见本轮先过期／沉底的结果；提前按写入前的最新菜单重建。
-// 核验耗尽的件（exhausted）不进袋、不占容量和类别份额；状态不改，口袋里的照旧留着，等依据变了重核。
+// 核验：问 supplyVerdict（T173 1b）。开着核验或合同件，只有核验否决的不进袋；没核过、拿不准、调用失败、耗尽都按可供，
+// 进袋、占容量和类别份额都和别的件一样。exhausted 参数还收着（调用方照传），只交给读口写原因，不再拦。
 export function pocketGate(menu, { today, part = null, at = 0, hold = null, gone = null, pace = null, stacked = 0, contentTier = null, timeScale = DAY, statusOf = m => m.status, visible = [], messages = [], notHere = () => false, verified = false, exhausted = () => false } = {}) {
     const base = paceOf(pace, scaleOf(timeScale)), intimateFirst = contentTier === '纯NSFW';
     const p = intimateFirst ? { ...base, mix: { ...base.mix, 亲密: base.name === '慢' ? 1 : 2 } } : base;
     const now = m => m.motif === NOW_MOTIF;
     const blocked = m => afterBlocked(m, menu, statusOf, { visible, messages });
-    const valid = m => statusOf(m) === 'waiting' && (!(verified || m.contract === 1) || m.verification?.state === '还成立') && !exhausted(m) && !gone?.(m)?.status && !blocked(m);
+    const valid = m => statusOf(m) === 'waiting' && !((verified || m.contract === 1) && vetoed(m, { exhausted })) && !gone?.(m)?.status && !blocked(m);
     const ready = menu.filter(m => valid(m) && today >= m.ready_day && triggerTimeReady(m, part))
         .sort((a, b) => rankOf(a, intimateFirst) - rankOf(b, intimateFirst) || a.ready_day - b.ready_day || a.id - b.id);
-    const stillIn = menu.filter(m => statusOf(m) === 'pocket' && !exhausted(m));
+    const stillIn = menu.filter(m => statusOf(m) === 'pocket');
     const budget = pocketBudget(menu, ready.length, p);
     const countsForBudget = m => entryOf(m) !== '镜头外' && !(entryOf(m) === '到现场' && notHere(m));
     let used = stillIn.filter(countsForBudget).reduce((sum, m) => sum + units(m), 0);
@@ -1904,7 +1992,7 @@ export function pocketGate(menu, { today, part = null, at = 0, hold = null, gone
             return !used || used + units(m) <= budget;
         },
         take(m) {
-            if (entryOf(m) === '镜头外' || exhausted(m)) return;
+            if (entryOf(m) === '镜头外') return;
             if (countsForBudget(m)) used += units(m);
             if (kinds.has(m.purpose)) kinds.set(m.purpose, kinds.get(m.purpose) + 1);
         },

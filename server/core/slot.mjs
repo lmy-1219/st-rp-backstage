@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { selectMaterial, renderPlain, finish, dayIndex, relativeDay, timeSkipIn, expiredTodo, placeRecall, faceRecall } from './recall.mjs';
 import { isPrivate, visibleTo } from './visibility.mjs';
-import { declarationGroupsOf, memberReaderKind } from './store.mjs';
+import { declarationGroupsOf, memberReaderKind, TRACE_ONLY } from './store.mjs';
 import { renderNarrative, narrativeState } from './assemble.mjs';
 import { matchPrices, priceLines, talksMoney, talksJobs, tiersNamed, tierPrice, standingLines, scopeOf, planPriceLines, matchHousing, housingLines } from './pricing.mjs';
 import { buildLedger, moneyLines, amountsIn, balanceLines, balances, namedParties } from './money.mjs';
@@ -39,7 +39,7 @@ import { openGaps, CLOSE_UNITS, intimatePair } from './planner.mjs';
 import { toText as relationsText } from './relations.mjs';
 import { normalizeRelations, slotLines as relationLines, leaderOf, followersOf, personOf, givesWork, giverLine, mentionLines, currentRelations } from './relations.mjs';
 import { pickSeed, seedLines, storyYear } from './world.mjs';
-import { verificationSnapshot, selectVerification, deliveryVerified, retryKnob, evaluationState, saveEvaluation, signalEvaluation, planningDecision, evaluationBasis, commitVerification, verificationAgenda, firstVerificationDue, verificationMaterial, exhaustedSupply } from './planner.mjs';
+import { verificationSnapshot, selectVerification, deliveryVerified, retryKnob, evaluationState, saveEvaluation, signalEvaluation, planningDecision, evaluationBasis, commitVerification, verificationAgenda, firstVerificationDue, verificationMaterial, exhaustedSupply, askableAgenda } from './planner.mjs';
 import { OFFER_HOLD_SPAN } from './menu-evidence.mjs';
 import { picksOf } from './guide.mjs';
 import { SIGN_PICKS_MAX, NOW_MOTIF, placesIn, buildBrief, needsPlan, stepPocket, stackedHere, reachedFor, awaitingExtract, AWAIT_SPAN, pocketLines, respondLines, shownLines, sinkLines, storyDigest, WORLD, OFFSCREEN_FIT, entryOf, nearPlace, timePassed, offscreenLines, errandLines, entryProjection, ifTakenOf, ifSunkOf, takenOf, expiredPocket, premiseGone, storyLayers, layerNote, briefBlocks, BRIEF_CHARS, BRIEF_SHARES, UNSQUEEZED, categoryCounts, draggingLines, overdueAhead, LOOKBACK_PLANS } from './planner.mjs';
@@ -2404,8 +2404,10 @@ export function planningEvaluation(store, records, chatKey, planner = {}, option
     const fresh = (snapshot.recent ?? snapshot.history).filter(r => r.id > seen && r.pos > (lastPlan?.anchor_pos ?? -1));
     const outside = scene.world;
     // 缺料越过核验的补拍（T149a）不再被改回核验：那几件已经核不出结论，再核一遍只是又一次没结论
-    if (lastPlan?.status === 'ready' && stable && !state.checking && agenda.some(x => x.due) && !decision.stuck
-        && ((decision.kind === 'beat' && fresh.length) || (firstVerificationDue(agenda, state, decision.basis) && outside.length && decision.kind !== 'full'))) decision = { ...decision, kind: 'verify' };
+    // T173 1b：同一内容已核到上限没结论的行也不再拿来改回核验（askableAgenda，"耗尽只管别再问"）
+    const askable = askableAgenda(agenda, state.retryMax);
+    if (lastPlan?.status === 'ready' && stable && !state.checking && askable.some(x => x.due) && !decision.stuck
+        && ((decision.kind === 'beat' && fresh.length) || (firstVerificationDue(askable, state, decision.basis) && outside.length && decision.kind !== 'full'))) decision = { ...decision, kind: 'verify' };
     const selection = selectVerification(snapshot, { scene, state });
     return { input, snapshot, scene, state, lastPlan, verdict, stable, fresh, outside, decision, selection, exhausted };
 }
@@ -3407,7 +3409,8 @@ export function planningView(store, records, chatKey, through = null) {
     const within = row => row.pos <= through;
     const plans = () => (store.readyPlans?.(chatKey) ?? []).filter(p => p.anchor_pos == null || p.anchor_pos <= through);
     const planIds = () => new Set(plans().map(p => p.id));
-    const logUpTo = store.db?.prepare?.('select max(id) id from menu_log where chat_key = ? and pos <= ?').get(chatKey, through)?.id ?? 0;
+    // 截止视图的日志上限不认留痕步（handover／veto 只留痕，和菜单回放、updateMenu 用同一个 TRACE_ONLY）
+    const logUpTo = store.db?.prepare?.(`select max(id) id from menu_log where chat_key = ? and pos <= ? and status not in (${TRACE_ONLY})`).get(chatKey, through)?.id ?? 0;
     return {
         store: Object.assign(Object.create(store), {
             currentMessages: key => store.currentMessages(key).filter(m => key !== chatKey || within(m)),
