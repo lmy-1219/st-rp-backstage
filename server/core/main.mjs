@@ -16,6 +16,7 @@ import { createStagesAdmin } from './stages.mjs';
 import { addFaces, cardMeta } from './cast.mjs';
 import { PROFILE_SYSTEM, profilePrompt, parseProfile, profileHash } from './profile.mjs';
 import { SCENE_SYSTEM, scenePrompt, parseScene, admitImpulse, stillThere, movedTo } from './scene.mjs';
+import { periodGapOpen } from './tempo.mjs';
 import { STATE_SYSTEM, statePrompt, parseState, foldState, grounded, dropRemoteHere, herOwnOnly } from './state.mjs';
 import { parseGlance, completeGlance } from './glance.mjs';   // 看一眼：此刻的样子＋兴头并成一次调用（用户 10/16）
 import { PREP_SYSTEM, PREP_BUDGET, prepPrompt, prepMemoText } from './prep.mjs';
@@ -63,7 +64,7 @@ import { LORE_SYSTEM, lorePrompt, parseLore, LORE_VERSION, loreBatch, loreTried,
 import { createMaterials, createRelationsDrafts, LOOK_SYSTEM, lookPrompt, parseLook, RELATIONS_SYSTEM } from './materials.mjs';
 import { weekOf, rollLong, activeLong, LONG_SYSTEM, longPrompt, parseLong } from './drift.mjs';
 import { briefSection, activeIntimate } from './setup.mjs';
-import { playModeOf, playStop, holdPlanPersona, clockFor, requestPlanNow, stablePlanEdge, stateBlock, timelineFor, timeStateFor, timeVersionOf, timeBasisFor, timeBasisLive, confirmedDayFor, settledBy, CAMERA_NAME, scaleFor, pastNodesOf, RECENT_NODES, sofarOf, planSystemOf } from './slot.mjs';
+import { playModeOf, playStop, holdPlanPersona, clockFor, requestPlanNow, stablePlanEdge, stateBlock, timelineFor, pocketTime, timeStateFor, timeVersionOf, timeBasisFor, timeBasisLive, confirmedDayFor, settledBy, CAMERA_NAME, scaleFor, pastNodesOf, RECENT_NODES, sofarOf, planSystemOf } from './slot.mjs';
 import { withTaste } from './taste.mjs';   // 模型口味层：规划、检查的通用底后面按型号补几句口味（用户 10/15）
 import { extractSystem } from './extract.mjs';
 import { bindPromptEnvironment, promptOptionsFor } from './prompt-slots.mjs';
@@ -1617,7 +1618,10 @@ function prepareScene({ chatKey }) {
     let lastMove = null;
     try { lastMove = JSON.parse(store.getMeta(`scene_moved:${chatKey}`) ?? 'null'); } catch {}
     if (moved && lastMove && stillThere(lastMove, messages, same) && lastMove.pos >= (tail[0]?.pos ?? 0)) moved = null;
-    if (!moved && recent.length && last.pos - (recent.at(-1).at?.pos ?? -Infinity) < sc.gap) return null;
+    if (!moved && recent.length) {
+        const { periodAt } = pocketTime(timelineFor(store, records, chatKey, messages));
+        if (!periodGapOpen(periodAt, Number(recent.at(-1).at.pos), last.pos, sc.gap)) return null;
+    }
     if (moved) store.setMeta(`scene_moved:${chatKey}`, JSON.stringify({ pos: last.pos, fp: last.fp }));
     if (records.spentToday() >= cfg.extractor.dailyBudgetUsd) return null;
     const m = sceneMaterial(store, records, chatKey, { seeds: packOf(chatKey)?.seeds ?? [], prices: packOf(chatKey)?.table ?? null, sit: cfg.situation.enabled ? situation : null });

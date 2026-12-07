@@ -19,7 +19,7 @@ import { occasionStrict, WHY as OCCASION_WHY } from './occasion.mjs';   // 场�
 
 export const STATES = ['候着', '进场', '作废', '没发生'];
 export const MAX_TURNS = 2;   // 玩家几句没回算没接（方案第八节建议 2 句）
-// 上一次叩门之后隔够几条、一个时段至多几次，按节奏档（可调）
+// 时段答不出时的楼数兜底，以及确认时段内各节奏档的上限。
 export const GAP = Object.freeze({ 慢: 12, 中: 8, 快: 5 });
 export const PER_PART = Object.freeze({ 慢: 1, 中: 2, 快: 2 });
 
@@ -133,11 +133,11 @@ export function knockState(knock, { messages = [], knocks = [], userName = null,
 }
 
 /**
- * 这会儿能不能叩门（都是程序，不花钱）：一次只一个；上一次叩门隔够几条；一个时段至多几次；
+ * 这会儿能不能叩门（都是程序，不花钱）：一次只一个；一个时段内再叩门要先换场；
  * 空当——玩家这句只是承接、刚换了时段、旁白刚写完一段；玩家正和在场的人一来一回紧着说，先等。
- * opts：knockState 的那些，再加 pace、present（在场的有卡的人；给了空名单就不用等"一来一回"）、gap、perPart；summoned 跳过间隔和时段次数
+ * opts：knockState 的那些，再加 pace、present、periodAt（确认时段）、sceneChangedSince、gap、perPart；summoned 跳过间隔和时段次数
  */
-export function knockTiming({ messages = [], knocks = [], pace = null, present = null, gap = null, perPart = null, occasion = true, summoned = false, requested = false, ...rest } = {}) {
+export function knockTiming({ messages = [], knocks = [], pace = null, present = null, gap = null, perPart = null, periodAt = null, sceneChangedSince = null, occasion = true, summoned = false, requested = false, ...rest } = {}) {
     const last = messages.at(-1);
     if (!last) return { ok: false, why: '还没有消息' };
     // 场合（occasion.mjs）：正写着亲密戏、正打着——外头的人先别来
@@ -148,17 +148,22 @@ export function knockTiming({ messages = [], knocks = [], pace = null, present =
     const states = knocks.map(k => ({ k, s: knockState(k, opts) }));
     const waiting = states.find(x => x.s.state === '候着');
     if (waiting) return { ok: false, why: `${waiting.k.who}还候着，一次只一个` };
-    const live = states.filter(x => x.s.state !== '没发生');
-    const lastAt = Math.max(-Infinity, ...live.map(x => num(x.k.at)).filter(v => v != null));
-    const need = gap ?? GAP[p];
-    if (!summoned && Number.isFinite(lastAt) && last.pos - lastAt < need) return { ok: false, why: `上一次叩门才隔了 ${last.pos - lastAt} 条，要隔够 ${need} 条` };
-    const rowAt = rest.rowAt ?? null, parts = rest.parts ?? PARTS;
-    if (!summoned && rowAt) {
-        const now = rowAt(last.pos);
-        const n = live.filter(x => partsBetween(rowAt(num(x.k.at)), now, parts) === 0).length;
+    const live = states.filter(x => x.s.message).map(x => ({ at: num(x.k.at), playedAt: x.s.message.pos }));
+    if (!summoned && live.length) {
+        const lastAt = Math.max(...live.map(x => x.at));
+        const now = periodAt?.(last.pos)?.index;
+        const samePeriod = Number.isInteger(now) ? live.filter(x => periodAt(x.at)?.index === now) : [];
+        const n = samePeriod.length;
         if (n >= (perPart ?? PER_PART[p])) return { ok: false, why: `这个时段已经叩过 ${n} 次门` };
+        if (!Number.isInteger(now) || !Number.isInteger(periodAt(lastAt)?.index)) {
+            const need = gap ?? GAP[p];
+            if (last.pos - lastAt < need) return { ok: false, why: `上一次叩门才隔了 ${last.pos - lastAt} 条，要隔够 ${need} 条` };
+        } else if (n && !sceneChangedSince?.(Math.max(...samePeriod.map(x => x.playedAt)))) {
+            return { ok: false, why: '上一次叩门之后还没确认换场' };
+        }
     }
     if (requested) return { ok: true, why: '玩家已经主动联系' };
+    const rowAt = rest.rowAt ?? null, parts = rest.parts ?? PARTS;
     const prev = messages.at(-2);
     if (rowAt && prev && partsBetween(rowAt(prev.pos), rowAt(last.pos), parts) >= 1) return { ok: true, why: '刚换了时段' };
     if (isNarrator(last)) return { ok: true, why: '旁白刚写完一段' };

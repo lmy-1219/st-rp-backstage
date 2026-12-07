@@ -13,7 +13,7 @@ import { absentPeople, pickContact } from './contacts.mjs';
 import { sharedMatter } from './matters.mjs';
 import { narrationOf, canonicalPart, PARTS } from './timeline.mjs';
 // slot.mjs 也 import 这里（旁白那一格读名单）：两边都只在调用时用对方，循环引用没事
-import { timelineFor, playModeOf, menuDays, paceFor, supplyEligibility } from './slot.mjs';
+import { timelineFor, playModeOf, menuDays, paceFor, supplyEligibility, pocketTime } from './slot.mjs';
 import { enteredSince, emptySegment, arrivalState, confirmFloorOf } from './landing.mjs';
 import { leadReady } from './eventlead.mjs';
 import { PER_PART } from './knock.mjs';
@@ -351,7 +351,8 @@ export function doorFor(store, records, chatKey, { present = [], recentUser = ''
     const already = offers.find(o => o.round === String(recentUser).slice(-300));
     const justBack = store.absences?.(chatKey)?.at(-1)?.from_pos;
     const reach = contacts?.enabled === false || !recentUser || (justBack != null && lastPos - justBack <= 8) ? null
-        : already ? reachable.find(p => p.person === already.person) : pickContact({ people: reachable, dayOf, lastPos, offers, minGap: contacts?.minGap ?? 16 });
+        : already ? reachable.find(p => p.person === already.person) : pickContact({ people: reachable, dayOf, lastPos, offers,
+            minGap: contacts?.minGap ?? 16, periodAt: offers.length ? pocketTime(timeline).periodAt : null });
     const input = { playMode: playModeOf(store, chatKey), board, pending, roster, relations, menu, visible, holds, request, messages, userName, recentUser,
         playerRequests: contactRequests(store, chatKey, messages), timeline: timeline ?? {}, present, reach, anchors, arrivals, arrivalHistory, knockLive: store.knockLiveFor?.(chatKey), knocks, members, pace: paceFor(store, chatKey), ...(confirmFloorOf(store, chatKey) == null ? {} : { confirmFloor: confirmFloorOf(store, chatKey) }) };
     const key = `${chatKey}:${createHash('sha1').update(JSON.stringify(input)).digest('hex')}`;

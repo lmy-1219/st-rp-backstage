@@ -20,7 +20,7 @@ import { normalizeRelations, leaderOf, personOf } from './relations.mjs';
 import { boardFor, sourceVersion, factBasis, factCurrent, factInput } from './board.mjs';
 import { capFresh, narratorHandoff, contactRequests } from './door.mjs';
 import { pendingFor } from './pending.mjs';
-import { timelineFor, paceFor, playModeOf, intimateSetup, intimateStopped } from './slot.mjs';
+import { timelineFor, paceFor, playModeOf, intimateSetup, intimateStopped, pocketTime, lazyBoardAt, confirmedSceneChange } from './slot.mjs';
 import { isOpenMatter, INTENT, closeIntents } from './matters.mjs';
 import { sameName, activeIntimate } from './setup.mjs';
 
@@ -551,7 +551,10 @@ export function knockNow(store, records, chatKey, { present = [], timeline = nul
     const summoned = !!c?.who && (!!c.playerRequest || c.source?.type === 'named' || !!c.handoff && c.avatar === c.handoff.avatar);
     if (c?.handoff && !c.who) return { ok: false, why: c.why };
     const cards = ctx.board().people.filter(p=>p.card && ['present','remote'].includes(p.status)).map(p=>p.name);
-    const timing = knockTiming({ messages, knocks, pace: paceFor(store, chatKey), present: cards, rowAt, parts: tl.parts, roster, relations, userName, maxTurns: auto.maxTurns, summoned, requested: !!c?.playerRequest, occasion: !summoned && !c?.occasionExempt });
+    const { periodAt } = pocketTime(tl);
+    const boardAt = lazyBoardAt(store, records, chatKey);
+    const sceneChangedSince = at => confirmedSceneChange(messages.filter(m => m.pos >= at), { periodAt, boardAt });
+    const timing = knockTiming({ messages, knocks, pace: paceFor(store, chatKey), present: cards, rowAt, parts: tl.parts, periodAt, sceneChangedSince, roster, relations, userName, maxTurns: auto.maxTurns, summoned, requested: !!c?.playerRequest, occasion: !summoned && !c?.occasionExempt });
     if (!timing.ok) return { ok: false, why: timing.why };
     if (!c?.who) return { ok: false, why: c?.why ?? '门上没人到时候' };
     return { ok: true, ...c, at: last.pos + 1, fp: last.fp, basisDay: tl.firmToday ?? tl.today };

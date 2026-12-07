@@ -900,10 +900,11 @@ export function buildBrief(s) {
         }
         return line;
     };
-    if (s.menu.length) out.push('', node?.目标 ? '【上一个节点里的事】' : '【上一张菜单的情况】', MENU_NOTE,
+    if (s.menu.length || s.handovers?.length) out.push('', node?.目标 ? '【上一个节点里的事】' : '【上一张菜单的情况】', MENU_NOTE,
         ...s.menu.flatMap(m => [`· ${Number.isSafeInteger(m.id) ? `[事${m.id}] ` : ''}${m.line ? `〔${m.line}〕` : ''}${m.who}「${m.title}」：${m.taken && m.status === 'shown' ? '拿出来了，玩家伸手了' : { waiting: '还排着，没放出来', pocket: '还排着，在口袋里', shown: '拿出来了', used: '用上了', sunk: '沉底了', sunk_told: '沉底了', void: '不成立了，撤了', expired: '没赶上，过期了' }[m.status] ?? m.status}`
             + ((m.taken ?? m.status === 'used') && ifTakenOf(m) ? ` → 往后：${ifTakenOf(m)}` : /sunk/.test(m.status) && ifSunkOf(m) ? `（没接：${ifSunkOf(m)}）` : ''),
-        ...(String(m.surface ?? '').trim() ? [`  露面：${clip(m.surface, 60)}`] : []), ...(oldSketch(m) ? [`  ${oldSketch(m)}`] : [])]));
+        ...(String(m.surface ?? '').trim() ? [`  露面：${clip(m.surface, 60)}`] : []), ...(oldSketch(m) ? [`  ${oldSketch(m)}`] : [])]),
+        ...(s.handovers ?? []).map(m => `· 事${m.id}「${m.title.replace(/\s+/g, ' ').trim()}」：上一份没作答，已不在菜单里，可在旧件里答留／换`));
     if (s.bringNext?.length) out.push('', '【上次你说下次要带上的】', ...s.bringNext.map(x => `· ${x}`));
     // 母题账和骰子（白皮书 §5.7：多样性只能来自程序掷骰＋用过的母题记账）
     if (s.motifs?.length) out.push('', '【用过的母题】（这一局出过的事按类数的，多的在前）', ...s.motifs.slice(0, 16).map(m => `· ${m.motif} ×${m.n}`));

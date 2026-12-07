@@ -1671,7 +1671,8 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
             const list = (planner?.provider ? people().filter(p => p.lastPos >= 0) : people()).filter(p => !(rel && leaderOf(rel, p.person, rosterNames)))
                 .flatMap(p => { const reason = sharedMatter(visible, { person: p.person, userName, same: sameWho }); return p.lastPos < 0 || reason ? [{ ...p, reason: reason ?? p.reason }] : []; });
             const pick = already ? list.find(p => p.person === already.person)
-                : pickContact({ people: list, dayOf, lastPos, offers, minGap: contacts?.minGap ?? 16 });
+                : pickContact({ people: list, dayOf, lastPos, offers, minGap: contacts?.minGap ?? 16,
+                    periodAt: offers.length ? pocketTime(historyTimeline).periodAt : null });
             if (pick && camera && cardOf(pick.person)) {
                 // 镜头不替有卡的人演：他进门的名单（door.mjs 的"可能来联系"），这一格不写他
             } else if (pick) {
@@ -3007,8 +3008,9 @@ export function timelineFor(store, records, chatKey, messages = store.currentMes
 
 // 按时间主件的确认日序与时段顺序编号。粗时段、冲突和楼后未定的时段都答不出精确位置。
 export function pocketTime(tl) {
-    const rows = new Map(tl.firmRows.map(r => [r.pos, r]));
-    const last = tl.firmRows.at(-1);
+    const firmRows = tl.firmRows ?? [];
+    const rows = new Map(firmRows.map(r => [r.pos, r]));
+    const last = firmRows.at(-1);
     const periodAt = pos => {
         const row = rows.get(pos);
         if (!row || row.unsure || !Number.isInteger(row.day) || (row === last && row.day !== tl.firmToday)) return null;
@@ -3016,6 +3018,28 @@ export function pocketTime(tl) {
         return partIndex < 0 ? null : { day: row.day, part: row.part, index: row.day * tl.parts.length + partIndex };
     };
     return { today: tl.firmToday, dayOf: tl.firmDayOf, periodAt };
+}
+
+// 确认过一次换场就算，即使后来回到原处。缺场面表或缺人物行时不凭空认作离场。
+export function confirmedSceneChange(messages, { periodAt, boardAt, parties = null, same = (a, b) => a === b }) {
+    const periods = new Set(messages.map(m => periodAt(m.pos)?.index).filter(Number.isInteger));
+    if (periods.size > 1) return true;
+    let place = null;
+    const seen = new Set();
+    for (const m of messages) {
+        const board = boardAt(m.pos);
+        const nextPlace = board?.camera?.place;
+        if (place && nextPlace && place !== nextPlace) return true;
+        place ??= nextPlace;
+        const people = board?.people ?? [];
+        const tracked = parties ? parties.map(who => [who, people.find(p => same(p.name, who))])
+            : people.map(p => [p.avatar ?? p.name, p]);
+        for (const [who, row] of tracked) {
+            if (row?.status === 'present' || row?.status === 'remote') seen.add(who);
+            else if (row && seen.has(who)) return true;
+        }
+    }
+    return false;
 }
 // 版本包含来源、手标、确认状态和折算结果，同锚点的日期供料随确认变化重组。
 function timeStatusOf(tl, pos = Infinity) {
@@ -3149,29 +3173,10 @@ export function promisesNow(store, records, chatKey, { visible, messages, dayOf,
     const { periodAt } = pocketTime(tl);
     const boardAt = lazyBoardAt(store, records, chatKey);
     // 从今天开头或说定的那楼开始。已换过时段或场面，后来回去也不重开让路。
-    const sameWindow = (p, parties) => {
-        const since = Math.max(todayFrom, p.r.pos ?? 0);
-        const window = messages.filter(m => m.pos >= since);
-        const periods = new Set(window.map(m => periodAt(m.pos)?.index).filter(Number.isInteger));
-        if (periods.size > 1) return false;
-        let place = null;
-        const seen = new Set();
-        for (const m of window) {
-            const board = boardAt(m.pos);
-            const nextPlace = board?.camera?.place;
-            if (place && nextPlace && place !== nextPlace) return false;
-            place ??= nextPlace;
-            for (const who of parties) {
-                const row = board?.people?.find(n => same(n.name, who));
-                if (row?.status === 'present' || row?.status === 'remote') seen.add(who);
-                else if (row && seen.has(who)) return false;
-            }
-        }
-        return true;
-    };
     const due = stages.filter(({ p, stage }) => {
         const parties = [...p.doers, ...p.with];
-        return stage === 'today' && parties.some(x => here.some(n => same(n, x))) && sameWindow(p, parties);
+        return stage === 'today' && parties.some(x => here.some(n => same(n, x)))
+            && !confirmedSceneChange(messages.filter(m => m.pos >= Math.max(todayFrom, p.r.pos ?? 0)), { periodAt, boardAt, parties, same });
     });
     const relatedOne = m => (m.promise_ref != null
         ? allStages.find(({ p, stage }) => p.id === m.promise_ref && (stage === 'today' || stage === 'soon'))
@@ -3692,6 +3697,7 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
     // taken：玩家接了没有（用上了，或拿出来以后玩家伸手了）——接了的带上"往后"，规划给它排后续（章程 F2）
     const unseen = m => replaced.has(m.plan_id) && (['waiting', 'pocket'].includes(m.status) || (m.status === 'void' && m.why === '被重新规划替换'));
     const menu = store.menuOf(chatKey).filter(m => !unseen(m)).map(m => ({ ...m, taken: takenOf(m, s.messages) }));
+    const handovers = last ? (store.menuHandovers?.(chatKey, last.id, through) ?? []).filter(m => !menu.some(row => row.id === m.id)) : [];
     const rerollTitles = replaced.size ? [...new Set(store.menuOf(chatKey, { all: true }).filter(unseen).map(m => m.title).filter(Boolean))].slice(0, 20) : [];
     let setupChanges = [];
     // 开局单改动跟这一串里最早那份比（连点几次重排，改动每次都点名）
@@ -3767,7 +3773,7 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
         money: moneyLines(buildLedger(s.visible, { roster: castNames, relation: rel }), { name: '全局', when: s.when, max: 8, roster: castNames, relation: rel }).slice(1),
         absent: s.people().map(p => ({ ...p, level: s.closenessOf(p.person).level, lastSeen: p.lastPos < 0 ? '（还没出场，never）' : relativeDay(s.today - s.dayOf(p.lastPos), s.ts),
             status: [personState(p.person)?.status ?? (p.lastPos < 0 ? 'never' : '外头'), personState(p.person)?.way, personState(p.person)?.place ? `确知在${personState(p.person).place}` : null].filter(Boolean).join('，') })),
-        menu, bringNext: last?.bring_next ? JSON.parse(last.bring_next) : [],
+        menu, handovers, bringNext: last?.bring_next ? JSON.parse(last.bring_next) : [],
         setup,
         intimateProgress: intimateProgressFor(store, records, chatKey, s),
         // 储备线平时只给名字和条件（O-22）；转向对得上、手上的线在用、最近聊到了的给全文

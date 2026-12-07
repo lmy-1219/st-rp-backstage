@@ -8,6 +8,11 @@ import { scaleOf, DAY } from './timescale.mjs';
 export const PACES = ['快', '中', '慢'];
 export const MID = '中';
 
+export function periodGapOpen(periodAt, from, to, minGap) {
+    const before = periodAt?.(from)?.index, after = periodAt?.(to)?.index;
+    return Number.isInteger(before) && Number.isInteger(after) ? after > before : to - from >= minGap;
+}
+
 // 用户、模型写的别的叫法 → 快／中／慢；认不出就是 null（当中档）
 export function paceName(v) {
     const s = String(v ?? '').replace(/\s+/g, '').replace(/^节奏[：:是]?/, '').replace(/(档|节奏|一点|一些|些)$/, '');

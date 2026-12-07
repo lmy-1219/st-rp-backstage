@@ -2,12 +2,13 @@
 // 挑谁：名册里会主动找人的（常联系、或还没出场但给了钩子的）；出场过的要隔至少一个剧情日没露面、
 // 手上还挂着和在场的人有关的事（他自己知道的）。路过的、不用的不挑。
 // 先后：档位（名册）＋还开着的事多少＋最近有没有来往（用户说：近期联系过、有未了的事、有共同目标、关系近的优先）。
-// 多久一次：一轮最多一个；两次之间至少隔几条消息；同一个人一个剧情日最多一次（还没出场的三天一次）。
+// 多久一次：一轮最多一个，两次之间要换时段（答不出时按楼数）；同一个人一个剧情日最多一次（还没出场的三天一次）。
 import { buildLedger, namedParties } from './money.mjs';
 import { expiredTodo } from './recall.mjs';
 import { roleOf, ROLE_WEIGHT } from './cast.mjs';
 import { isOpenMatter, LEAD, INTENT } from './matters.mjs';
 import { knowsByName, knownIn } from './records.mjs';
+import { periodGapOpen } from './tempo.mjs';
 
 const mentions = (r, names) => names.some(n => n && (r.holder_name === n || r.text.includes(n) || r.about === n
     || r.money?.from === n || r.money?.to === n));
@@ -67,10 +68,10 @@ export function absentPeople({ records, messages, present, userName = null, open
 }
 
 // 这一轮要不要递一个联系机会、递谁。dayOf：消息位置 → 第几天；offers：这个窗口以前递过的 [{person, day, at}]（at＝当时的消息条数）。
-export function pickContact({ people, dayOf, lastPos, offers = [], minGap = 16 }) {
+export function pickContact({ people, dayOf, lastPos, offers = [], minGap = 16, periodAt = null }) {
     const today = dayOf(lastPos);
     const last = offers.reduce((m, o) => Math.max(m, o.at), -Infinity);
-    if (lastPos - last < minGap) return null;
+    if (Number.isFinite(last) && !periodGapOpen(periodAt, last, lastPos, minGap)) return null;
     const rested = p => {
         const every = p.lastPos < 0 ? 3 : 1;
         return !offers.some(o => o.person === p.person && today - o.day < every);
