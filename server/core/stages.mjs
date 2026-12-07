@@ -6,10 +6,29 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import modelData from './models.json' with { type: 'json' };
 import { loadConfig, STAGES, EFFORTS, probeKey, EMBED_MODEL, embedProbeKey, sameKeyName, keyName, keyGroups, activeKey } from './config.mjs';
-import { IDLE_MS } from './model.mjs';
+import { IDLE_MS, modelRequest, usesNativeMessages } from './model.mjs';
 
 const tail = key => (key ? `…${key.length > 4 ? key.slice(-4) : ''}` : '');
 const cleanUrl = v => (typeof v === 'string' ? v.trim().replace(/\/+$/, '') : '');
+const CHANNEL_TIMEOUT_MS = 20000;
+const embedRequest = (baseUrl, apiKey, model) => ({
+    url: `${baseUrl}/embeddings`,
+    init: { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` }, body: JSON.stringify({ model, input: ['好'] }) },
+});
+const hasEmbedding = body => Array.isArray(body?.data?.[0]?.embedding) && body.data[0].embedding.length > 0;
+
+function testHttpReason(status, detail) {
+    if (status === 401) return '钥匙不对';
+    if (status === 403 || status === 429) {
+        if (/account.{0,40}exhaust|exhaust.{0,40}account|账号.{0,12}耗尽/i.test(detail)) return '渠道账号耗尽';
+        if (/exhaust|quota|credit|balance|额度|余额/i.test(detail)) return '额度用完';
+        return status === 403 ? '渠道拒绝访问' : '调用太频繁或额度用完';
+    }
+    if (status === 404) return '渠道没有这个型号';
+    if (status >= 500) return '渠道自己出错';
+    if (status === 408) return '请求超时';
+    return '渠道拒绝了请求';
+}
 
 export function matchModel(name, list) {
     if (typeof name !== 'string') return null;
@@ -215,7 +234,7 @@ export function createStagesAdmin({ home, db = null, fetchImpl = fetch, onKeys =
         inflight.set(id, pending);
         pending.request = (async () => { let result;
         try {
-            const r = await fetchImpl(`${k.baseUrl}/models`, { headers: { authorization: `Bearer ${k.apiKey}`, 'x-api-key': k.apiKey, 'anthropic-version': '2023-06-01' }, signal: AbortSignal.timeout(20000) });
+            const r = await fetchImpl(`${k.baseUrl}/models`, { headers: { authorization: `Bearer ${k.apiKey}`, 'x-api-key': k.apiKey, 'anthropic-version': '2023-06-01' }, signal: AbortSignal.timeout(CHANNEL_TIMEOUT_MS) });
             if (!r.ok) result = { models: [], error: `渠道回 ${r.status}` };
             else {
             const body = await r.json().catch(() => null);
@@ -229,6 +248,59 @@ export function createStagesAdmin({ home, db = null, fetchImpl = fetch, onKeys =
         return result;
         })();
         try { return await pending.request; } finally { if (inflight.get(id) === pending) inflight.delete(id); }
+    }
+
+    // 只发一次极短请求，直接报告这次结果。具体钥匙按同名组内从 1 起的序号选，可带 id 核对页面是否过期。
+    async function test({ stage, key, model, keyIndex = null, keyId: expectedId = null }) {
+        const started = performance.now();
+        let status = null;
+        const result = (ok, reason, served = null) => ({ ok, status, ms: Math.round(performance.now() - started), served, reason });
+        const config = loadConfig(home);
+        const s = Object.hasOwn(config.stages, stage) ? config.stages[stage] : null;
+        if (stage && !s) return result(false, '没有这个环节');
+        if (expectedId !== null && keyIndex === null) return result(false, '钥匙序号不对');
+        if (keyIndex !== null && (!key || !Number.isSafeInteger(keyIndex) || keyIndex < 1)) return result(false, '钥匙序号不对');
+        const k = keyIndex !== null ? groupOf(readRaw(), key)[keyIndex - 1]
+            : key ? config.keys.find(x => sameKeyName(x.name, key)) : s;
+        if (keyIndex !== null && (!k || (expectedId !== null && expectedId !== keyId(k)))) return result(false, '找不到这一把钥匙，请刷新钥匙簿');
+        const baseUrl = cleanUrl(k?.baseUrl), apiKey = k?.apiKey;
+        model = model == null ? s?.model : model.trim();
+        if (!baseUrl || !apiKey) return result(false, '还没有选好钥匙');
+        if (!model) return result(false, '先填一个要测的型号');
+
+        const secrets = new Set([apiKey, JSON.stringify(apiKey).slice(1, -1), encodeURIComponent(apiKey.toWellFormed())]);
+        const redact = value => {
+            let safe = typeof value === 'string' ? value : '';
+            for (const secret of secrets) safe = safe.replaceAll(secret, '［已隐藏］');
+            return safe.replace(/\s+/g, ' ').trim();
+        };
+        const fail = (reason, detail) => result(false, detail ? `${reason}（${detail.slice(0, 120)}）` : reason);
+        const signal = AbortSignal.timeout(CHANNEL_TIMEOUT_MS);
+        const embed = stage === 'embed';
+        const protocol = config.effortProbe[probeKey(baseUrl, model)] === 'output_config' ? { output_config: {} }
+            : s?.baseUrl === baseUrl && s.model === model ? s.extraBody : null;
+        const native = usesNativeMessages(baseUrl, protocol);
+        try {
+            const { url, init } = embed ? embedRequest(baseUrl, apiKey, model)
+                : modelRequest({ baseUrl, apiKey, model, max: 16, native, stream: false }, { system: '简短回答。', user: '只回一个字：好' });
+            const response = await fetchImpl(url, { ...init, signal, redirect: 'error' });
+            status = response.status;
+            const text = await response.text();
+            let body;
+            try { body = JSON.parse(text); } catch { /* 渠道有时回纯文本错误 */ }
+            if (!response.ok) {
+                const detail = redact(body?.error?.message ?? body?.message ?? (typeof body?.error === 'string' ? body.error : text));
+                return fail(testHttpReason(status, detail), detail);
+            }
+            const reply = native ? (Array.isArray(body?.content) ? body.content.find(part => part?.type === 'text')?.text : null)
+                : body?.choices?.[0]?.message?.content;
+            if (!(embed ? hasEmbedding(body) : typeof reply === 'string' && reply.trim())) return result(false, '渠道没有返回有效回应');
+            return result(true, null, redact(body?.model).slice(0, 200) || null);
+        } catch (error) {
+            const { name, message, cause } = error ?? {};
+            const timedOut = signal.aborted || name === 'TimeoutError' || /timeout|timed.out|ETIMEDOUT/i.test(String(cause?.code ?? message));
+            return fail(timedOut ? '连接渠道超时' : '连不上渠道', redact(message));
+        }
     }
 
     // 只有一把钥匙时（10/2 用户定为默认）：它调得了各环节推荐的型号吗？拉一次型号列表比一比（不调模型、不花钱）。
@@ -293,12 +365,10 @@ export function createStagesAdmin({ home, db = null, fetchImpl = fetch, onKeys =
             const id = embedProbeKey(k);
             if (id in done || !k.baseUrl || !k.apiKey) continue;
             try {
-                const r = await fetchImpl(`${k.baseUrl}/embeddings`, {
-                    method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${k.apiKey}` },
-                    body: JSON.stringify({ model: EMBED_MODEL, input: ['好'] }), signal: AbortSignal.timeout(20000),
-                });
+                const { url, init } = embedRequest(k.baseUrl, k.apiKey, EMBED_MODEL);
+                const r = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(CHANNEL_TIMEOUT_MS) });
                 const body = await r.json().catch(() => null);
-                if (r.ok && Array.isArray(body?.data?.[0]?.embedding) && body.data[0].embedding.length) found[id] = true;
+                if (r.ok && hasEmbedding(body)) found[id] = true;
                 else if (r.status >= 400 && r.status < 500) found[id] = false;
             } catch { /* 线路的毛病，下回再测 */ }
         }
@@ -306,5 +376,5 @@ export function createStagesAdmin({ home, db = null, fetchImpl = fetch, onKeys =
         return found;
     }
 
-    return { view, saveKey, useKey, removeKey, setStage, resetStage, models, probe, probeEmbeds, fit, useModel };
+    return { view, saveKey, useKey, removeKey, setStage, resetStage, models, test, probe, probeEmbeds, fit, useModel };
 }

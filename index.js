@@ -1712,6 +1712,10 @@ export function modelPickerHtml(model, result = {}, recommended = '', group = fa
       <small data-model-error>${escapeHtml(result.error ?? (list.length ? '' : '还没有型号列表，可先手填。'))}</small><span data-model-suggestion></span>
       <button class="menu_button" style="width:auto;white-space:nowrap" type="button" data-model-refresh title="重新读取渠道型号，拉不到仍可手填。">刷新列表</button></span>`;
 }
+function stageTestHtml() {
+    return `<button class="menu_button" style="width:auto;white-space:nowrap" type="button" data-stage-test title="真发一句最短的话测钥匙，花一点点钱">测一下</button>
+      <small data-stage-test-result role="status" style="overflow-wrap:anywhere"></small>`;
+}
 export function stageGroupsHtml(value, lists = {}) {
     return (value.groups ?? []).map(group => {
         const selected = stageGroupState(value.stages, group.ids);
@@ -1772,12 +1776,17 @@ async function openStages() {
               ${fitted ? (fitted.missing.length ? `<div style="margin:.3em 0"><small>这几格的型号它调不了：${fitted.missing.map(x => `${escapeHtml(x.name)}（${escapeHtml(x.model)}）`).join('、')}。</small>
                 <div style="display:flex;gap:.4em;flex-wrap:wrap;align-items:center"><select class="text_pole" data-f="fitmodel" style="flex:1 1 14em">${fitted.models.map(m => `<option>${escapeHtml(m)}</option>`).join('')}</select>
                 <button class="menu_button" style="flex:0 0 auto;white-space:nowrap" data-st="use-model" type="button" title="统一选用此型号，建议确认适合各环节。">调不了的这几格都换成它</button></div></div>` : '<div><small>推荐的型号它都调得了。</small></div>') : ''}</div>` : ''}
-            ${v.keyGroups.map(({ name, entries }) => `<div style="margin:.4em 0"><b>${escapeHtml(name)}</b>
-              ${entries.map(k => `<div style="display:flex;gap:.5em;align-items:center;margin:.25em 0 .25em 1em">
+            ${v.keyGroups.map(({ name, entries }) => {
+                const model = v.stages.find(s => s.id !== 'embed' && s.key === name && s.model)?.model ?? '';
+                return `<div style="margin:.4em 0"><b>${escapeHtml(name)}</b>
+              ${entries.map((k, index) => `<div data-stage-test-key="${escapeHtml(name)}" data-key-index="${index + 1}" data-key-id="${k.id}" style="display:flex;gap:.5em;align-items:center;flex-wrap:wrap;margin:.25em 0 .25em 1em">
                 <small style="flex:1;overflow-wrap:anywhere">${escapeHtml(k.baseUrl)} · ${escapeHtml(k.tail)}${k.active ? ' · 在用' : ''}</small>
+                <input class="text_pole" data-stage-test-model aria-label="测试型号" placeholder="测试型号" maxlength="200" style="flex:0 1 12em" value="${escapeHtml(model)}">
+                ${stageTestHtml()}
                 <button class="menu_button" style="width:auto;white-space:nowrap" data-st="use-key" data-name="${escapeHtml(name)}" data-key-id="${k.id}" title="让用这条线路的环节改用这把钥匙。" type="button"${k.active ? ' disabled' : ''}>用这把</button>
                 <button class="menu_button" style="width:auto;white-space:nowrap" data-st="remove-key" data-name="${escapeHtml(name)}" data-key-id="${k.id}" data-tail="${escapeHtml(k.tail)}" title="从钥匙簿删除这把钥匙。" type="button">删</button>
-              </div>`).join('')}</div>`).join('') || '<p><small>还没有。原来配置里的钥匙照样在用（"跟着原配置"）。</small></p>'}
+              </div>`).join('')}</div>`;
+            }).join('') || '<p><small>还没有。原来配置里的钥匙照样在用（"跟着原配置"）。</small></p>'}
             ${v.wanted?.length ? `<p style="color:var(--warning,orange)"><small>还缺这几把钥匙：${v.wanted.map(n => `「${escapeHtml(n)}」`).join('、')}。照这个名字存进钥匙簿，用到它的环节就通了。</small></p>` : ''}
             <small>同名再存一把会加进来并设为在用，旧的留着可切回。</small>
             <div style="display:flex;gap:.4em;flex-wrap:wrap;margin:.4em 0">
@@ -1792,6 +1801,7 @@ async function openStages() {
               <div style="display:flex;gap:.4em;flex-wrap:wrap;align-items:center;margin-top:.3em">
                 <select class="text_pole" data-f="key" style="flex:0 0 9em">${keyOpts(s.key)}</select>
                 ${modelPickerHtml(s.model,lists[s.id],s.recommended)}
+                ${stageTestHtml()}
                 <label><small>入</small> <input class="text_pole" data-f="in" value="${s.priceInPerM}" style="width:4.5em;display:inline-block"></label>
                 <label><small>出</small> <input class="text_pole" data-f="out" value="${s.priceOutPerM}" style="width:4.5em;display:inline-block"></label>
                 <small>美元／百万</small>
@@ -1809,6 +1819,30 @@ async function openStages() {
     const pickerRow = target => target.closest('[data-model-group], [data-stage]');
     const pickerStage = row => row.dataset.stage ?? v.groups.find(g=>g.id===row.dataset.modelGroup).ids[0];
     const pickerKey = row => row.querySelector('[data-group-key], [data-f="key"]')?.value || null;
+    const testRow = target => target.closest('[data-stage-test-key], [data-stage]');
+    const clearTest = target => {
+        const result = testRow(target)?.querySelector('[data-stage-test-result]');
+        if (result) result.textContent = '';
+    };
+    const testConnection = async button => {
+        const row = testRow(button), result = row.querySelector('[data-stage-test-result]');
+        const { stageTestKey, keyIndex, keyId, stage } = row.dataset;
+        const model = row.querySelector('[data-stage-test-model], [data-model-input]').value.trim();
+        if (!model) { result.textContent = '先填一个要测的型号'; return; }
+        const body = stageTestKey ? { key: stageTestKey, keyIndex: Number(keyIndex), keyId, model }
+            : { stage, key: pickerKey(row), model };
+        button.disabled = true;
+        const waiting = '在测，等渠道回应……';
+        result.textContent = waiting;
+        try {
+            const r = await api('stage-test', body);
+            if (result.textContent !== waiting) return;
+            result.textContent = r.ok ? `通了，${(r.ms / 1000).toFixed(1)} 秒${r.served ? `，回应型号 ${r.served}` : ''}`
+                : `不通：${r.reason}${r.status ? `（${r.status}）` : ''}`;
+        } catch (error) {
+            if (result.textContent === waiting) result.textContent = error.name === 'TimeoutError' ? '不通：等待后台超时' : '不通：后台没能完成连接测试';
+        } finally { button.disabled = false; }
+    };
     const suggest = picker => {
         const row=pickerRow(picker), list=lists[pickerStage(row)]?.models??[], input=picker.querySelector('[data-model-input]');
         const hit=list.includes(input.value)?null:matchListedModel(input.value,list), note=picker.querySelector('[data-model-suggestion]');
@@ -1822,19 +1856,22 @@ async function openStages() {
         picker.outerHTML=modelPickerHtml(model,result,v.stages.find(s=>s.id===id)?.recommended,!!row.dataset.modelGroup);
     };
     box.addEventListener('input',event=>{
+        if (event.target.matches('[data-stage-test-model], [data-model-input]')) clearTest(event.target);
         const picker=event.target.closest('[data-model-picker]');if(!picker)return;
         if(event.target.matches('[data-model-search]'))for(const option of picker.querySelector('[data-model-select]').options)option.hidden=!!option.value&&option.value!=='__manual__'&&!option.textContent.toLowerCase().includes(event.target.value.toLowerCase());
         if(event.target.matches('[data-model-input]'))suggest(picker);
     });
     box.addEventListener('change', async event => { try {
+        if (event.target.matches('[data-model-select], [data-f="key"]')) clearTest(event.target);
         if(event.target.matches('[data-model-select]')){const picker=event.target.closest('[data-model-picker]'),input=picker.querySelector('[data-model-input]');input.hidden=event.target.value!=='__manual__';if(input.hidden)input.value=event.target.value;suggest(picker);}
         if(event.target.matches('[data-group-key], [data-f="key"]'))await refreshPicker(pickerRow(event.target));
         if(event.target.matches('[data-summary-batch]')){await api('tuning',{set:'extractor.batch',value:event.target.value===''?null:Number(event.target.value)});v=await api('stages',{});event.target.value=v.batch;}
         if(event.target.matches('[data-advisor-enabled]')) { await api('tuning',{set:'advisor.enabled',value:event.target.checked});v=await api('stages',{});draw(); }
     }catch(e){globalThis.toastr?.error(e.message);} });
     box.addEventListener('click', async event => {
+        if (event.target.hasAttribute('data-stage-test')) { await testConnection(event.target); return; }
         if(event.target.hasAttribute('data-model-refresh')){try{await refreshPicker(pickerRow(event.target),true);}catch(e){globalThis.toastr?.error(e.message);}return;}
-        if(event.target.dataset.modelUse){const picker=event.target.closest('[data-model-picker]');picker.querySelector('[data-model-input]').value=event.target.dataset.modelUse;const select=picker.querySelector('[data-model-select]');select.value=event.target.dataset.modelUse;picker.querySelector('[data-model-input]').hidden=true;suggest(picker);return;}
+        if(event.target.dataset.modelUse){clearTest(event.target);const picker=event.target.closest('[data-model-picker]');picker.querySelector('[data-model-input]').value=event.target.dataset.modelUse;const select=picker.querySelector('[data-model-select]');select.value=event.target.dataset.modelUse;picker.querySelector('[data-model-input]').hidden=true;suggest(picker);return;}
         const groupId=event.target.dataset.groupSave;
         if(groupId){const group=v.groups.find(g=>g.id===groupId),row=event.target.closest('[data-model-group]');try{v=await saveStageGroup(group.ids,{key:row.querySelector('[data-group-key]').value,model:row.querySelector('[data-group-model]').value},api);draw();}catch(e){v=await api('stages',{});draw();globalThis.toastr?.error('本组未全部保存：'+e.message);}return;}
         const act = event.target?.dataset?.st;

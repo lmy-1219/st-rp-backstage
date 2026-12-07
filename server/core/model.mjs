@@ -25,6 +25,7 @@ const hitLimit = reason => /^(length|max_tokens)$/i.test(String(reason ?? ''));
 // 原生接口会把思考摘要一段段转过来（最长 4 秒一段），连接就一直活着。摘要只当心跳，读到就丢，不存、不给谁看（用户只要结果）。
 // 中转不认原生接口（404／405）就记下这个地址，退回兼容接口。
 const noNative = new Set();
+export const usesNativeMessages = (baseUrl, extraBody) => !!extraBody?.output_config && !noNative.has(baseUrl);
 const errorCodes = new Set(['UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT','UND_ERR_CONNECT_TIMEOUT','UND_ERR_SOCKET','UND_ERR_ABORTED','ECONNRESET','ECONNREFUSED','ETIMEDOUT','ENOTFOUND','EAI_AGAIN','EPIPE','ABORT_ERR','ERR_STREAM_PREMATURE_CLOSE']);
 const finishReasons = new Set(['stop','length','max_tokens','end_turn','stop_sequence','tool_calls','function_call','content_filter','refusal','pause_turn','model_context_window_exceeded']);
 const causeCode = error => { for (let n = 0; error && n < 8; n++, error = error.cause) if (errorCodes.has(error.code)) return error.code; return null; };
@@ -36,6 +37,29 @@ async function readBody(response, observe) {
     return text + decoder.decode();
 }
 
+export function modelRequest({ baseUrl, apiKey, model, max, native, stream, temperature = null, extraBody = null, heartbeat = false }, { system, user, messages = null }) {
+    const conversation = messages ?? [{ role: 'user', content: user }];
+    if (!Array.isArray(conversation) || !conversation.length || conversation.some(m => !['user', 'assistant'].includes(m?.role) || typeof m.content !== 'string')) throw new Error('model_bad_messages');
+    const { reasoning_effort: _drop, ...rest } = extraBody && typeof extraBody === 'object' ? extraBody : {};
+    const body = native
+        ? {
+            model, max_tokens: max, stream, system, messages: conversation, ...rest,
+            ...(heartbeat ? { thinking: { ...(rest.thinking ?? {}), type: 'adaptive', display: 'summarized' } } : {}),
+        }
+        : {
+            model, max_tokens: max, stream,
+            ...(stream ? { stream_options: { include_usage: true } } : {}),
+            messages: [{ role: 'system', content: system }, ...conversation],
+            ...(Number.isFinite(temperature) ? { temperature } : {}),
+            ...(extraBody && typeof extraBody === 'object' ? extraBody : {}),
+        };
+    if (messages) body.messages = native ? conversation : [{ role: 'system', content: system }, ...conversation];
+    const headers = native
+        ? { 'content-type': 'application/json', 'x-api-key': apiKey, authorization: `Bearer ${apiKey}`, 'anthropic-version': '2023-06-01' }
+        : { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` };
+    return { url: `${baseUrl}${native ? '/messages' : '/chat/completions'}`, init: { method: 'POST', headers, body: JSON.stringify(body) } };
+}
+
 // maxCap：写到上限放大重来时至多放到多少（默认 MAX_OUT；想得多、写得长的活可以给更大的，按实际用量计费）。
 // heartbeat：走原生接口时要不要思考摘要当心跳（默认要；关了想久了会被中转掐断）。
 export function createModelClient({ baseUrl, apiKey, model, temperature = null, maxOutputTokens = 4000, extraBody = null, timeoutMs = TOTAL_MS, stream = true, idleMs = IDLE_MS, maxCap = MAX_OUT, heartbeat = true }) {
@@ -44,40 +68,16 @@ export function createModelClient({ baseUrl, apiKey, model, temperature = null, 
     const firstMax = thinks ? Math.max(maxOutputTokens, 8000) : maxOutputTokens;
     const firstIdle = thinks ? Math.max(idleMs, THINK_IDLE_MS) : idleMs;
     const total = Math.max(Number(timeoutMs) || 0, TOTAL_MS);
-    const wantsNative = () => stream && !!extraBody?.output_config && !noNative.has(baseUrl);
-
-    async function once(max, { system, user, messages = null }, observe) {
-        const native = wantsNative();
-        const conversation = messages ?? [{ role: 'user', content: user }];
-        if (!Array.isArray(conversation) || !conversation.length || conversation.some(m => !['user', 'assistant'].includes(m?.role) || typeof m.content !== 'string')) throw new Error('model_bad_messages');
-        const { reasoning_effort: _drop, ...rest } = extraBody && typeof extraBody === 'object' ? extraBody : {};
-        const body = native
-            ? {
-                model, max_tokens: max, stream: true, system, messages: conversation, ...rest,
-                ...(heartbeat ? { thinking: { ...(rest.thinking ?? {}), type: 'adaptive', display: 'summarized' } } : {}),
-            }
-            : {
-                model, max_tokens: max, stream,
-                ...(stream ? { stream_options: { include_usage: true } } : {}),
-                messages: [{ role: 'system', content: system }, ...conversation],
-                ...(Number.isFinite(temperature) ? { temperature } : {}),
-                ...(extraBody && typeof extraBody === 'object' ? extraBody : {}),
-            };
-        if (messages) body.messages = native ? conversation : [{ role: 'system', content: system }, ...conversation];
+    async function once(max, prompt, observe) {
+        const native = stream && usesNativeMessages(baseUrl, extraBody);
+        const { url, init } = modelRequest({ baseUrl, apiKey, model, max, native, stream, temperature, extraBody, heartbeat }, prompt);
         // 响应头 idleMs 还不来（实测中转偶尔整个挂住，底层要干等五分钟才报 fetch failed），就当这次没连上，再连一次。
         const send = async () => {
             observe({ stage: '发出', outputChars: 0, finishReason: null, send: true });
             const gave = new AbortController();
             const first = setTimeout(() => gave.abort(new Error('model_no_response')), idleMs);
             try {
-                const response = await fetch(native ? `${baseUrl}/messages` : `${baseUrl}/chat/completions`, {
-                    method: 'POST',
-                    headers: native
-                        ? { 'content-type': 'application/json', 'x-api-key': apiKey, authorization: `Bearer ${apiKey}`, 'anthropic-version': '2023-06-01' }
-                        : { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
-                    body: JSON.stringify(body),
-                    signal: AbortSignal.any([AbortSignal.timeout(total), gave.signal]),
-                });
+                const response = await fetch(url, { ...init, signal: AbortSignal.any([AbortSignal.timeout(total), gave.signal]) });
                 observe({ headers: true, httpStatus: response.status });
                 return response;
             } catch (error) {
@@ -92,7 +92,7 @@ export function createModelClient({ baseUrl, apiKey, model, temperature = null, 
         // 中转偶尔回"暂时不可用"（503 之类，实测隔几秒就好）：等 3 秒再要一次
         if ([502, 503, 504, 529].includes(response.status)) { await readBody(response, observe).catch(error => observe({ requestEnd: 'error', errorCode: causeCode(error) })); observe({ requestEnd: 'retry' }); await new Promise(r => setTimeout(r, RETRY_WAIT_MS.value)); response = await send(); }
         if (native) {
-            if ([404, 405].includes(response.status)) { noNative.add(baseUrl); return once(max, { system, user, messages }, observe); }   // 中转没有原生接口：退回兼容接口
+            if ([404, 405].includes(response.status)) { noNative.add(baseUrl); return once(max, prompt, observe); }   // 中转没有原生接口：退回兼容接口
             if (!response.ok) throw new Error(`model_http_${response.status}: ${(await readBody(response, observe)).slice(0, 300)}`);
             return readNative(response, idleMs, firstIdle, observe);
         }

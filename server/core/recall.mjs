@@ -1,4 +1,5 @@
 import { personWord, renderPronouns } from './pronoun.mjs';
+import { sameSource } from '../extension/source-valid.mjs';
 // 发言前那一格的真实内容：只从"这个角色当时在场、所以知道"的记录里挑，
 // 挑和眼下有关的旧事＋和眼下有关的长期状态＋他自己还开着的事。
 // 纯程序，不调模型：renderPlain 直接写成几行（原话片段为主，调研 24 §四-5）；
@@ -6,7 +7,7 @@ import { personWord, renderPronouns } from './pronoun.mjs';
 // repeatedPhrases 留着备用，不再放进格子（否定式提醒对前台无效）。
 
 import { elapsedUnits, relativeUnit, scaleOf, DAY, timeEvidence, FORWARD } from './timescale.mjs';
-import { similar, knowsByName } from './records.mjs';
+import { bareText, similar, knowsByName } from './records.mjs';
 import { uniqueSentences } from './mood.mjs';
 
 const RECENT_WINDOW = 30;      // 最近这么多条消息里的事前台自己看得见，不再重复
@@ -448,6 +449,89 @@ function clusters(positions) {
 const clashes = r => (Array.isArray(r?.known) ? r.known : []).filter(k => k?.clash);
 export const withClash = r => (clashes(r).length ? { ...r, text: `${String(r.text).replace(/[。．.]+$/, '')}（这是当时的说法，和「${clashes(r).map(k => k.title).join('」「')}」对不上，以那条为准）` } : r);
 
+const PUT_IN = '放进|塞进|装进|收进|放入|塞入|装入|放到|放在|进';
+const HAND_OVER = '交给|递给|交到|送到|交还|归还';
+const TAKE_AWAY = '带走|拿走|取走';
+const DRY = '烘干|晾干|晒干|吹干';
+const ACTION = `${PUT_IN}|${HAND_OVER}|${TAKE_AWAY}|${DRY}|放|塞|交`;
+const OBJECT = '[\\p{L}\\p{N}]{1,20}';
+const OBJECTS = '[\\p{L}\\p{N}、]{1,48}?';
+const placeName = text => (text ?? '').replace(/(?:里面|里边|里|内|中)$/, '').replace(/^(?:进去|去|那里|这里)$/, '');
+const ACTION_KIND = new Map(Object.entries({ put: PUT_IN + '|放|塞', hand: HAND_OVER + '|交', take: TAKE_AWAY, dry: DRY })
+    .flatMap(([kind, verbs]) => verbs.split('|').map(verb => [verb, kind])));
+const QUESTION = new RegExp(`^(?<object>${OBJECT}?)(?<aux>(?:是不是|有没有|有没|是否|已经|也该|该|还|都|也)*)(?<verb>怎么样|咋样|怎样|如何|在不在|还在|处理好|处理完|办好|做好|${ACTION}|在)(?<place>${OBJECT}?)??(?<end>了没有|了没|了吗|了么|了吧|没有|吗|么|了)?$`, 'u');
+const DONE = new RegExp(`^(?:[^把将]{0,18}[把将])?(?<objects>${OBJECTS})(?<already>已经|已)?(?<verb>${ACTION})(?<done>了)?(?<place>${OBJECT}?)?(?<finished>了)?$`, 'u');
+const QUOTE_OBJECTS = new RegExp(`^[^把]{0,18}把(${OBJECTS})(?:(?:团|卷|叠)(?:在一起|成一[团叠捆堆])|${ACTION})`, 'u');
+const NON_FACT = new RegExp(`没|尚未|别|并非|不是|打算|计划|准备|想要|想把|要把|要将|将要|会把|可以|应该|如果|假如|可能|似乎|差点|据说|(?:未|不|会|要)(?:${ACTION})|(?:吧|的话|就好|就行)$|[?？]`);
+const REMOVED = /^(?:自己)?(?:脱|换)下(?:来)?的/;
+const actionObjects = text => text.replace(REMOVED, '').split(/和|以及|、/).map(t => t.replace(REMOVED, ''));
+
+function askedAction(text) {
+    const questions = [];
+    for (const [, raw, stop] of String(text).matchAll(/([^。！？!?；;\n，,]+)([。！？!?；;\n，,]|$)/g)) {
+        const clause = raw.replace(/\s/g, '').replace(/^[“「『"]|[”」』"]$/g, '');
+        const prefix = /^(?:你|他|她)?(有没有|有没|是不是|是否)(?:把|将)?/.exec(clause);
+        const q = QUESTION.exec(prefix ? clause.slice(prefix[0].length) : clause)?.groups;
+        if (!q) continue;
+        const kind = ACTION_KIND.get(q.verb);
+        const asksDone = /有没/.test(prefix?.[1] ?? q.aux);
+        const interrogative = !!prefix || asksDone || /[吗么没]/.test(q.end ?? '') || /[？?]/.test(stop);
+        const asksStatus = !kind && /^(?:怎么样|咋样|怎样|如何|在不在)$/.test(q.verb);
+        if (!interrogative && !asksStatus) continue;
+        // 单问「放进去吗」也可能是征求安排。动作问句要有已办问法。
+        if (kind && !asksDone && !/^(?:了|没有)/.test(q.end ?? '')) continue;
+        const worn = /^(?:你|他|她)?(?:昨天|昨晚|前天|原先|原来|之前)?穿来的/.exec(q.object);
+        const object = worn ? q.object.slice(worn[0].length) : q.object;
+        if (!object || /^(?:这|那)(?:个|件|条)?$|^(?:它|他|她|东西|事情)$/.test(object)) continue;
+        const place = placeName(q.place);
+        if (place && kind !== 'put' && kind !== 'hand' && !/^(?:还在|在不在|在)$/.test(q.verb)) continue;
+        questions.push({ object, worn: !!worn, kind, place });
+    }
+    return questions.length === 1 ? questions[0] : null;
+}
+
+function doneActions(r) {
+    if (!['做', '了结', '改变'].includes(r.type) || r.tense === '将来' || r.todo || r.promise || r.guess || r.fabricated || clashes(r).length
+        || (r.type === '了结' && r.outcome && r.outcome !== '做了')) return [];
+    return bareText(r.text).split(/[，,。；;！？!\n]/).flatMap(part => {
+        const clause = part.trim();
+        if (NON_FACT.test(clause)) return [];
+        const a = DONE.exec(clause)?.groups;
+        if (!a || !(a.already || a.done || a.finished || r.outcome === '做了')) return [];
+        const kind = ACTION_KIND.get(a.verb);
+        const place = placeName(a.place);
+        if (place && kind !== 'put' && kind !== 'hand') return [];
+        return [{ r, kind, place, verb: a.verb, removed: REMOVED.test(a.objects),
+            objects: actionObjects(a.objects) }];
+    });
+}
+
+function recallDoneAction(question, candidates, usable) {
+    const q = askedAction(question);
+    if (!q) return null;
+    const actions = candidates.filter(usable).flatMap(doneActions);
+    const matches = actions.filter(a => a.verb !== '进' && (!q.kind || a.kind === q.kind || q.kind === 'dry' && a.kind === 'put')
+        && (!q.place || a.place === q.place));
+    // 同楼的泛述要能从自己的引句指回具体物件，才能用具体去处补它。
+    const summaryFor = (a, object) => actions.find(b => b.r !== a.r && !a.r.source_basis && !b.r.source_basis && sameSource(a.r, b.r)
+        && b.kind === a.kind && b.place && a.place.endsWith(b.place)
+        && (a.place === b.place ? b.verb === '进' : /^\p{Script=Han}{2,}$/u.test(b.place))
+        && (b.objects.includes(object) || b.r.quotes?.some(t => {
+            const span = QUOTE_OBJECTS.exec(t)?.[1];
+            return span && actionObjects(span).join('、') === a.objects.join('、');
+        })));
+    const exact = matches.filter(a => (!q.worn || a.removed) && a.objects.includes(q.object));
+    if (exact.length === 1) return { r: exact[0].r, summary: summaryFor(exact[0], q.object)?.r };
+    if (exact.length || !q.worn) return null;
+    // 「穿来的」只接同楼引句能对上的「脱下的」物件。简称必须对上完整词尾，且只能有一个候选。
+    const short = q.object.replace(/子$/, '');
+    const referred = matches.filter(a => a.removed).flatMap(a => a.objects.filter(o => short && o.endsWith(short)).flatMap(o => {
+        const summary = summaryFor(a, o);
+        return summary ? [{ r: a.r, summary: summary.r }] : [];
+    }));
+    return referred.length === 1 ? referred[0] : null;
+}
+
 export function selectMaterial({ name, present = [], messages, records: given, openIdeaIds, recent = [], recentUser = '', queryKeys = [],
     queryWide = [], sense = null, recalled = new Map(), timeMarks = [], timeRecs = null, anchors = null, sawAt = null, avatar = null, pool: wantPool = false,
     skipOpen = null, more = false, scale = 1, timeScale = DAY, tag = null, boardAt = null, timeStart = null, dayOf = null, knowsRecord }) {
@@ -551,17 +635,27 @@ export function selectMaterial({ name, present = [], messages, records: given, o
             .sort((a, b) => b.pos - a.pos).slice(0, LESSON_MAX).sort((a, b) => a.pos - b.pos);
         lessons.forEach(r => used.add(r.id));
     }
+    // 明确回问物件时，在已有名额内保留一条具体动作。已有泛述占位时，两条都留。
+    const done = recallDoneAction(recentUser, candidates, r => r.pos < lastPos && !r.source_unknown
+        && !used.has(r.id) && !isStale(r.id) && (!knowsRecord || knowsRecord(r)));
+    const take = (rows, limit) => {
+        const top = rows.slice(0, limit);
+        if (!done || top.includes(done.r)) return top;
+        if (top.length === limit) top.splice(limit > 1 && top.at(-1) === done.summary ? limit - 2 : limit - 1, 1);
+        top.push(done.r);
+        return top;
+    };
     // 用户那句里每一件事最对得上的那条，先占位（一件事至少想起一条）
     const leadRecs = leads.map(l => candidates.find(r => r.id === l.id)).filter(r => r && relevance.get(r.id) > 0 && !isStale(r.id) && !used.has(r.id));
     const order = [...new Set([...senseFirst, ...leadRecs, ...ranked.filter(r => !isStale(r.id))])].filter(r => !used.has(r.id));
-    const hits = order.slice(0, n(more ? MORE.recall : MAX_RECALL)).sort((a, b) => a.pos - b.pos);
+    const hits = take(order, n(more ? MORE.recall : MAX_RECALL)).sort((a, b) => a.pos - b.pos);
     hits.forEach(r => used.add(r.id));
     // 纯程序那一格少给几条（D-100 起第一个开口的人更常拿到它，得读着顺、不像流水账）：按相关度取前 5 条；原话只给最相关的两条。
     // 不按"够不上最相关那条的几成"筛：字面打的分分不清真相关和撞了词（实测"今晚谁睡沙发"筛掉了四百条前沙发弹簧断了，
     // "排异又犯了"却留下了只沾"神经接口"的芯片）。组装那条路照旧用 hits（候选宽一点，挑由模型来）。
     const firsts = [...new Set([...senseFirst, ...leadRecs])].filter(r => hits.includes(r));
     const byScore = [...firsts, ...hits.filter(r => !firsts.includes(r)).sort((a, b) => relevance.get(b.id) - relevance.get(a.id))];
-    const plainHits = byScore.slice(0, n(more ? MORE.plain : PLAIN_MAX)).sort((a, b) => a.pos - b.pos);
+    const plainHits = take(byScore, n(more ? MORE.plain : PLAIN_MAX)).sort((a, b) => a.pos - b.pos);
     const quoted = new Set(byScore.slice(0, 2).map(r => r.id));
 
     // 长期或永久的改变：只在和眼下有关、或他刚到场时给。每轮都给会被前台当成每轮都要处理的事

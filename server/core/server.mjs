@@ -841,6 +841,15 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             if (!s) bad('stages_unavailable');
             return s.models({ stage: str(b.stage, 'stage', { optional: true, max: 40 }), key: str(b.key, 'key', { optional: true, max: 40 }), refresh: b.refresh === true });
         },
+        'POST /v1/stage-test': b => {
+            const s = settings().stages;
+            if (!s) bad('stages_unavailable');
+            return s.test({
+                stage: str(b.stage, 'stage', { optional: true, max: 40 }), key: str(b.key, 'key', { optional: true, max: 40 }),
+                model: str(b.model, 'model', { optional: true, max: 200 }), keyIndex: b.keyIndex ?? null,
+                keyId: str(b.keyId, 'keyId', { optional: true, max: 12 }),
+            });
+        },
         // 测这一环节此刻的型号经这条线传不传得过去思考档（真调一两次极短的，几分钱）
         'POST /v1/stage-probe': async b => {
             const s = settings().stages;
@@ -1320,7 +1329,7 @@ function readBody(req) {
 }
 
 const globalRoutes = new Set([
-    'health', 'timings', 'camera-card', 'stages', 'stages-fit', 'stage-models', 'stage-probe', 'update', 'tuning',
+    'health', 'timings', 'camera-card', 'stages', 'stages-fit', 'stage-models', 'stage-test', 'stage-probe', 'update', 'tuning',
     'material-pack-upload', 'material-pack-git', 'opening-pack-upload', 'opening-pack-git', 'opening-pack', 'sys-muted',
 ]);
 const mismatch = () => { throw Object.assign(new Error('window-mismatch'), { status: 409 }); };
