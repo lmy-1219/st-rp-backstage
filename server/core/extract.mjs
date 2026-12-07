@@ -54,7 +54,8 @@ export const SYSTEM_PROMPT = `你在给一部长篇角色扮演做"记账"。这
 - "提起"：数组，可不填。这条说到的是【已知的】里哪几条（开局前就发生过的事、世界书里写着的人和物），填编号。提起已知的事本身不记；只有说出了设定里没有的新内容、新说法，或者当事人头一回对某人讲起，才记一条并填"提起"——这条账是"他提起了那件事、说了什么"，不是那件事又发生了一遍。
 - "不一样"：填了"提起"、而这条说的和已知的那条对不上（时间、数目、谁做的、东西归谁、结局）时填 true——照原文记，不要替它改成已知的说法，也不要替已知的改。
 - "过时"：数组，可不填。【已知的】里写的是开场那会儿的情形、到这条就不再成立的，填编号：某人不知道某事，这里有人当面讲给了他；某人以为谁死了，这里见到了活人；两人还没见过面，这里见上了；某人还蒙在鼓里，这里知道了；写着"说不清""没弄清""不知道为什么"的事，这里有人查明了、给出了说法（看了病有了诊断、找到了原因）；标着"压着没说"的，知道的人在这条里当面把它说出口了（只是提起要不要说、旁敲侧击、心里想说不算）。只认这条里真发生了的；只提了一句、没讲明白的不算。
-- "接上"：可选数组，写与【还开着的】某条的关系：{"编号": 数字, "关系": "回答"/"改掉"/"同一件"}。回答记答复、答应或推掉，不代表办事已完成；改掉记相反说法或替换原约定、状态；同一件表示已记过且没有新内容，只输出带它的这一条。办事有了实际结果，用"了结"对应那件请求或约定；答应去办另记约定，保留要办的完整事情。双方都在本次输出里的，编号写"本段N"，N从1数。
+- "接上"：可选数组，写与【还开着的】某条的关系：{"编号": 数字, "关系": "回答"/"改掉"/"同一件"/"推掉"}。回答记答复、答应，不代表办事已完成；改掉记相反说法或替换原约定、状态；同一件表示已记过且没有新内容，只输出带它的这一条。办事有了实际结果，用"了结"对应那件请求或约定；答应去办另记约定，保留要办的完整事情。双方都在本次输出里的，编号写"本段N"，N从1数。
+- 推掉记当场明确回绝同一提议、要求或行动，明确拒绝其中一部分也算；赌气、玩笑、嘴硬、延后再议不算。
   证实＝猜的那个人亲眼见到了、或者有人当面告诉了他，他猜对了；否定＝他猜错了（"关系"写"证实"或"否定"）。证实、否定只接【还开着的】里标着"猜的"那几条，而且只在猜的那个人这条里在场、看见听见了的时候接——他不在场，真相照记，不接。
 - "约定"（型为"说"或"想法"时加）：这条里有人许下、或者两人说定了一件往后要办的事——说话人自己要办的、"我们""咱们"一起办的、别人开口要他办而他没推掉的——加 {"类": "眼前|定了日子|有条件|畅想", "谁办": ["名字"], "跟谁": ["名字"], "约在": "照原文"}。眼前＝这会儿、等会儿就办；定了日子＝说了哪天、几点、下周这类；有条件＝等某件事成了再办（"等我攒够五千""等他找到零件""等有空"）；畅想＝没准日子也没准条件的往后（"等咱们发达了"）。"约在"照原文抄说到时候的那几个字（"明早九点""等我攒够五千"）。一件约定记一条，几件事说在一起的分开记；"内容"写全为了什么——只是约好几点接人、在哪碰头的，把碰头以后要去办的事写进去（"约好明早九点楼下接她，去诊所做检查"），别只记"在楼下等她"。"谁办"写真正去办那件事的人。说话人吩咐对方、给对方限时去办的（"给你五分钟下楼""明天你去把账结了"），对方还没答应，不是约定：记成要求（"待办"填"办事"）；对方答应了，在答应的那条记约定；对方明说不去、不办，也不是约定。预判别人会怎样（"明天医生准得给你打针"——说的是第三个人会对谁做什么，哪怕两人到时候也在场）、吓唬人、开玩笑、随口冒的念头、劝别人去做的事，都不是约定；以后一直照着做的规矩用"说好的"，不用这一格。
 - "说好的"（型为"说"时加，不是一种型）：这句说定的是两人之间以后一直照着做的规矩——怎么称呼、别再做什么、以后都怎样（"别再叫我……""以后出门先说一声"），或者答应了照这个规矩来——填 true。一次性的请求、当场的吩咐不算。说话人给别人立的规矩（"以后你出门先跟我说一声"），对方没答应，也照样标 true（记下他提过），程序会分清是谁立给谁的。"内容"写出规矩本身——谁对谁、以后怎样（照原话的意思用平话写全）；只抄一句原话、看不出要照着做什么的不行，原话放引文。答应、认下别人立的规矩的那条，写明认的是哪条规矩、内容是什么，并"接上"那条（关系写"回答"）。气头上、赌气说的"以后各走各的"这类，"内容"写明是赌气说的。
@@ -344,7 +345,7 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
             lasting: item?.['分量'] === '长',
             // 模型声称这条实际记录对上某件的露面／收尾：只是待核的声称，落账前由 bindMenuEvidence 再核
             ...(item?.['袋'] != null ? { menuClaim: { id: Number(String(item['袋']).trim().replace(/^袋/, '')), boundary: item?.['边界'] } } : {}),
-            selfLinks: (Array.isArray(item?.['接上']) ? item['接上'] : []).map(l => ({ n: selfNo(l?.['编号']), kind: l?.['关系'] })).filter(l => l.n != null && ['回答', '改掉'].includes(l.kind)),
+            selfLinks: (Array.isArray(item?.['接上']) ? item['接上'] : []).map(l => ({ n: selfNo(l?.['编号']), kind: l?.['关系'] })).filter(l => l.n != null && ['回答', '改掉', '推掉'].includes(l.kind)),
             links: (Array.isArray(item?.['接上']) ? item['接上'] : []).filter(l => selfNo(l?.['编号']) == null).map(l => ({ to: Number(String(l?.['编号'] ?? '').replace(/^#/, '')), kind: l?.['关系'] })).filter(l => Number.isInteger(l.to) && linkIds.has(l.to)),
             // 提起的已知的事（只认这次给过的编号），存 {key, title}
             // 过时的（开场那会儿的情形到这条不再成立，用户 10/3：讲给他听了，开局单里"他不知道"那条还在递）：存成 {key, title, stale}
@@ -414,6 +415,7 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
         // 接猜测的（证实、否定，或者回答、改掉了一条猜测）：猜的那个人得在这条里——他不在场，真相照记，他的猜测不动
         record.links = record.links.filter(l => {
             const t = linkRows.get(l.to);
+            if (l.kind === '推掉' && !['说', '做'].includes(record.type)) return false;
             if ((l.kind === '证实' || l.kind === '否定') && !t?.guess) return false;
             return !t?.guess || [record.holderName, record.holder, ...record.audience].includes(t.holder);
         });
@@ -546,7 +548,8 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
     }
     for (const r of accepted) {
         if (r.selfIdea != null) r.selfIdea = at(r.selfIdea);
-        r.selfLinks = (r.selfLinks ?? []).map(l => ({ at: at(l.n), kind: l.kind })).filter(l => l.at >= 0 && accepted[l.at] !== r);
+        r.selfLinks = (r.selfLinks ?? []).map(l => ({ at: at(l.n), kind: l.kind })).filter(l => l.at >= 0 && accepted[l.at] !== r
+            && (l.kind !== '推掉' || (['说', '做'].includes(r.type) && !accepted[l.at].guess && accepted[l.at].sourceInstance?.pos <= r.sourceInstance?.pos)));
     }
     return { accepted, rejected };
 }
@@ -598,7 +601,9 @@ export function openItemsFor({ records, chatKey, window, clean, people = null, s
     const lastPos = window.at(-1)?.pos ?? 0;
     const vis = records.visible(chatKey);
     const tag = (rows, t) => rows.map(r => ({ ...r, tag: typeof t === 'function' ? t(r) : t }));
-    const ideas = tag(records.openIdeas(chatKey), r => (r.unfinished ? '没讲完' : r.promise ? `约定${r.promise.when ? `：${r.promise.when}` : ''}` : '想法'));
+    const done = new Set(vis.filter(r => r.type === '了结').map(r => r.idea_ref));
+    const refusedPromises = vis.filter(r => r.promise && r.closed_by?.kind === '推掉' && !done.has(r.id));
+    const ideas = tag([...records.openIdeas(chatKey), ...refusedPromises], r => (r.unfinished ? '没讲完' : r.promise ? `约定${r.promise.when ? `：${r.promise.when}` : ''}` : '想法'));
     const todos = tag(records.openTodos(chatKey, { lastPos }), r => r.todo_kind === 'action' ? '要办，还无结果' : (/[？?]/.test(r.quotes?.join('') ?? '') || /问/.test(r.text) ? '问了没答' : '要求，还没答复'));
     const rules = tag(vis.filter(r => r.standing), '规矩');
     const lasting = tag(vis.filter(r => r.type === '改变' && ['直到被改变', '永久'].includes(r.duration)).slice(-10), '一直算数的改变');

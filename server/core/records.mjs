@@ -43,7 +43,7 @@ create index if not exists record_links_from on record_links(story_id, from_id);
 // 对账（质量窗 10/2）：一条新账接上旧账——回答（那个问题、要求有了答复）、改掉（那条以后不再算数：改了日子、弄清了真相、状态变了）。
 // 链接只存编号，挂在新账那条消息上：新账看不见了（删稿、改稿、换分支）链接就不算，旧账自动回来。"同一件"不落账：新的那条直接拦下。
 // 证实／否定（用户 10/7）：猜的那个人后来亲眼见到、或被人告知，他猜对了／猜错了——只接【还开着的】里标着"猜的"那几条
-export const LINK_KINDS = ['回答', '改掉', '证实', '否定', '交代'];   // 交代：替不在场的人记的那条接着别处交代它的原记录（offstage.mjs）
+export const LINK_KINDS = ['回答', '推掉', '改掉', '证实', '否定', '交代'];   // 交代：替不在场的人记的那条接着别处交代它的原记录（offstage.mjs）
 // 只说"这条""那件事"、没说是什么的：读出来时接上它指的那条（见 visible）；REF_OPEN 开头的那一截是程序加的，要原话时去掉它
 export const DANGLING = /[这那](?:条|个)(?:规矩|要求|约定)|[这那]条(?=[，。；！？他她我你就也都算认不没得要是]|$)|[这那]件事|[这那]事(?![情物业实])|[这那]话|[这那]规矩/;
 export const REF_OPEN = '（指的是';
@@ -443,7 +443,7 @@ export function openRecords(db) {
         const audience = memo('recordAudience', chatKey, () => recordAudienceFor(db, chatKey, setupKeyOf));
         for (const r of out) r.audience = audience(r);
         if (status !== 'ok') return out;
-        const { closed, answered, superseded, outgoing } = linksOf(chatKey, rawBasis, through);
+        const { closed, answered, refused, superseded, outgoing } = linksOf(chatKey, rawBasis, through);
         const byId = new Map(out.map(r => [r.id, r]));
         const targetOf = id => {
             if (byId.has(id)) return byId.get(id);
@@ -467,6 +467,7 @@ export function openRecords(db) {
             }
             if (closed.has(r.id)) r.closed_by = closed.get(r.id);
             if (answered.has(r.id)) r.answered_by = answered.get(r.id);
+            if (refused.has(r.id)) r.refused_by = refused.get(r.id);
             if (superseded.has(r.id)) r.superseded_by = superseded.get(r.id);
             // 猜的（用户 10/7：防住猜测被当成真的）：读出来就带着这是谁猜的——没人证实过的要他拿不准先问；证实了标出来；被否定的跟改掉一样不再给
             if (r.guess) {
@@ -496,7 +497,7 @@ export function openRecords(db) {
     // 看得见的了结和链接：关上了谁（了结、回答）、换掉了谁（改掉）。只认发起那条记录还看得见的。
     function linksOf(chatKey, rawBasis = false, through = null) { return memo('links', `${chatKey}|${rawBasis ? 1 : 0}|${through ?? ''}`, () => readLinks(chatKey, rawBasis, through)); }
     function readLinks(chatKey, rawBasis = false, through = null) {
-        const closed = new Map(), answered = new Map(), superseded = new Map(), outgoing = new Map();
+        const closed = new Map(), answered = new Map(), refused = new Map(), superseded = new Map(), outgoing = new Map();
         const candidates = sourceRows(db, chatKey, { through: through ?? Infinity, rawBasis }).rows;
         const check = !rawBasis && sourceReader ? memo('sourceReader', chatKey, () => sourceReader(chatKey)) : null;
         const rows = candidates.filter(r => rawBasis || (liveSource(r.known ? JSON.parse(r.known) : [], chatKey, check)
@@ -518,12 +519,18 @@ export function openRecords(db) {
             if (superseded.has(x.id)) continue;
             if (x.kind === '回答' && !answered.has(x.to_id)) answered.set(x.to_id, { id: x.id, pos: x.pos, kind: x.kind });
             if ((x.kind === '回答' || x.kind === '证实') && x.target_kind !== 'action' && !closed.has(x.to_id)) closed.set(x.to_id, { id: x.id, pos: x.pos, kind: x.kind });
+            if (x.kind === '推掉') {
+                const link = { id: x.id, pos: x.pos, kind: x.kind, holder: x.holder, holder_name: x.holder_name };
+                if (!refused.has(x.to_id)) refused.set(x.to_id, []);
+                refused.get(x.to_id).push(link);
+                if (!closed.has(x.to_id) || closed.get(x.to_id).kind) closed.set(x.to_id, link);
+            }
             // 碰上的事失败、改了做法仍待处理；结果事实保留，不能据此关掉原事。
             const pendingMatter = menuMatterNeedsResult({ promise: x.target_promise ? JSON.parse(x.target_promise) : null,
                 matter: x.target_matter ? JSON.parse(x.target_matter) : null });
             if (x.type === '了结' && x.idea_ref != null && !(pendingMatter && ['没办成', '改了'].includes(x.outcome))) closed.set(x.idea_ref, { id: x.id, pos: x.pos, outcome: x.outcome });
         }
-        return { closed, answered, superseded, outgoing };
+        return { closed, answered, refused, superseded, outgoing };
     }
 
     // 还开着的想法：看得见的"想法"里，没被看得见的"了结"（或"回答"）对应上的；还有讲到一半停下的"说"（unfinished，讲完了由"了结"关上）、

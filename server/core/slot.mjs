@@ -1,5 +1,5 @@
 import { measure } from './request-timing.mjs';
-import { partsText, partsSources, recordParts, knowsByName, knownIn, knowsSetupRow } from './records.mjs';
+import { TEXT_PARTS, partsText, partsSources, recordParts, materialSources, knowsByName, knownIn, knowsSetupRow } from './records.mjs';
 import { personWord, renderPronouns, playerWord, playerContext } from './pronoun.mjs';
 import { registerPromptDefaults, promptText, promptOptionsFor, DEFAULT_TIER, DEFAULT_PACK } from './prompt-slots.mjs';
 // 发言前给当前角色的那一格材料。
@@ -42,8 +42,8 @@ import { pickSeed, seedLines, storyYear } from './world.mjs';
 import { verificationSnapshot, selectVerification, deliveryVerified, retryKnob, evaluationState, saveEvaluation, signalEvaluation, planningDecision, beatsInPeriod, evaluationBasis, commitVerification, verificationAgenda, firstVerificationDue, verificationMaterial, exhaustedSupply, askableAgenda, classifySupply } from './planner.mjs';
 import { OFFER_HOLD_SPAN } from './menu-evidence.mjs';
 import { picksOf } from './guide.mjs';
-import { SIGN_PICKS_MAX, NOW_MOTIF, placesIn, buildBrief, needsPlan, stepPocket, stackedHere, reachedFor, awaitingExtract, AWAIT_SPAN, pocketLines, respondLines, shownLines, sinkLines, storyDigest, WORLD, OFFSCREEN_FIT, entryOf, nearPlace, timePassed, offscreenLines, errandLines, entryProjection, ifTakenOf, ifSunkOf, takenOf, expiredPocket, premiseGone, storyLayers, layerNote, briefBlocks, BRIEF_CHARS, BRIEF_SHARES, UNSQUEEZED, categoryCounts, draggingLines, overdueAhead, LOOKBACK_PLANS } from './planner.mjs';
-import { foldState, stateLines, herOwnOnly } from './state.mjs';
+import { SIGN_PICKS_MAX, NOW_MOTIF, placesIn, buildBrief, needsPlan, stepPocket, stackedHere, reachedFor, awaitingExtract, AWAIT_SPAN, pocketLines, respondLines, shownLines, sinkLines, storyDigest, WORLD, OFFSCREEN_FIT, entryOf, nearPlace, timePassed, offscreenLines, errandLines, entryProjection, ifTakenOf, ifSunkOf, takenOf, refusedOf, expiredPocket, premiseGone, storyLayers, layerNote, briefBlocks, BRIEF_CHARS, BRIEF_SHARES, UNSQUEEZED, categoryCounts, draggingLines, overdueAhead, LOOKBACK_PLANS } from './planner.mjs';
+import { foldState, stateLines, herOwnOnly, stateCleared } from './state.mjs';
 import { timeline, clockNow, dateIn, dayNumber, weekdayIndex, PARTS, withNoteMarks, timeTag, historyTime, sceneHeading, noteTime } from './timeline.mjs';
 import { scaleOf, DAY } from './timescale.mjs';
 import { paceOf, paceNote } from './tempo.mjs';
@@ -404,19 +404,52 @@ function presentNowFor(store, chat, messages) {
     return read ? m => read(m.avatar, pos) : m => m.disabled !== true;
 }
 
+function refusalParts(r, byId, roster, allows = () => true) {
+    const seen = [], parts = [];
+    for (const link of r.refused_by ?? []) {
+        const refusal = byId.get(link.id);
+        if (!refusal || !allows(refusal)) continue;
+        const { holder, holder_name: name } = refusal;
+        if (!holder || !name) continue;
+        const person = holder.startsWith('name:') ? resolveIdentity(roster, name).person : { avatar: holder, name };
+        if (!person || seen.some(other => sameIdentity(other, person, roster))) continue;
+        seen.push(person);
+        parts.push({ text: `（${name}推掉了）`, sources: materialSources(refusal) });
+    }
+    return parts;
+}
+
 function materialFor(store, records, { chatKey, speaker, name, anchor = null, recent, recentUser, present, queryKeys = [], pool, sense = null, skipOpen = null, scale = 1, guard = null, boardAt = null }) {
     const chat = store.requireChat(chatKey);
     const messages = store.currentMessages(chatKey);
     const through = anchor === 'start' ? -1 : Number(/^(\d+):.+$/.exec(anchor ?? '')?.[1] ?? Infinity) - 1;
+    const kind = memberReaderKind(speaker);
     let decide;
-    const knowsRecord = memberReaderKind(speaker) === 'card' && store.recordKnowledgeFor ? r => {
-        decide ??= store.recordKnowledgeFor({ chatKey, avatar: speaker, kind: 'card' }, { speakerName: name, through, projected: true });
+    const knows = ['card', 'name'].includes(kind) && store.recordKnowledgeFor ? r => {
+        decide ??= store.recordKnowledgeFor({ chatKey, avatar: speaker, kind }, { speakerName: name, through, projected: true });
         return decide(r).allow;
     } : undefined;
+    const knowsRecord = kind === 'card' ? knows : undefined;
     // 她的伤病那几条按守门过（预跑别人那一格时也一样：组装好的会被留着直接用）
     const keep = (guard ?? bodyGuardFor(store, records, chatKey, { anchor, recentUser, knower: name, speaker })).keep;
+    const visible = records.visible(chatKey).filter(keep);
+    let byId, roster;
+    const allowsRefusal = r => r.pos <= through && knows(r);
+    const projected = knows ? visible.map(r => {
+        if (!r.refused_by?.length || !knows(r)) return r;
+        byId ??= new Map(visible.map(row => [row.id, row]));
+        roster ??= activeRoster([...new Map([...(store.getCast?.(setupKeyOfChat(store, chat)) ?? []),
+            ...memberList(store, chatKey)].map(m => [m.avatar, m])).values()]);
+        const extra = refusalParts(r, byId, roster, allowsRefusal);
+        if (!extra.length) return r;
+        const parts = [...recordParts(r), ...extra];
+        const descriptors = Object.getOwnPropertyDescriptors(r);
+        descriptors.text.value = partsText(parts);
+        descriptors[TEXT_PARTS] = { value: parts };
+        return Object.defineProperties({}, descriptors);
+    }) : visible;
     const material = selectMaterial({
-        name, avatar: speaker, present, messages, records: records.visible(chatKey).filter(keep), knowsRecord,
+        name, avatar: speaker, present, messages, records: projected, knowsRecord,
         openIdeaIds: new Set(records.openIdeas(chatKey).map(r => r.id)), recent, recentUser, queryKeys, queryWide: queryKeys.wide ?? [], sense,
         recalled: store.recentSlotIds?.({ chatKey, speaker, anchor }) ?? new Map(),
         timeMarks: timeMarksFor(store, records, chatKey), timeRecs: records.visible(chatKey).filter(r => r.type === '时间'),
@@ -1711,7 +1744,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
         // 发消息、打电话来的人不拿兴头：那是给在这儿的人的（试玩 10/7："往干燥暖和的后座里挤"给了在路口打电话的人，他就自己钻进了车里）
         // 是不是起头那个人：兴头带了卡就按卡比（T170 批 5，同名两张卡不互拿）；旧的没带卡照名字（旧档只读）
         const isHim = imp && (imp.avatar && !camera ? imp.avatar === speaker : sameName(imp.who, name, rosterNames) || imp.who === name);
-        const mine = alive && !remote && (own ? isHim : true);
+        const mine = alive && !remote && (own ? isHim : true) && (imp.kind !== '不乐意' || (!camera && imp.avatar));
         if (mine) {
             // 念头、就地的是起头那个人的；来邀、街头的事是这地方的（旁白也拿）
             const looseNow = imp.kind === '顺手' && imp.loose?.id && visible.some(r => r.id === imp.loose.id && r.pos >= lastPos - 1);
@@ -3079,11 +3112,30 @@ export function timeStateFor(store, records, chatKey, messages = store.currentMe
 // 规划简报里的【说好的事】（N-268）：还开着的走到哪一步；最近三天有了结果的，结果是什么（规划者按结果排后续）。
 // ts：这一局的时间尺度（"明天"在年尺度下是"明年"）
 const STAGE_WORDS = { eve: (ts = DAY) => ts.next, today: (ts = DAY) => ts.this, late: (ts = DAY) => `${ts.this}，过了说好的时候还没见办`, overdue: () => '到日子没办，还没个说法', open: (ts = DAY) => (ts.unit === '天' ? '没定准哪天，或者一段时间里哪天都行' : `没定准哪${ts.word === '个月' ? '个月' : ts.word}，或者一段时间里哪${ts.word === '个月' ? '个月' : ts.word}都行`), cond: () => '等条件', met: () => '条件到了', lapse: (ts = DAY) => (ts.unit === '天' ? '过了好几天没人再提' : `过了好几${ts.word}没人再提`) };
+function promiseAttendance(store, s) {
+    const read = presenceReader(store, s.chat, s.messages);
+    if (!read) return () => '';
+    const members = JSON.parse(s.chat.members ?? '[]') ?? [];
+    const cards = activeRoster(s.roster ?? []).filter(isCard);
+    const roster = [...new Map([...cards, ...members.filter(isCard)].map(m => [m.avatar, m])).values()];
+    return (p, end) => {
+        if (end.outcome !== '做了' || !messageIn(s.messages, end)) return '';
+        return [...new Set([...p.doers, ...p.with])].map(name => {
+            if (name === s.userName) return '';
+            const { person } = resolveIdentity(roster, name);
+            if (!person || read(person.avatar, end.pos)) return '';
+            const refused = p.r.refused_by?.some(r => r.holder === person.avatar && r.pos <= end.pos);
+            return refused ? `；${name}推掉了` : `；${name}没去，原因没记`;
+        }).join('');
+    };
+}
 export function promiseBrief(store, records, chatKey, s) {
     const tl = timelineFor(store, records, chatKey, s.messages);
     const rows = new Map(tl.rows.map(r => [r.pos, r.part]));
     const weekdayOf = d => weekdayIndex(tl.start, d);
     const closedBy = settledBy(s.visible, { dayOf: s.dayOf, partAt: pos => rows.get(pos) ?? null, weekdayOf, timeScale: s.ts });
+    const attendance = promiseAttendance(store, s);
+    let byId, roster;
     const open = [], done = [];
     for (const r of s.visible.filter(r => r.promise)) {
         const p = promiseOf(r, { dayOf: s.dayOf, partAt: pos => rows.get(pos) ?? null, weekdayOf, timeScale: s.ts });
@@ -3091,12 +3143,18 @@ export function promiseBrief(store, records, chatKey, s) {
         const who = [...new Set([...p.doers, ...p.with])].join('和');
         const end = closedBy.get(r.id);
         if (end) {
-            if (s.today - s.dayOf(end.pos) <= 3) done.push(`· [约${r.id}] ${who}：${r.text}（约在：${p.when || '没说'}）→ ${end.outcome}（${relativeDay(s.today - s.dayOf(end.pos), s.ts)}）${end.outcome !== LAPSED ? `：${end.text}` : ''}`);
+            if (s.today - s.dayOf(end.pos) <= 3) done.push(`· [约${r.id}] ${who}：${r.text}（约在：${p.when || '没说'}）→ ${end.outcome}（${relativeDay(s.today - s.dayOf(end.pos), s.ts)}）${end.outcome !== LAPSED ? `：${end.text}` : ''}${attendance(p, end)}`);
             continue;
         }
         const stage = stageOf(p, { today: s.today, part: tl.part, timeScale: s.ts });
         const word = stage === 'later' ? `${s.ts.span(p.due.day - s.today)}后${p.due.part ? `的${p.due.part}` : ''}` : STAGE_WORDS[stage](s.ts);
-        open.push(`· [约${r.id}] ${who}：${retime(r.text, p.saidDay, s.today, s.ts)}（约在：${p.when || '没说'}，${relativeDay(s.today - p.saidDay, s.ts)}说的；${p.kind}；眼下：${word}）`);
+        let text = r.text;
+        if (r.refused_by?.length) {
+            byId ??= new Map(s.visible.map(row => [row.id, row]));
+            roster ??= activeRoster([...new Map([...(s.roster ?? []), ...memberList(store, chatKey)].map(m => [m.avatar, m])).values()]);
+            text += partsText(refusalParts(r, byId, roster));
+        }
+        open.push(`· [约${r.id}] ${who}：${retime(text, p.saidDay, s.today, s.ts)}（约在：${p.when || '没说'}，${relativeDay(s.today - p.saidDay, s.ts)}说的；${p.kind}；眼下：${word}）`);
     }
     return [...open, ...done.slice(-8)];
 }
@@ -3583,7 +3641,7 @@ export function storyContext(store, records, chatKey, { present = null, through 
     // 规划者看的材料也用场记那一种说"哪天"的写法（timeline.timeTag）
     const timeStart = store.setupOf?.(setupKeyOfChat(store, chat))?.data?.时间 ?? null;
     const when = r => timeTag(dayOf(r.pos), { start: timeStart, today, timeScale: ts });
-    return { chat, visible, messages, lastPos, dayOf, today, firm: { today: time.firmToday, dayOf: time.firmDayOf }, ts, userName, present: here, roster, openIdeaIds, closenessOf, when,
+    return { chat, visible, messages, lastPos, dayOf, today, timeline: time, firm: { today: time.firmToday, dayOf: time.firmDayOf }, ts, userName, present: here, roster, openIdeaIds, closenessOf, when,
         people: () => absentPeople({ records: visible, messages, present: here, userName, roster, openIdeaIds, closenessOf, dayOf, timeScale: ts }) };
 }
 
@@ -3696,7 +3754,7 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
     const notes = store.notesOf?.(chatKey) ?? [];
     // taken：玩家接了没有（用上了，或拿出来以后玩家伸手了）——接了的带上"往后"，规划给它排后续（章程 F2）
     const unseen = m => replaced.has(m.plan_id) && (['waiting', 'pocket'].includes(m.status) || (m.status === 'void' && m.why === '被重新规划替换'));
-    const menu = store.menuOf(chatKey).filter(m => !unseen(m)).map(m => ({ ...m, taken: takenOf(m, s.messages) }));
+    const menu = store.menuOf(chatKey).filter(m => !unseen(m)).map(m => ({ ...m, taken: takenOf(m, s.messages), refused: refusedOf(m, s.visible) }));
     const handovers = last ? (store.menuHandovers?.(chatKey, last.id, through) ?? []).filter(m => !menu.some(row => row.id === m.id)) : [];
     const rerollTitles = replaced.size ? [...new Set(store.menuOf(chatKey, { all: true }).filter(unseen).map(m => m.title).filter(Boolean))].slice(0, 20) : [];
     let setupChanges = [];
@@ -4038,7 +4096,7 @@ export function driveMaterial(store, records, chatKey, { seeds = [], prices = nu
             add('人', `record:${r.id}`, who, r.text, { pos: r.pos, links: linksOf(r) });
     }
     // 用现成事账判是否仍有效；归并仅接受明确 promise_ref / matter.menu，不采用文字相似度。
-    const tl = timelineFor(store, records, chatKey, s.messages);
+    const tl = s.timeline ?? timelineFor(store, records, chatKey, s.messages);
     const pending = foldPending({ records: live, messages: s.messages, menu, timeline: tl, rosterNames: names,
         relation: normalizeRelations(store.relationsOf?.(setupKeyOfChat(store, s.chat))), named: namedParties(s.roster, s.userName) });
     const byRecord = new Map(live.map(r => [r.id, r]));
@@ -4066,7 +4124,9 @@ export function sceneMaterial(store, records, chatKey, sources = {}) {
     const seen = new Set();
     const uniq = list => list.filter(e => !seen.has(e.name) && seen.add(e.name));
     const rosterNames = s.roster.map(e => e.name);
-    const rel = (r => (r ? normalizeRelations(r) : null))(store.relationsOf?.(setupKeyOfChat(store, s.chat)));
+    const setupKey = setupKeyOfChat(store, s.chat);
+    const setup = store.setupOf?.(setupKey)?.data ?? null;
+    const rel = (r => (r ? normalizeRelations(r) : null))(store.relationsOf?.(setupKey));
     const now = rel ? relationsNow(store, chatKey, rel, s.visible, rosterNames) : new Map();
     const same = (a, b) => a === b || sameName(a, b, rosterNames) || (!!rel && !!personOf(rel, a, rosterNames) && personOf(rel, a, rosterNames) === personOf(rel, b, rosterNames));
     const routes = new Map();
@@ -4077,8 +4137,21 @@ export function sceneMaterial(store, records, chatKey, sources = {}) {
         for (const [k, v] of now) { const [a, b] = k.split('\u0001'); if ((same(a, name) && same(b, s.userName)) || (same(b, name) && same(a, s.userName))) return v.text; }
         return (rel ? personOf(rel, name, rosterNames) : null)?.关系?.find(r => same(r.对, s.userName))?.是 ?? null;
     };
+    const tl = s.timeline, members = memberList(store, chatKey).filter(isCard);
+    const due = s.visible.some(r => r.promise) ? promisesNow(store, records, chatKey, { ...s, rosterNames, rel, setup, tl }).allStages
+        .filter(({ p, stage }) => stage === 'today' && !p.r.superseded_by) : [];
+    const menu = store.menuOf?.(chatKey) ?? [], last = s.messages.at(-1);
+    const offered = menu.filter(m => ['pocket', 'shown'].includes(m.status) && m.held_pos === last?.pos - 1);
     const present = uniq(s.present.filter(n => n && n !== s.userName).map(n => ({ name: n, entry: roleOf(s.roster, n) })))
-        .map(({ name, entry }) => ({ name, level: s.closenessOf(name, entry).level, parts: profileParts(entry?.interests), withUser: withUser(name) }));
+        .map(({ name, entry }) => {
+            const card = members.length ? resolveIdentity(members, name).person : entry;
+            const avatar = card && isCard(card) ? card.avatar : null;
+            const knows = due.length && avatar ? store.recordKnowledgeFor?.({ chatKey, avatar, kind: 'card' }, { speakerName: name, projected: true }) : null;
+            const duePromises = due.filter(({ p }) => knows?.(p.r).allow && !p.r.refused_by?.some(r => r.holder === avatar))
+                .map(({ p }) => retime(p.r.raw_text ?? p.r.text, p.saidDay, s.today, s.ts));
+            const recentOffers = avatar && last?.speaker === avatar ? offered.filter(m => m.held_by === name).map(m => m.surface) : [];
+            return { name, ...(avatar ? { avatar } : {}), level: s.closenessOf(name, entry).level, parts: profileParts(entry?.interests), withUser: withUser(name), duePromises, recentOffers };
+        });
     const offstage = uniq(s.roster.filter(e => ['常联系', '新面孔', '可能登场'].includes(e.role) && !s.present.includes(e.name) && (e.interests || e.hook || routeFor(e.name).length)))
         .map(e => ({ ...e, c: s.closenessOf(e.name, e) })).sort((a, b) => (b.c.score ?? 0) - (a.c.score ?? 0)).slice(0, 6)
         .map(({ c, ...e }) => ({ name: e.name, role: e.role, level: c.level, parts: profileParts(e.interests), hook: e.hook, route: routeFor(e.name) }));
@@ -4091,16 +4164,19 @@ export function sceneMaterial(store, records, chatKey, sources = {}) {
     told = told.filter(t => t && stillThere({ pos: t.at, fp: t.fp }, s.messages, (a, b) => !!store.sameMessage?.(a, b)));
     const { plan, node: originalNode } = latestNode(store, chatKey);
     const node = originalNode;
-    const drive = driveMaterial(store, records, chatKey, { ...sources, context: s, node, planId: plan?.id ?? null });
+    const drive = driveMaterial(store, records, chatKey, { ...sources, context: s, node, planId: plan?.id ?? null }).filter(r => !r.ref.startsWith('weather:'));
+    const weatherNote = (store.stateNotesOf?.(chatKey) ?? []).findLast(n => n.aspect === '天气' && n.pos <= s.lastPos);
+    const weather = stateCleared(weatherNote?.text) ? '' : weatherNote && s.dayOf(weatherNote.pos) === s.today
+        ? weatherNote.text : clockNow(tl.start, { today: tl.today, part: tl.part ?? tl.coarsePart, seed: tl.seed })?.weather;
     return {
-        drive, focus: node?.焦点线 ?? null, goal: node?.目标 ?? '',
-        userName: s.userName ?? '玩家', today: s.today, setup: staleBackstory(store.setupOf?.(setupKeyOfChat(store, s.chat))?.data ?? null, s.visible, s.userName), present, offstage, recent, told,
+        drive, focus: node?.焦点线 ?? null, goal: node?.目标 ?? '', weather,
+        userName: s.userName ?? '玩家', today: s.today, setup: staleBackstory(setup, s.visible, s.userName), present, offstage, recent, told,
         passive: passiveUser(s.messages), storyId: s.chat.story_id,
         // 手边的事：在场的人留下的、还没着落的改变（弄坏、弄乱、借了），给"顺手"当候选（用户 10/2）
         loose: looseEnds(s.visible, { present: s.present, lastPos: s.messages.at(-1)?.pos ?? 0, same }),
         // 写了前提（触发里的 goal）的不给提前：它写的"谁知道什么"是按前提发生过写的（试玩 10/14：一件写着"饭桌上听来的"的事，
         // 饭局没发生就被提前，那人就知道了饭桌上才会听到的事）
-        menu: (store.menuOf?.(chatKey) ?? []).filter(m => (m.status === 'waiting' || m.status === 'pocket') && !goalOf(m))
+        menu: menu.filter(m => (m.status === 'waiting' || m.status === 'pocket') && !goalOf(m))
             .sort((a, b) => Number(focusLine(b, node)) - Number(focusLine(a, node))).slice(0, 12),
         lastScene: s.messages.slice(-SCENE_MESSAGES).map(m => `[${m.name ?? m.speaker}] ${String(m.text).replace(/<#[0-9.]+#>/g, '').replace(/\s+/g, ' ').trim().slice(0, SCENE_CHARS)}`),
         messages: s.messages,

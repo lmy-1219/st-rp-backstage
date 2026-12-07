@@ -15,7 +15,7 @@ import { loadConfig } from './config.mjs';
 import { createStagesAdmin } from './stages.mjs';
 import { addFaces, cardMeta } from './cast.mjs';
 import { PROFILE_SYSTEM, profilePrompt, parseProfile, profileHash } from './profile.mjs';
-import { SCENE_SYSTEM, scenePrompt, parseScene, admitImpulse, stillThere, movedTo } from './scene.mjs';
+import { SCENE_SYSTEM, OUTING, scenePrompt, parseScene, admitImpulse, stillThere, movedTo } from './scene.mjs';
 import { periodGapOpen } from './tempo.mjs';
 import { STATE_SYSTEM, statePrompt, parseState, foldState, grounded, dropRemoteHere, herOwnOnly } from './state.mjs';
 import { parseGlance, completeGlance } from './glance.mjs';   // 看一眼：此刻的样子＋兴头并成一次调用（用户 10/16）
@@ -1618,10 +1618,7 @@ function prepareScene({ chatKey }) {
     let lastMove = null;
     try { lastMove = JSON.parse(store.getMeta(`scene_moved:${chatKey}`) ?? 'null'); } catch {}
     if (moved && lastMove && stillThere(lastMove, messages, same) && lastMove.pos >= (tail[0]?.pos ?? 0)) moved = null;
-    if (!moved && recent.length) {
-        const { periodAt } = pocketTime(timelineFor(store, records, chatKey, messages));
-        if (!periodGapOpen(periodAt, Number(recent.at(-1).at.pos), last.pos, sc.gap)) return null;
-    }
+    if (!moved && recent.length && last.pos - Number(recent.at(-1).at.pos) < sc.gap) return null;
     if (moved) store.setMeta(`scene_moved:${chatKey}`, JSON.stringify({ pos: last.pos, fp: last.fp }));
     if (records.spentToday() >= cfg.extractor.dailyBudgetUsd) return null;
     const m = sceneMaterial(store, records, chatKey, { seeds: packOf(chatKey)?.seeds ?? [], prices: packOf(chatKey)?.table ?? null, sit: cfg.situation.enabled ? situation : null });
@@ -1640,6 +1637,11 @@ function prepareScene({ chatKey }) {
         if (JSON.stringify([currentScene.present, currentScene.lastScene]) !== sceneView) return null;
         if (v.userState && cfg.pace?.lateral !== false) store.setMeta(`user_state:${chatKey}`, JSON.stringify({ state: v.userState, pos: last.pos, fp: last.fp }));
         if (!v.open) return null;
+        const lastOuting = recent.findLast(x => OUTING.has(x.kind));
+        if (OUTING.has(v.kind) && lastOuting) {
+            const { periodAt } = pocketTime(timelineFor(store, records, chatKey, messages));
+            if (!periodGapOpen(periodAt, Number(lastOuting.at.pos), last.pos, sc.gap)) return null;
+        }
         const at = { pos: last.pos, fp: last.fp };
         let imp = admitImpulse(v, { ...m, pos: last.pos, at, gaps: sc });
         if (!imp) return null;
@@ -1649,7 +1651,10 @@ function prepareScene({ chatKey }) {
             if (!item) return null;
             imp = { ...imp, who: item.who, what: item.title, used: true };
         } else store.setMeta(`impulse:${chatKey}`, JSON.stringify(imp));
-        store.setMeta(`impulses:${chatKey}`, JSON.stringify([...recent, imp].slice(-12)));
+        const history = [...recent, imp].slice(-12);
+        // 同一时段可以有很多就地兴头，仍要留住出门闸用的上一条。
+        if (lastOuting && !OUTING.has(imp.kind) && !history.includes(lastOuting)) history.unshift(lastOuting);
+        store.setMeta(`impulses:${chatKey}`, JSON.stringify(history));
         return imp;
     };
     return { s, last, user, apply };

@@ -24,17 +24,18 @@ export const SCENE_SYSTEM = [
     '- 斗嘴：在场两人之间有来由的分歧或共同话题，写"对谁"；怎样交锋由前台。',
     '- 顺手：他手上正干着自己的事，给这一刻一点动静。先挑【手边的事】里他自己留下的、还没着落的（弄坏的、弄乱的、借了的、答应了的），顺手收拾、修补、兑现，写它的编号；没有，再用这个场景里本来就有的、最近几条写到过的东西（屋里的物件、随身的东西）干点什么；都没有才是泛泛的进进出出；',
     '- 亲近：从两人当前关系与共同经历里长出的接近机会，写清谁、对谁、为什么此刻有这个机会。',
+    '- 不乐意：今天到点的约定或本人刚收到的事，碰上了角色自己的好恶，心里想改、想拖或不太想做。写此刻的心气和本人知道的缘由，怎么办留给前台。',
     '玩家回复短，本身不足以判断心情或另起一件事。结合已发生的事找有来由的机会，没有就说没有。',
     "先看玩家眼下的样子（从最近几条读）：\"能动\"（照常）、\"累着\"（没力气、想歇、不想动）、\"难受\"（病着、伤着、情绪低）、\"闷着\"（在赌气、敷衍）、\"正忙\"（手上有事）。累着、难受时只出就地的，不出出门的；状态沿用已有依据，具体回应由前台。",
     '按各人的性格、关系阶段和眼前处境挑机会；关系还在摸索时，保留没说开、没想好的余地。',
     '给了【刚到】时，玩家这边刚换了地方：这一回不用等空当（正紧张、正动手时照旧不插），看这里会有什么人、什么事，多半是"街头"（这地方的人和动静、有人凑过来），也可以是在场的人就地的反应。给了【这一局的几条线】时，冒的那件事对得上哪条，就照它的写法来（谁、怎么露、隔多久）；对不上别硬凑。',
     '别写成任务，别替玩家决定，别讲道理、别劝和；按各人自己的底子来，和【最近冒过的兴头】别重样。',
     '「为什么」说明你为何选这件；「本人可知」写这个人从哪件亲历、收到的话或眼前所见起意，照材料中的来路和语气，没有就空着。外来邀约在「怎么起」里接上实际可用的来往方式；来路不通，可以改成眼前能做的另一件。',
-    '只输出一个 JSON：{"玩家眼下": "能动|累着|难受|闷着|正忙", "有": true 或 false, "为什么": "后台判断，一句", "本人可知": "起头的人知道的触发依据，一句或空", "种类": "念头|提前|邀约|街头|冒一句|问你|斗嘴|顺手|亲近", "手边": 顺手收拾【手边的事】时写它的编号，否则 null, "谁": "起头的人；街头写"世界"","对谁": "斗嘴、亲近时写，否则 null", "往事": 往事编号或 null, "什么": "一句", "怎么起": "一句：事情来到眼前的方式和由头", "编号": 提前时写袋编号，否则 null}',
+    '只输出一个 JSON：{"玩家眼下": "能动|累着|难受|闷着|正忙", "有": true 或 false, "为什么": "后台判断，一句", "本人可知": "起头的人知道的触发依据，一句或空", "种类": "念头|提前|邀约|街头|冒一句|问你|斗嘴|顺手|亲近|不乐意", "手边": 顺手收拾【手边的事】时写它的编号，否则 null, "谁": "起头的人；街头写"世界"","对谁": "斗嘴、亲近时写，否则 null", "往事": 往事编号或 null, "什么": "一句", "怎么起": "一句：事情来到眼前的方式和由头", "编号": 提前时写袋编号，否则 null}',
 ].join('\n');
 
 export const OUTING = new Set(['念头', '提前', '邀约', '街头']);
-export const IN_PLACE = new Set(['冒一句', '问你', '斗嘴', '顺手', '亲近']);
+export const IN_PLACE = new Set(['冒一句', '问你', '斗嘴', '顺手', '亲近', '不乐意']);
 const KINDS = new Set([...OUTING, ...IN_PLACE]);
 export const USER_STATES = new Set(['能动', '累着', '难受', '闷着', '正忙']);
 // 玩家这样时不出出门的（横着把这一刻过完，用户 10/2：横向生长）
@@ -67,7 +68,7 @@ const joined = (lines, n) => clip((lines ?? []).join('；'), n);
 // present：[{ name, level, parts: { 兴趣和习惯, 往事, 聊天, 亲近 }, withUser }]；told：[{ who, n }] 这一局讲过的往事
 // loose：手边的事（looseEnds）——在场的人留下的、还没着落的改变
 // arrived：玩家这边刚换了地方（叙述里那一小段）；arcs：开局单里的储备线（只在刚换了地方时给，D-167）
-export function scenePrompt({ userName = '玩家', setup = null, lastScene = [], present = [], offstage = [], menu = [], recent = [], told = [], passive = false, loose = [], arrived = null, arcs = [], drive = [], focus = null, goal = '' }) {
+export function scenePrompt({ userName = '玩家', setup = null, lastScene = [], present = [], offstage = [], menu = [], recent = [], told = [], passive = false, loose = [], arrived = null, arcs = [], drive = [], focus = null, goal = '', weather }) {
     const person = p => {
         const parts = p.parts ?? {};
         const tales = (parts['往事'] ?? []).map((t, i) => `    往事${i + 1}${told.some(x => x.who === p.name && x.n === i + 1) ? '（讲过了）' : ''}：${clip(t, 80)}`);
@@ -78,6 +79,8 @@ export function scenePrompt({ userName = '玩家', setup = null, lastScene = [],
             ...(parts['亲近']?.length ? [`    亲近：${joined(parts['亲近'], 120)}`] : []),
             ...(parts['节奏']?.length ? [`    节奏：${joined(parts['节奏'], 120)}`] : []),
             ...tales,
+            ...(p.duePromises ?? []).map(text => `    今天到点的约定：${clip(text, 120)}`),
+            ...(p.recentOffers ?? []).map(text => `    刚递到手上的事：${clip(text, 120)}`),
             ...driveLines(drive, { who: p.name }),
         ];
     };
@@ -85,6 +88,7 @@ export function scenePrompt({ userName = '玩家', setup = null, lastScene = [],
     return [
         ...(setup?.基调 ? [`【基调】${setup.基调}`] : []),
         `【玩家】${userName}${passive ? `（这一阵最近几句都只回一两个字）` : ''}`,
+        ...(weather ? [`【今天的天气】${clip(weather, 120)}`] : []),
         '【在场的人】', ...(present.length ? present.flatMap(person) : ['（只有玩家）']),
         '【不在场的熟人】', ...(offstage.length ? offstage.map(p => `· ${p.name}（${p.role}，${p.level ?? '不明'}${p.lastSeen ? `，上次露面${p.lastSeen}` : ''}）：${joined(p.parts?.['兴趣和习惯'], 200) || clip(p.hook, 200) || '（兴趣不明）'}${p.route?.length ? `；已知来往方式：${Array.isArray(p.route) ? p.route.join('、') : p.route}` : ''}`) : ['（没有）']),
         ...looseLines,
@@ -175,6 +179,7 @@ export function impulseLines(imp, { userName = '玩家', knownWhy = '' } = {}) {
     if (imp.kind === '斗嘴') return [`（${imp.who}与${imp.to}眼下可能碰到的一件事：${because}${imp.what}。怎样回应由各人，不必都围着${userName}。）`];
     if (imp.kind === '顺手' && imp.loose?.text) return [`（${imp.who}自己留下、还没着落的事：${imp.loose.text}；眼下的机会：${imp.what}。办不办、怎样办，由${imp.who}。）`];
     if (imp.kind === '顺手') return [`（${imp.who}手边可能有的事：${because}${imp.what}。是否接着做，由${imp.who}。）`];
+    if (imp.kind === '不乐意') return [`（${imp.who}此刻可能有点不乐意：${because}${imp.what}。可以用也可以不用，怎么办由${imp.who}。）`];
     if (imp.kind === '亲近') {
         const target = imp.to ?? userName;
         return [`（${imp.who}与${target}眼下的关系机会：${because}${imp.what}。是否接近、怎样回应，照双方当前的关系和情境。）`];

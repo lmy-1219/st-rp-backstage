@@ -136,7 +136,7 @@ export const EVENT_FIELDS = [
     '一件事写一个拍子：露面、应答里别替场面收尾——谁什么时候走、一场戏什么时候散，看玩家和场面；别把离开、道别、"聊到后面"写进去。',
     '【说好的事】是角色和玩家自己定下的：排事以它们为骨架——到了那天会遇上什么、办的时候会撞见谁，排成跟着它的事（"跟着约定"写它的编号）；别排会把它挤掉的事。办不办、怎么办由前台和玩家；',
     '事件若明确接着本次材料里带编号的已发生事实，可以写「起因」：{"记录": 编号}；若接着已有菜单的真实结果，可以写 {"菜单结果": 编号}。拿不准就不写，不能凭同人同地猜。起因说明这件事从哪里长出来，不等于今天还必须成立。必须持续成立的条件另写在“持续条件”里：这个键要有，没有持续条件就写空数组；有条件时每条写非空的“条件”，有本次材料中的依据时再写“依据”，只用 {"记录": 编号}、{"菜单结果": 编号} 或 {"假设": "材料给出的稳定编号"} 之一；没给过的编号不编。尚未确认的写明仍是假设，不拿它当事实。前提照样写清。编号只用于核对，不放进露面、应答或知情。',
-    '已经有了结果的（办了、改了、没办成、就这么过去了），按结果排后续：谁因此高兴、失望、起疑、借机、找上门，小事也算，不带责备。几件事可以撞在同一天，让人分身乏术——先顾哪件、不顾哪件是角色自己的选择，都会有后果。',
+    '已经有了结果的（办了、改了、没办成、就这么过去了），按结果排后续：谁因此高兴、失望、起疑、借机、找上门，小事也算，不带责备。有人没去的，他错过了什么、后来从谁那里怎么知道的，也是后续的来路。几件事可以撞在同一天，让人分身乏术——先顾哪件、不顾哪件是角色自己的选择，都会有后果。',
     '【用过的母题】里多的，这一份少用，要用就换个角度；【这一份的骰子】骰子只给你起念头，用得上就用，别为凑数硬排（骰子上的词换成这一局里说得通的样子，怎么长由你）。各格里别提"骰子"。',
     '',
     "玩家的角色的底细（前史里只有〔玩家〕自己知道的那些）是给你安排剧情用的：把冲突、危险卡在〔玩家〕的本事应付得来、或者刚好应付不了的地方，从别的角色眼里、从场面上带出来；别交给任何角色，别写进知情。",
@@ -901,8 +901,8 @@ export function buildBrief(s) {
         return line;
     };
     if (s.menu.length || s.handovers?.length) out.push('', node?.目标 ? '【上一个节点里的事】' : '【上一张菜单的情况】', MENU_NOTE,
-        ...s.menu.flatMap(m => [`· ${Number.isSafeInteger(m.id) ? `[事${m.id}] ` : ''}${m.line ? `〔${m.line}〕` : ''}${m.who}「${m.title}」：${m.taken && m.status === 'shown' ? '拿出来了，玩家伸手了' : { waiting: '还排着，没放出来', pocket: '还排着，在口袋里', shown: '拿出来了', used: '用上了', sunk: '沉底了', sunk_told: '沉底了', void: '不成立了，撤了', expired: '没赶上，过期了' }[m.status] ?? m.status}`
-            + ((m.taken ?? m.status === 'used') && ifTakenOf(m) ? ` → 往后：${ifTakenOf(m)}` : /sunk/.test(m.status) && ifSunkOf(m) ? `（没接：${ifSunkOf(m)}）` : ''),
+        ...s.menu.flatMap(m => [`· ${Number.isSafeInteger(m.id) ? `[事${m.id}] ` : ''}${m.line ? `〔${m.line}〕` : ''}${m.who}「${m.title}」：${m.refused ? '拿出来了，被推掉了' : m.taken && m.status === 'shown' ? '拿出来了，玩家伸手了' : { waiting: '还排着，没放出来', pocket: '还排着，在口袋里', shown: '拿出来了', used: '用上了', sunk: '沉底了', sunk_told: '沉底了', void: '不成立了，撤了', expired: '没赶上，过期了' }[m.status] ?? m.status}`
+            + (m.refused ? (ifSunkOf(m) ? `（没接会怎样：${ifSunkOf(m)}）` : '') : (m.taken ?? m.status === 'used') && ifTakenOf(m) ? ` → 往后：${ifTakenOf(m)}` : /sunk/.test(m.status) && ifSunkOf(m) ? `（没接：${ifSunkOf(m)}）` : ''),
         ...(String(m.surface ?? '').trim() ? [`  露面：${clip(m.surface, 60)}`] : []), ...(oldSketch(m) ? [`  ${oldSketch(m)}`] : [])]),
         ...(s.handovers ?? []).map(m => `· 事${m.id}「${m.title.replace(/\s+/g, ' ').trim()}」：上一份没作答，已不在菜单里，可在旧件里答留／换`));
     if (s.bringNext?.length) out.push('', '【上次你说下次要带上的】', ...s.bringNext.map(x => `· ${x}`));
@@ -965,7 +965,7 @@ export function openGaps(menu, visible, { dayOf = () => 0, today = 0, close = CL
     }
     const ended = r => !!r.closed_by && !r.closed_by.kind;   // matters.settledMatter：了结关上的（回答、证实带着 kind，不算）
     const open = m => { const rs = recs.get(m.id) ?? []; return rs.some(r => !ended(r)) && !rs.some(r => !r.matter.kind && ended(r)); };
-    return (menu ?? []).filter(m => (m.status === 'shown' || m.status === 'used') && Number.isFinite(m.settled_pos) && open(m))
+    return (menu ?? []).filter(m => (m.status === 'shown' || m.status === 'used') && Number.isFinite(m.settled_pos) && open(m) && !refusedOf(m, recs.get(m.id)))
         .sort((a, b) => a.settled_pos - b.settled_pos || a.id - b.id).slice(0, max)
         .map(m => ({ id: m.id, who: m.who, title: m.title, age: Math.max(0, today - dayOf(m.settled_pos)), close: Math.max(1, Number(close) || CLOSE_UNITS.中),
             closeText: closeTextOf(m), ifTaken: ifTakenOf(m), cont: Math.max(0, Number(cont(m.id)) || 0) }));
@@ -1881,6 +1881,9 @@ export const ifTakenOf = m => String(m?.ifTaken ?? m?.if_taken ?? '').trim();
 export const ifSunkOf = m => String(m?.ifSunk ?? m?.if_sunk ?? m?.sink ?? '').trim();
 // 玩家接了没有：用上了；或者拿出来以后，玩家后来的话碰到了它（reachedFor）。messages：这一窗口的消息（is_user、pos、text）
 export const takenOf = (m, messages = []) => m?.status === 'used' || (m?.status === 'shown' && Number.isFinite(m.settled_pos) && messages.some(x => x.is_user && x.pos > m.settled_pos && reachedFor(m, x.text)));
+export const refusedOf = (m, visible = []) => ['shown', 'used'].includes(m?.status)
+    && visible.some(r => r.matter?.menu === m.id && r.matter.kind !== MISSED_KIND && !r.superseded_by
+        && r.refused_by?.some(refusal => refusal.pos >= r.pos && refusal.pos >= m.settled_pos));
 
 // 节点检查那一问：目标、算成、落空＋最近记下的事。
 // continued：续了的那几件（这一份规划"口子"里答了续的：原来那件 → 接着它的那件，见 slot.nodeCheckTaken）；queued：还排着的事——
