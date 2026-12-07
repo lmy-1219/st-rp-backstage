@@ -33,7 +33,8 @@ const TABLE = {
     中: { perUnit: [2, 3], nodeSpan: [1, 3], pocket: 3, pocketMax: 5, backoff: 2, sink: 2, slow: 5, maxEvents: 12, mix: { 氛围: 1, 意外: 1, 亲密: 1 }, stack: 2, recent: 3, close: 2 },
     快: { perUnit: [4, 5], nodeSpan: [1, 1], pocket: 4, pocketMax: 5, backoff: 3, sink: 1, slow: 3, maxEvents: 12, mix: { 氛围: 1, 意外: 2, 亲密: 1 }, stack: 3, recent: 2, close: 1 },
 };
-// 中档按消息数沉的条数（剧情停在同一格时）：找上门的 40 条，慢沉的 100 条
+// 中档两个时段，慢沉的沿用 100:40 的比例；时间主件答不出时段时才用旧条数。
+const SINK_PARTS = 2, SLOW_PARTS = 5;
 const SINK_MSGS = 40, SLOW_MSGS = 100;
 // 递出过几次还没人接，"跟着约定"的豁免（keep）就不再成立、照常沉底（T077）。中档 8 次；快档少一点、慢档多一点，和沉底条数同一个倍数
 const OFFER_MAX = 8;
@@ -49,6 +50,7 @@ export function paceOf(x = null, timeScale = null) {
     return Object.freeze({
         name: name ?? MID, ...p, mix: Object.freeze({ ...p.mix }),
         sink: units(ts.sink, kSink), slow: units(ts.slow, kSlow),
+        sinkParts: units(SINK_PARTS, kSink), slowParts: units(SLOW_PARTS, kSlow),
         sinkMsgs: Math.round(SINK_MSGS * kSink), slowMsgs: Math.round(SLOW_MSGS * kSlow), offerMax: Math.max(1, Math.round(OFFER_MAX * kSink)),
         // 收期按尺度换算：天尺度照表；小时尺度沉底是天的三倍格数，收期也三倍；月、年沉底只有一格，收期跟着减半（至少 1 格）
         close: Math.max(1, Math.round(p.close * ts.sink / DAY.sink)),

@@ -66,7 +66,7 @@ export const INTIMATE_PROGRESS_OUTPUT = `${INTIMATE_PROGRESS_NOTE}\n输出加：
 export const withIntimate = (system, setup, opts = {}) => promptTier({ ...opts, setup }) !== 'SFW' && activeIntimate(setup, opts).length
     ? `${system.replace('用意只写主线／关系／意外／氛围四个词之一', '用意只写主线／关系／亲密／意外／氛围五个词之一').replace('用意只写那四个词之一', '用意只写那五个词之一')}\n\n亲密线的事件，用意写“亲密”。\n\n${opts.mode === 'beat' ? '' : INTIMATE_PROGRESS_OUTPUT}${intimatePromptFor({ ...opts, setup })}\n\n${INTIMATE_MODE_NOTE}` : system;
 
-export const EVENT_CONTRACT_NOTE = "【逐件写法】\n每件按同一套字段和样例填写。进场只写找上门、到现场、镜头外；到现场写清在哪，找上门不必编固定地点。时效写当天、三天内、一直，或“只在那场戏”的对象，或“直到”的对象；直到写正文里出现什么就不再用它。前提说明它靠什么还成立，收尾必须写清谁把什么办到哪一步就结束，不能空着。露面条件仍可空，说不清就空着。持续条件这个键要有，没有就写空数组；有条件时写清条件，依据只在材料确实有时引用。不确定就明说不确定，不靠缺少必填字段混过去，也不为填满可空字段编内容。\n心事写的是候选处置，不是已发生。已说过的原表达不能又写成还想第一次说；有沿用编号就沿用，拿不准身份就保留拿不准。机会到了也不等于心意已说出。";
+export const EVENT_CONTRACT_NOTE = "【逐件写法】\n每件按同一套字段和样例填写。进场只写找上门、到现场、镜头外、眼前；到现场写清在哪，找上门不必编固定地点。时效写当天、三天内、一直，或“只在那场戏”的对象，或“直到”的对象；直到写正文里出现什么就不再用它。前提说明它靠什么还成立，收尾必须写清谁把什么办到哪一步就结束，不能空着。露面条件仍可空，说不清就空着。持续条件这个键要有，没有就写空数组；有条件时写清条件，依据只在材料确实有时引用。不确定就明说不确定，不靠缺少必填字段混过去，也不为填满可空字段编内容。\n心事写的是候选处置，不是已发生。已说过的原表达不能又写成还想第一次说；有沿用编号就沿用，拿不准身份就保留拿不准。机会到了也不等于心意已说出。";
 export const PLAN_EVENT_EXAMPLE = {
     "线": "线甲",
     "谁": "角色甲",
@@ -119,11 +119,12 @@ export const PLAN_EVENT_EXAMPLE = {
 export const EVENT_FIELDS = [
     '每件事写：哪条线；谁牵头（名册或关系表里的人；这个节点要用到名册里没有的人——一个房东、一个同行、一个新搬来的——先在"新面孔"里列出名字、一句是谁：这个人自己是做什么的、过着什么日子，不只写和〔玩家〕的关系、熟不熟（街坊熟人／生人）、没名字时怎么叫（称呼："街角面摊的老板""柜台后那个女人"），就能写他，程序会记进名册；',
     '  生人在露面、应答、知情里只用称呼，不写名字——城里没人知道每个陌生人叫什么，名字留在后台，主角那边问了、查了、看见名牌才用；街坊熟人可以直接叫名字；',
-    '只为这一局编，别借原作或别的故事里的人；真不是哪个人牵头的——传闻、某个势力的动静、这个地方本身的变化——才写"世界"）；露面——一句可以被看见的事（它冒出来的样子，不写它怎么收场）；应答——玩家那边伸手、问起时它的内容（前台不会吊着给，但牵头的人怎么给、留不留一手由他）；',
-    '沉底——没人理会会怎样，一句，不责备；第几天后（今天为0）；用在什么场面（在场的人在哪、干什么时看见它）、分量多大（一句/半轮/一整轮）；',
+    '只为这一局编，别借原作或别的故事里的人；真不是哪个人牵头的——传闻、某个势力的动静、这个地方本身的变化——才写"世界"）；露面——一句可以被看见的事（它冒出来的样子，不写它怎么收场）；应答——只写这件事给出的内容（带来的东西、查到的事、说出的话的意思）。别排要看玩家怎么接才发生的后续，牵头的人怎么回应交给前台照角色卡演；',
+    '沉底——没人理会时世界或局面会怎样，一句，不责备，别写牵头的人怎么退让或体谅；第几天后（今天为0）；用在什么场面（在场的人在哪、干什么时看见它）、分量多大（一句/半轮/一整轮）；',
+    '屋里或手边已经有的东西，顺着这幕戏能带上一句的，进场写「眼前」，谁写在场的人或「世界」，其余照下面三种进场方式写。',
     '进场——这件事怎么来到眼前，三选一：找上门（来电、敲门、楼下撞见、捎来的话，到了日子就能冒出来）；到现场（得有人去了那个地方才碰得上：看房碰上的中介、零件摊、包厢里等着的人）——再写"在哪"（几个字）、"谁去"（实际会去的人）、"由头"（这个人凭眼下知道的事，为什么想去；写本人需要，不预告现场的遭遇）、"路标"（玩家已经知道的去处和理由；还不知道就空着）。到场前需要递由头时，"入戏依据"写 {"本人打算":"姓名"}，或 {"记录":[本次材料中的编号]}；自己的打算只交给本人，已有消息保留是谁怎样知道的；镜头外（玩家不在的时候发生在牵头的人身上，他一个人去办事撞上的——那就是他自己的经历，剧情时间真过去了才算发生，提不提、怎么提由他）。能当着玩家发生的，别写成镜头外。',
     LEAD_NOTE,
-    '每件事再说清它是干什么用的、什么时候冒出来、什么时候作废、靠什么还成立、接了不接各落下什么、最多走到哪就算完（用意、触发、时效、前提、接了会怎样、没接会怎样、收尾，写法看最后的样例）——用意只写主线／关系／意外／氛围四个词之一，别写句子；其余几格各一两句，写实在的，别复述露面和触发。',
+    '每件事再说清它是干什么用的、什么时候冒出来、什么时候作废、靠什么还成立、接了不接各落下什么、最多走到哪就算完（用意、触发、时效、前提、接了会怎样、没接会怎样、收尾，写法看最后的样例）——用意只写主线／关系／意外／氛围四个词之一，别写句子；其余几格各一两句，写实在的，别复述露面和触发。没接会怎样也照沉底写，写这件事给局面留下什么。',
     '露面条件——正文里出现什么就算这件事露面了，一句，写看得见的动作或话（"他把钥匙交到玩家手上"），不写"办成"；说不清就空着。',
 '收尾——这件事最多走到哪就算完、完了落下什么，一句；写清谁把什么办到哪一步，能对着已发生的事核。过程性的（看病、吃药、复查、办手续、赶路、修东西）办完就收，不排后续。变数——这一场的一个意外（让谁受伤或误判、引出后面的事、逼出一个选择、露出谁的性子、制造笑点），一句，写明它为了什么；要紧的戏默认要写，照直来更好看的才空着。',
     // 用户 10/12：以前这句把事一律往"发生在他身上"推，他自己想干的事写不出来；只管他真不在乎的事
@@ -530,14 +531,15 @@ export function classifySupply(menu, ctx) {
         else if (m.purpose === '亲密' && ctx.allowIntimate?.(m) !== true) { kind = '未核'; reason = '核心亲密资格未通过'; }
         else if (m.status === 'shown') kind = '待应答';
         else if (verdict.state === '否决') { kind = '退出'; reason = verdict.reason; }
-        else if (!entryOf(m) || (entryOf(m) === '到现场' && !m.place)) kind = '未核';
+        else if (!entryOf(m) || (entryOf(m) === '到现场' && !m.place)) { kind = '未核'; reason = '还没写清怎么露面'; }
         else if (ctx.today < m.ready_day || !triggerTimeReady(m, ctx.part) || afterBlocked(m, menu, x => x.status, ctx)) kind = '未到';
-        else if (entryOf(m) === '到现场' && !ctx.place) kind = '未核';
-        else if (entryOf(m) === '到现场' && !nearPlace(m, ctx.place)) kind = '不适用';
-        else if (entryOf(m) === '镜头外') kind = '不适用';
+        else if (entryOf(m) === '到现场' && !ctx.place) { kind = '未核'; reason = '还不知道镜头在哪儿'; }
+        else if (entryOf(m) === '到现场' && !nearPlace(m, ctx.place)) { kind = '不适用'; reason = '还没到这件事发生的地方'; }
+        else if (entryOf(m) === '镜头外') { kind = '不适用'; reason = '这件事在镜头外发生'; }
         else {
             const gate = m.status === 'pocket' ? pocketGate(menu, { ...ctx, statusOf: x => x.id === m.id ? 'waiting' : x.status }) : waitingGate;
-            kind = gate.canEnter(m.id) ? '可用' : '让路';
+            reason = gate.blockedBy(m.id);
+            kind = reason ? '让路' : '可用';
             if (kind === '可用' && m.status === 'waiting') waitingGate.take(m);
         }
         return { id: m.id, kind, ...(reason ? { reason } : {}) };
@@ -1253,6 +1255,7 @@ export function salvageEvents(text) {
 
 // 六格（章程 F1，用户 10/10）：用意、触发、时效、前提、接了会怎样、没接会怎样。程序照格办事：
 // 用意定进口袋的先后和份数；时效定什么时候过期（和沉底分开）；前提没了就撤。
+// 沉底、没接会怎样都写世界或局面的后果。角色怎么回应玩家由前台演。
 // 菜单项上的字段：purpose、trigger（{scene, goal, time}）、ttl（{kind, follow, what}）、premise、ifTaken、ifSunk。
 export const PURPOSES = ['主线', '关系', '亲密', '意外', '氛围'];
 export const TTL_KINDS = ['只在那场戏', '当天', '三天内', '一直'];
@@ -1334,6 +1337,8 @@ const eventTextRequired = '线 谁 题 露面 应答 沉底 知情 来由 用在
 const eventTextEmpty = '露面条件 在哪 谁去 由头 路标 引子 变数'.split(' ');
 // 合同件整件不收的格（T173 先规整再核）：没法知道谁、哪件（题）、露面、应答、进场的；前提为空的先照旧拦（等 1b 再判）
 const CONTRACT_FATAL = ['谁', '题', '露面', '应答', '进场', '前提'];
+const NEAR_OUTSIDE_SURFACE = /(?:外头|外面|门外|屋外)(?:有人来|来人|来了人|来了(?:一位|一个|个))|找上门|敲门|来电|打来/;
+const NEAR_OUTSIDE_REASON = '眼前件写了外头来人';
 const objectOf = v => !!v && typeof v === 'object' && !Array.isArray(v);
 const nonemptyText = v => typeof v === 'string' && !!v.trim();
 function referenceOf(v, sourceIds, assumption = true) {
@@ -1352,7 +1357,9 @@ export function validateEvent(m, { sourceIds = null } = {}) {
         else if (!empty && !m[key].trim()) errors.push(`空值非法：${key}`);
     };
     eventTextRequired.forEach(k => text(k));
-    eventTextEmpty.forEach(k => text(k, true));
+    eventTextEmpty.forEach(k => {
+        if (m.进场 !== '眼前' || !['在哪', '谁去', '由头'].includes(k) || Object.hasOwn(m, k)) text(k, true);
+    });
     for (const key of ['第几天后', '触发', '时效', '持续条件', '入戏依据']) if (!Object.hasOwn(m, key)) errors.push(`缺键：${key}`);
     if (Object.hasOwn(m, '第几天后') && (!Number.isSafeInteger(m.第几天后) || m.第几天后 < 0)) errors.push('类型或值非法：第几天后');
     if (nonemptyText(m.进场) && !ENTRIES.includes(m.进场)) errors.push('不认识的值：进场');
@@ -1380,6 +1387,7 @@ export function validateEvent(m, { sourceIds = null } = {}) {
     }
     if (Object.hasOwn(m, '入戏依据') && m.入戏依据 !== null && !objectOf(m.入戏依据)) errors.push('类型非法：入戏依据');
     if (m.进场 === '到现场') for (const k of ['在哪', '谁去', '由头']) if (!nonemptyText(m[k])) errors.push(`到现场缺内容：${k}`);
+    if (m.进场 === '眼前' && typeof m.露面 === 'string' && NEAR_OUTSIDE_SURFACE.test(m.露面)) errors.push(NEAR_OUTSIDE_REASON);
     if (Object.hasOwn(m, '起因') && !referenceOf(m.起因, sourceIds, false)) errors.push('引用非法：起因');
     if (Object.hasOwn(m, '母题') && typeof m.母题 !== 'string') errors.push('类型非法：母题');
     if (Object.hasOwn(m, '跟着约定') && m.跟着约定 !== '' && (!Number.isSafeInteger(m.跟着约定) || !sourceIds?.promises?.has(m.跟着约定))) errors.push('引用非法：跟着约定');
@@ -1470,7 +1478,7 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
             const errors = validateEvent(m, { sourceIds });
             // 先规整再核（T173）：只有认不出谁、题、露面、应答、进场，或前提为空的整件不收；其余格规整得了就规整，规整不了留空，整件照收，逐格记一笔
             const keyOf = e => e.slice(e.indexOf('：') + 1);
-            const fatal = errors.filter(e => e === '事件类型非法' || e.startsWith('到现场缺内容') || CONTRACT_FATAL.includes(keyOf(e)));
+            const fatal = errors.filter(e => e === '事件类型非法' || e === NEAR_OUTSIDE_REASON || e.startsWith('到现场缺内容') || CONTRACT_FATAL.includes(keyOf(e)));
             if (fatal.length) {
                 const onlyPremise = fatal.every(e => keyOf(e) === '前提');
                 dropped.push({ item: m, reason: onlyPremise ? `前提为空（${errors.join('；')}）` : errors.join('；') });
@@ -1512,6 +1520,10 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
             }
         }
         if (!objectOf(m)) { dropped.push({ item: m, reason: '事件类型非法' }); continue; }
+        const near = m.进场 === '眼前';
+        if (!contract && near && typeof m.露面 === 'string' && NEAR_OUTSIDE_SURFACE.test(m.露面)) {
+            dropped.push({ item: m, reason: NEAR_OUTSIDE_REASON }); continue;
+        }
         const rawCause = m?.['起因'];
         let cause = null;
         if (rawCause != null && rawCause !== '') {
@@ -1531,7 +1543,7 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
             afterDays: Math.max(0, Math.min(afterCap, Math.round(Number(m['第几天后']) || 0))), fit: str(m['用在'], 120), weight: str(m['分量'], 40), know: stripUnknown(str(m['知情'], 300)), origin: stripUnknown(clean(m['来由']).slice(0, 300)),
             line: str(m['线'], 30), after: str(m['在哪件之后'], 30), motif: str(m['母题'], 12),
             promiseRef: Number(String(m['跟着约定'] ?? '').replace(/^\D+/, '')) || null,
-            offscreen: m['镜头外'] === true || m['进场'] === '镜头外' || OFFSCREEN_FIT.test(str(m['用在'], 120)),
+            offscreen: !near && (m['镜头外'] === true || m['进场'] === '镜头外' || OFFSCREEN_FIT.test(str(m['用在'], 120))),
             ...(ENTRIES.includes(m['进场']) ? { entry: m['进场'] } : {}), place: str(m['在哪'], 40), goer: str(m['谁去'], 40), errand: str(m['由头'], 200), signpost: str(m['路标'], 80),
             category: str(m['类别'], 20), purpose: purposeOf(m['用意']), trigger: triggerOf(m['触发']), ttl: ttlFrom(m['时效'], [...names, ...faces.map(f => f.name), ...player]), premise: clean(m['前提']).slice(0, 200),
             ifTaken: clean(m['接了会怎样']).slice(0, 200), ifSunk: clean(m['没接会怎样']).slice(0, 200),
@@ -1856,6 +1868,7 @@ export function planRetryDue({ plan, attempts = [], running = false, nowMs = Dat
 }
 
 // 一件事的后果两格（方案 口袋细调 第二节；F1 给规划加格之前，没接会怎样先拿"沉底"那句顶）
+// 没接会怎样和沉底都写局面怎么变，别替牵头的人写退让。
 export const ifTakenOf = m => String(m?.ifTaken ?? m?.if_taken ?? '').trim();
 export const ifSunkOf = m => String(m?.ifSunk ?? m?.if_sunk ?? m?.sink ?? '').trim();
 // 玩家接了没有：用上了；或者拿出来以后，玩家后来的话碰到了它（reachedFor）。messages：这一窗口的消息（is_user、pos、text）
@@ -1908,19 +1921,19 @@ export const roll = (key, sides) => parseInt(createHash('sha256').update(String(
 export const units = m => (/一整轮|整轮/.test(m.weight ?? '') ? 3 : /半轮/.test(m.weight ?? '') ? 2 : /一句/.test(m.weight ?? '') ? 1 : 2);
 export function pocketBudget(menu, ready, pace = null) {
     const p = paceOf(pace);
-    const settled = menu.filter(m => SETTLED.has(m.status) && m.status !== 'void' && m.status !== 'expired' && Number.isFinite(m.pocket_pos)).sort((a, b) => a.pocket_pos - b.pocket_pos || a.id - b.id);
+    const settled = menu.filter(m => entryOf(m) !== '眼前' && SETTLED.has(m.status) && m.status !== 'void' && m.status !== 'expired' && Number.isFinite(m.pocket_pos)).sort((a, b) => a.pocket_pos - b.pocket_pos || a.id - b.id);
     const lastTwo = settled.slice(-2);
     if (lastTwo.length === 2 && lastTwo.every(m => m.status !== 'used' && m.status !== 'shown')) return p.backoff;
     return Math.min(p.pocketMax, p.pocket + (ready >= 4 ? 1 : 0) + (ready >= 8 ? 1 : 0));
 }
-// firm：记下的日子（不算还没记账的几条里临时认的跳转）。沉底回不来，只按它算；进不进口袋按眼下的日子。
+// firm：记下的日子和时段。沉底只按确认时间算；进不进口袋按眼下的日子。
 // hold（N-268、D-140：场面 > 约定 > 口袋）：今天有说好的事、还没到办完的时候——和它无关的先不进口袋，口袋里的也先不沉；
 // 和它是一回事的（hold.related）不掷骰子、不占份数，到了就进。
 // 闹大了的事眼下的后续（局势排的，D-170）：就是冲着眼前这一摊来的——今天有说好的事也不先放着，到了就进、不掷骰子
 export const NOW_MOTIF = '后续·当下';
 // gone(m)：过期或前提没了（expiredPocket、premiseGone，章程 F1）——和沉底分开：返回 { status: 'expired'|'void', why } 的那件先收掉，不再沉、不再进
-// timeScale：这一局的尺度——放几格沉底按它（天尺度 2 天、慢沉 5 天；年尺度 1 年、2 年）；按消息数沉的不变。
-// pace：这局的节奏（章程 H2，tempo.paceOf）——份数、沉底的格数和条数、氛围意外各几件、一场戏叠几件；不给就是中档（和以前一样）。
+// timeScale：这一局的尺度；时间主件答不出两端的时段时，兜底照旧比较剧情日和条数。
+// pace：这局的节奏（章程 H2，tempo.paceOf）——份数、沉底的时段数和条数、氛围意外各几件、一场戏叠几件；不给就是中档。
 // stacked：此刻这场戏里已经拿出来、还没下文的有几件（stackedHere）；到了这一档的上限，别的先不进口袋（镜头外的、局势排的"当下"、跟着约定的不算）。
 export function stepPocket(menu, { today, part = null, dayOf = null, at = 0, firm = null, hold = null, keep = () => false, gone = null, timeScale = DAY, pace = null, stacked = 0, contentTier = null, visible = [], messages = [], notHere = () => false, verified = false, exhausted = () => false }) {
     const ts = scaleOf(timeScale);
@@ -1928,7 +1941,7 @@ export function stepPocket(menu, { today, part = null, dayOf = null, at = 0, fir
     const intimateFirst = contentTier === '纯NSFW';
     const p = intimateFirst ? { ...basePace, mix: { ...basePace.mix, 亲密: basePace.name === '慢' ? 1 : 2 } } : basePace;
     const now = m => m.motif === NOW_MOTIF;
-    const held = m => !!hold && !hold.related(m) && !now(m);
+    const held = m => entryOf(m) !== '眼前' && !!hold && !hold.related(m) && !now(m);
     const changes = [];
     if (gone) for (const m of menu.filter(m => m.status === 'pocket' || m.status === 'waiting')) {
         const g = gone(m);
@@ -1937,27 +1950,38 @@ export function stepPocket(menu, { today, part = null, dayOf = null, at = 0, fir
     const out = m => changes.some(c => c.id === m.id);
     const sink = firm ?? { today, dayOf };
     const pocketDay = m => (sink.dayOf && Number.isFinite(m.pocket_pos) ? sink.dayOf(m.pocket_pos) : m.pocket_day);
-    // 放了两个剧情日没人碰，或者放了 40 条消息还没拿出来（剧情停在同一天时按剧情日永远沉不下去），就沉底。
-    // 等着有人去那儿的（到现场）、等着时间过去的（镜头外）：沉得慢些——5 个剧情日、100 条
-    const slow = m => entryOf(m) !== '找上门';
+    // 中档两时段，等着去那儿或在镜头外的五时段。旧件缺入袋楼、时间账缺时段时，用原来的日数或条数兜底。
+    const slow = m => entryOf(m) !== '找上门' && entryOf(m) !== '眼前';
     const agedByDay = m => sink.today - pocketDay(m) >= (slow(m) ? p.slow : p.sink);
-    const stale = m => agedByDay(m) || (at && Number.isFinite(m.pocket_pos) && at - m.pocket_pos >= (slow(m) ? p.slowMsgs : p.sinkMsgs));
+    const agedByMessages = m => at && Number.isFinite(m.pocket_pos) && at - m.pocket_pos >= (slow(m) ? p.slowMsgs : p.sinkMsgs);
+    const staleBy = m => {
+        const from = sink.periodAt?.(m.pocket_pos), to = sink.periodAt?.(at);
+        if (from && to) return to.index - from.index >= (slow(m) ? p.slowParts : p.sinkParts) ? to : null;
+        if (agedByMessages(m)) return {};
+        return agedByDay(m) ? { day: sink.today } : null;
+    };
     // 跟着一件还没办的约定的（"看完病一起去看房"之于看房时碰上的那件）：等那件事去办，不按时间沉（keep，试玩 10/5）
     // 但递出去好几次（offerMax）都没人接的，这层豁免不再成立（T077，试玩局一件"说好的相关"的事被挑了 87 次、前台一次没演，口袋里待了 147 楼）：照常按上面的时间沉
     const worn = m => (m.offered_n ?? 0) >= p.offerMax;
-    for (const m of menu.filter(m => m.status === 'pocket' && !out(m) && stale(m) && !held(m) && (!keep(m) || worn(m)))) {
+    for (const m of menu.filter(m => m.status === 'pocket' && !out(m) && !held(m) && (!keep(m) || worn(m)))) {
+        const basis = staleBy(m);
+        if (!basis) continue;
         const change = { id: m.id, status: 'sunk', ...(keep(m) ? { why: `递了 ${m.offered_n} 次没人接，不再等说好的那件事` } : {}) };
-        if (agedByDay(m) && !(at && Number.isFinite(m.pocket_pos) && at - m.pocket_pos >= (slow(m) ? p.slowMsgs : p.sinkMsgs))) Object.defineProperty(change, 'basisDay', { value: sink.today });
+        if (Number.isFinite(basis.day)) Object.defineProperty(change, 'basisDay', { value: basis.day });
+        if (basis.part) Object.defineProperty(change, 'basisPart', { value: basis.part });
         changes.push(change);
     }
     const gate = pocketGate(menu, { today: sink.today, part, at, hold, pace: p, stacked, contentTier, timeScale, gone, verified, exhausted,
         statusOf: m => changes.find(c => c.id === m.id)?.status ?? m.status, visible, messages, notHere });
+    let full = false;
     for (const m of gate.ready) {
+        const entry = entryOf(m);
+        if (full && entry !== '眼前') continue;
         if (!gate.canEnter(m.id)) continue;
         changes.push({ id: m.id, status: 'pocket', pocket_day: sink.today });
         gate.take(m);
-        // 镜头外、跟约定和当下后续的旧豁免仍然照常。
-        if (entryOf(m) !== '镜头外' && !hold && !now(m) && gate.full()) break;
+        // 外头的候选照旧在满袋时停，眼前件仍可进袋。
+        if (entry !== '眼前' && entry !== '镜头外' && !hold && !now(m) && gate.full()) full = true;
     }
     return changes;
 }
@@ -1974,25 +1998,27 @@ export function pocketGate(menu, { today, part = null, at = 0, hold = null, gone
     const valid = m => statusOf(m) === 'waiting' && !((verified || m.contract === 1) && vetoed(m, { exhausted })) && !gone?.(m)?.status && !blocked(m);
     const ready = menu.filter(m => valid(m) && today >= m.ready_day && triggerTimeReady(m, part))
         .sort((a, b) => rankOf(a, intimateFirst) - rankOf(b, intimateFirst) || a.ready_day - b.ready_day || a.id - b.id);
-    const stillIn = menu.filter(m => statusOf(m) === 'pocket');
-    const budget = pocketBudget(menu, ready.length, p);
+    const stillIn = menu.filter(m => statusOf(m) === 'pocket' && entryOf(m) !== '眼前');
+    const budget = pocketBudget(menu, ready.filter(m => entryOf(m) !== '眼前').length, p);
     const countsForBudget = m => entryOf(m) !== '镜头外' && !(entryOf(m) === '到现场' && notHere(m));
     let used = stillIn.filter(countsForBudget).reduce((sum, m) => sum + units(m), 0);
     const kinds = new Map(Object.keys(p.mix).map(k => [k, stillIn.filter(m => m.purpose === k).length]));
+    const blockedBy = (id, { ignoreReadyDay = false } = {}) => {
+        const m = menu.find(m => m.id === id);
+        if (!m || !valid(m) || !triggerTimeReady(m, part) || (!ignoreReadyDay && !(today >= m.ready_day))) return '还没到出场的时候';
+        if (entryOf(m) === '眼前' || entryOf(m) === '镜头外') return null;
+        if (hold && !hold.related(m) && !now(m)) return '在等今天这件约';
+        if (!now(m) && kinds.has(m.purpose) && kinds.get(m.purpose) >= p.mix[m.purpose]) return '同类的事已经排满';
+        if (!now(m) && !hold?.related?.(m) && (stacked >= p.stack || (m.purpose === '亲密' && stacked > 0))) return '在等眼下的事有下文';
+        if (hold || now(m) || !used || used + units(m) <= budget) return null;
+        return '口袋已经排满';
+    };
     return {
         ready,
-        canEnter(id, { ignoreReadyDay = false } = {}) {
-            const m = menu.find(m => m.id === id);
-            if (!m || !valid(m) || !triggerTimeReady(m, part) || (!ignoreReadyDay && !(today >= m.ready_day))) return false;
-            if (entryOf(m) === '镜头外') return true;
-            if (hold && !hold.related(m) && !now(m)) return false;
-            if (!now(m) && kinds.has(m.purpose) && kinds.get(m.purpose) >= p.mix[m.purpose]) return false;
-            if (!now(m) && !hold?.related?.(m) && (stacked >= p.stack || (m.purpose === '亲密' && stacked > 0))) return false;
-            if (hold || now(m)) return true;
-            return !used || used + units(m) <= budget;
-        },
+        blockedBy,
+        canEnter: (id, options) => !blockedBy(id, options),
         take(m) {
-            if (entryOf(m) === '镜头外') return;
+            if (entryOf(m) === '眼前' || entryOf(m) === '镜头外') return;
             if (countsForBudget(m)) used += units(m);
             if (kinds.has(m.purpose)) kinds.set(m.purpose, kinds.get(m.purpose) + 1);
         },
@@ -2051,7 +2077,7 @@ export function stackedHere(menu, { sceneAt = () => null, now = null, same = (a,
     if (!now) return 0;
     const placeOk = (a, b) => (!a && !b) || (!!a && !!b && (a === b || samePlace(a, b, names)));
     const sameCrowd = (a = [], b = []) => a.length === b.length && a.every(x => b.some(y => same(x, y))) && b.every(y => a.some(x => same(x, y)));
-    return (menu ?? []).filter(m => m.status === 'shown' && Number.isFinite(m.settled_pos)).filter(m => {
+    return (menu ?? []).filter(m => entryOf(m) !== '眼前' && m.status === 'shown' && Number.isFinite(m.settled_pos)).filter(m => {
         if (dayOf && Number.isFinite(today) && dayOf(m.settled_pos + 0.5) !== today) return false;
         const then = sceneAt(m.settled_pos);
         return !!then && placeOk(then.place, now.place) && sameCrowd(then.present ?? [], now.present ?? []);
@@ -2125,7 +2151,7 @@ export const OFFSCREEN_FIT = /回来(?:说起|讲起|提起|说|讲)|事后(?:�
 // 不让剧情去凑口袋，让口袋等着剧情去。规划者没写"进场"的旧口袋，按"用在"的字面猜。
 // 储备线"条件"里写明的地方："在某处"后面那几个字（"她出现在人多的地方、在某酒吧、接活……"→ 某酒吧；"人多的地方"这种带"的"的泛说法不算）
 export const placesIn = cond => [...String(cond ?? '').matchAll(/在([^，、。；,;的\s]{2,8}?)(?=[，、。；,;]|的时候|时|里|$)/g)].map(m => m[1]);
-export const ENTRIES = ['找上门', '到现场', '镜头外'];
+export const ENTRIES = ['找上门', '到现场', '镜头外', '眼前'];
 const ONSITE_FIT = /第一站|去[^，,。；;]{0,10}(的时候|那天|那趟|路上)|到了[^，,。；;]{1,12}|走进|进了|来到|路过|逛|看房|赴约|在[^，,。；;]{1,12}(里|门口|摊|店|铺|包厢|诊所|酒吧|市场|中介)/;
 const CALLING = /找上门|打来|发来|捎|来电|敲门|来找|上门|寄来|送来/;
 export function entryOf(m) {
@@ -2231,6 +2257,11 @@ const OFFSCREEN_NOTE = "要是它在玩家不在的时候发生在〔当事人�
 // 写到它冒出来、他有了自己的反应就停。他怎么看它、接不接、告诉谁、说多少、瞒不瞒，照他自己的性子——瞒下的、说错的，往后可能被翻出来。
 // camera：镜头（N-276，玩家一个人时的旁白）——它不是人，没有"他的反应"：写到冒出来就停，后面看玩家
 export function pocketLines(m, { userName = '玩家', speaker = null, camera = false, faceLead = false } = {}) {
+    if (entryOf(m) === '眼前') return [
+        '幕后口袋（这件事就在眼前，不用等空当，看见什么随口带一句进戏里）：',
+        eventLine(m, m.surface, speaker),
+        ...knowLine(m, speaker),
+    ];
     const own = !camera && speaker && m.who === speaker;
     const away = !!m.offscreen || OFFSCREEN_FIT.test(m.fit ?? '');
     const fit = fitShown(m.fit);

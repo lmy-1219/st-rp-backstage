@@ -48,7 +48,7 @@ const homeParts = (t, names) => {
     const id = type ? s.slice(0, -type.length).replace(TYPE_MOD, '') : '';
     return id ? { type, id } : null;
 };
-// 临时-2（ASK-005 阶段 1 乙 1e 地点主件立起后删；登记在总规则集临时补丁表）
+// 临时-2（ASK-005 阶段 4a 删；登记在总规则集临时补丁表）
 const sameHome = (a, b, names = []) => {
     const x = homeParts(a, names), y = homeParts(b, names);
     if (!x || !y || x.type !== y.type) return false;

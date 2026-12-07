@@ -39,7 +39,7 @@ import { openGaps, CLOSE_UNITS, intimatePair } from './planner.mjs';
 import { toText as relationsText } from './relations.mjs';
 import { normalizeRelations, slotLines as relationLines, leaderOf, followersOf, personOf, givesWork, giverLine, mentionLines, currentRelations } from './relations.mjs';
 import { pickSeed, seedLines, storyYear } from './world.mjs';
-import { verificationSnapshot, selectVerification, deliveryVerified, retryKnob, evaluationState, saveEvaluation, signalEvaluation, planningDecision, evaluationBasis, commitVerification, verificationAgenda, firstVerificationDue, verificationMaterial, exhaustedSupply, askableAgenda } from './planner.mjs';
+import { verificationSnapshot, selectVerification, deliveryVerified, retryKnob, evaluationState, saveEvaluation, signalEvaluation, planningDecision, evaluationBasis, commitVerification, verificationAgenda, firstVerificationDue, verificationMaterial, exhaustedSupply, askableAgenda, classifySupply } from './planner.mjs';
 import { OFFER_HOLD_SPAN } from './menu-evidence.mjs';
 import { picksOf } from './guide.mjs';
 import { SIGN_PICKS_MAX, NOW_MOTIF, placesIn, buildBrief, needsPlan, stepPocket, stackedHere, reachedFor, awaitingExtract, AWAIT_SPAN, pocketLines, respondLines, shownLines, sinkLines, storyDigest, WORLD, OFFSCREEN_FIT, entryOf, nearPlace, timePassed, offscreenLines, errandLines, entryProjection, ifTakenOf, ifSunkOf, takenOf, expiredPocket, premiseGone, storyLayers, layerNote, briefBlocks, BRIEF_CHARS, BRIEF_SHARES, UNSQUEEZED, categoryCounts, draggingLines, overdueAhead, LOOKBACK_PLANS } from './planner.mjs';
@@ -707,7 +707,9 @@ function finishSlot(store, records, args, opts, { chat, messages, camera, eyes, 
         for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) - (y[i] ?? 0);
         return 0;
     };
-    const candidates = proposed.filter(p => p.candidate && !p.candidate.carry && !continuing.has(p.candidate.sourceKey)).sort((a, b) => {
+    const selectable = proposed.filter(p => p.candidate && !p.candidate.carry && !continuing.has(p.candidate.sourceKey));
+    const nearby = selectable.filter(p => p.candidate.kind === NEAR_POCKET_KIND).sort((a, b) => compareRank(a.candidate.rank, b.candidate.rank));
+    const candidates = selectable.filter(p => p.candidate.kind !== NEAR_POCKET_KIND).sort((a, b) => {
         const crossRank = p => p.candidate.kind === POCKET_KIND
             ? [p.candidate.rank[0], p.candidate.rank[1], ...p.candidate.rank.slice(3)] : p.candidate.rank;
         return compareRank(crossRank(a), crossRank(b));
@@ -715,13 +717,16 @@ function finishSlot(store, records, args, opts, { chat, messages, camera, eyes, 
     // offered 已挂在这个锚点时，重组仍选同一件；计数变化不能把下一件顶上来。
     // menuOf 只重放本窗口有效的步骤，删改或分叉撤回后不会锁住旧件。
     // anchor 的数字是消息条数；updateMenu 写入的 at.pos 是末条消息的零起始位置，所以对齐 at - 1。
-    const givenPocket = opts.planner?.record === false || !Number.isFinite(at) ? null
-        : store.menuOf?.(chatKey, { speaker: speakerName || speaker }).find(m => m.held_pos === at - 1 && m.held_by === (speakerName || speaker));
+    const givenPockets = opts.planner?.record === false || !Number.isFinite(at) ? []
+        : (store.menuOf?.(chatKey, { speaker: speakerName || speaker }) ?? []).filter(m => m.held_pos === at - 1 && m.held_by === (speakerName || speaker));
+    const givenPocket = givenPockets.find(m => entryOf(m) !== '眼前');
+    const givenNear = givenPockets.find(m => entryOf(m) === '眼前');
+    const chosenNear = (givenNear && nearby.find(p => p.candidate.sourceKey === menuDeliveryKey(givenNear.id))) || nearby[0];
     const first = candidates[0] ?? null;
     const chosen = givenPocket ? candidates.find(p => p.candidate.sourceKey === menuDeliveryKey(givenPocket.id)) ?? null
         : first?.candidate.kind === POCKET_KIND
             ? candidates.filter(p => p.candidate.kind === POCKET_KIND).sort((a, b) => compareRank(a.candidate.rank, b.candidate.rank))[0] : first;
-    const all = proposed.filter(p => !p.candidate || p.candidate.carry || p === chosen);
+    const all = proposed.filter(p => !p.candidate || p.candidate.carry || p === chosen || p === chosenNear);
     // 三块各算各的长度（N-284 第二步，用户 10/4："1600 字上限不合理"）：底子（常备）、想起的（旧事＋放在那一块的几行）、眼下这一轮（口袋、此刻、背景）。
     // 以前想起的旧事算在 1600 里、自己又不让，一长就把眼下这一轮的挤掉；现在各让各的。想起的那块：玩家在问以前的事时放宽。
     const split = opts.slot?.split !== false;
@@ -823,7 +828,7 @@ function finishSlot(store, records, args, opts, { chat, messages, camera, eyes, 
     };
     if (pending) out.final = false;   // 推演还没回来：这一格先不钉住，左滑重来时能用上推好的
     // final 只决定这格能否缓存；程序回退和等待推演时的文字同样已经交给前台。
-    for (const p of all) if (kept.has(p) && (p === chosen || p.candidate?.carry)) p.candidate?.commit?.();
+    for (const p of all) if (kept.has(p) && (p === chosen || p === chosenNear || p.candidate?.carry)) p.candidate?.commit?.();
     return out;
 });
 
@@ -1714,6 +1719,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
             const commit = () => {
                 if (planner?.record === false) return;
                 store.setMeta(`impulse:${chatKey}`, JSON.stringify({ ...imp, used: true, usedBy: name, usedByAvatar: camera ? null : speaker, usedAt: impAnchor ? { pos: impAnchor.pos, fp: impAnchor.fp } : null }));
+                traceGivenImpulse(store, chatKey, imp, impAnchor, camera ? CAMERA : speaker);
                 // 交出去的往事算讲过了：同一件一局只讲一回（D-112）
                 if (imp.kind === '冒一句' && imp.tale?.text) {
                     let told = [];
@@ -1987,14 +1993,44 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
 }
 
 // 折一次（D-174 第 1 步乙）：没人开口也该发生的事——离开记一笔、按玩家说的重推、口袋进口袋和沉底、叫规划者和几种检查、
+function traceGivenImpulse(store, chatKey, imp, anchor, speaker) {
+    if (!anchor) return;
+    try {
+        store.logEvent?.(chatKey, 'impulse_given', { from: imp.at, at: { pos: anchor.pos, fp: anchor.fp },
+            who: imp.who, kind: imp.kind, what: imp.what, speaker });
+    } catch { /* 量尺失败不挡场记 */ }
+}
+
+// 只认同一锚点的下一楼、同一卡、已经记账且原句对得上；重复同步同一稿只记一次。
+function traceUsedImpulses(store, records, chatKey, messages) {
+    if (!store.db || !records.isDone || messages.length < 2) return;
+    const storyId = store.requireChat(chatKey).story_id;
+    const events = store.db.prepare("select kind, detail from events where chat_key = ? and kind in ('impulse_given', 'impulse_used') order by id").all(chatKey);
+    const traced = new Set(events.filter(e => e.kind === 'impulse_used').map(e => e.detail));
+    for (const event of events.filter(e => e.kind === 'impulse_given')) {
+        const given = JSON.parse(event.detail);
+        const reply = messages[given.at.pos + 1];
+        if (!reply || reply.is_user || reply.speaker !== given.speaker || !messageIn(messages, given.at)) continue;
+        const what = given.what?.trim().replace(/[。！？.!?]+$/, '');
+        if (!what || what.length < 6 || !reply.text.includes(what) || !records.isDone(storyId, reply.fp)) continue;
+        const used = { ...given, reply: { pos: reply.pos, fp: reply.fp } };
+        const key = JSON.stringify(used);
+        if (traced.has(key)) continue;
+        store.logEvent(chatKey, 'impulse_used', used);
+        traced.add(key);
+    }
+}
+
 // 到日子的传开和换天那次局势。组格前（buildSlot）和同步提交后（/v1/sync）各调一次。
 // 每一项自己就是幂等的（进过口袋的不再进、传到的不再传、检查按记下的编号和天数、规划在等着就不再要），所以不按指纹拦着重跑：
 // 判定、记录是在两次开口之间到的（节点检查跑完了、记账追上了），下一次组格就得认。只记一笔"折到哪了"给排查看。
 export async function advance(store, records, chatKey, deps = {}, { present = [] } = {}) {
     if (!records) return { advanced: false };
     try { noteAbsence(store, chatKey, deps.absence); } catch {}
-    const last = store.currentMessages(chatKey).at(-1);
+    const messages = store.currentMessages(chatKey);
+    const last = messages.at(-1);
     if (!last) return { advanced: false, pos: null, fp: null };
+    try { traceUsedImpulses(store, records, chatKey, messages); } catch { /* 量尺失败不挡步进 */ }
     if (playModeOf(store, chatKey) === 'full') try { advanceWorld(store, records, chatKey, deps, { present }); } catch {}
     else try { const messages=store.currentMessages(chatKey), chat=store.requireChat(chatKey), tl=timelineFor(store,records,chatKey,messages); promisesNow(store,records,chatKey,{visible:records.visible(chatKey),messages,dayOf:tl.dayOf,today:tl.today,present,rosterNames:(store.getCast?.(setupKeyOfChat(store, chat))??[]).map(x=>x.name),setup:store.setupOf?.(setupKeyOfChat(store, chat))?.data??null}); } catch {}
     const time = timelineFor(store, records, chatKey);
@@ -2021,6 +2057,7 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
     const visible = records.visible(chatKey);
     const absences = store.absences?.(chatKey) ?? [];
     const timeRecs = visible.filter(r => r.type === '时间'), marks = timeMarksFor(store, records, chatKey, messages);
+    const tl = timelineFor(store, records, chatKey, messages);
     const dayOf = confirmedDayFor(store, records, chatKey, messages);
     const today = dayOf(lastPos + 0.5);
     const userName = [...messages].reverse().find(m => m.is_user)?.name ?? null;
@@ -2029,7 +2066,7 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
     const rel = rawRel ? normalizeRelations(rawRel) : null;
     // 谁在场：扩展带来的名单（组格前那次）；同步后那次没有名单，按场面表
     let board = null;
-    try { board = boardFor(store, records, chatKey, { present, recentUser: '', timeline: timelineFor(store, records, chatKey, messages) }); } catch {}
+    try { board = boardFor(store, records, chatKey, { present, recentUser: '', timeline: tl }); } catch {}
     const here = present.length ? present : [...new Set([...(board?.people?.filter(p => p.status === 'present' || p.status === 'remote').map(p => p.name) ?? []), userName].filter(Boolean))];
 
     // ⑦ 只消费有离场来源的闭段。连续拆段、自动准备重算和未知来源不补成新离场。
@@ -2077,7 +2114,7 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
     }
     // ② 约定此刻各在哪一步（让路、关联要用）；"就这么过去了"那一笔还在组格时记（它要先给当事人那一行再关上，第 2 步事账再改）
     let promised = null;
-    try { promised = promisesNow(store, records, chatKey, { visible, messages, dayOf, today, present: here, rosterNames, rel, setup: store.setupOf?.(SK)?.data ?? null }); } catch {}
+    try { promised = promisesNow(store, records, chatKey, { visible, messages, dayOf, today, present: here, rosterNames, rel, setup: store.setupOf?.(SK)?.data ?? null, tl }); } catch {}
     // ③〇 玩家交代跳过的一段（skip.mjs，章程 G1）：最近一次跨天是玩家那句交代的，记一段空白，挂在玩家那条上（删了就回来）；
     // 口袋里落在空白里的先按空白处理（到现场的过期、找上门的当作来过没人应——沉底、照沉底的后果走），不一下子全算成今天刚到时候。
     // 只按记下的日子认（沉底回不来）；一段空白只处理一次
@@ -2136,7 +2173,7 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
             const placeNames = nameFinder(rel, rosterNames);
             // 核验耗尽的件（T140b 第三项）：不进袋、不占容量；入袋和下面的定日递送共用这一份
             const exhausted = supplyEligibility(store, records, chatKey, planner);
-            for (const c of stepPocket(menu, { verified: !!planner?.checkTurn, exhausted, today, part: timelineFor(store, records, chatKey, messages).part, dayOf, at: lastPos, timeScale: scaleFor(store, chatKey), pace: paceFor(store, chatKey), contentTier, stacked, firm: { today, dayOf }, hold: promised?.hold ?? null, keep: promised?.keeps ?? (() => false), gone, visible: records.visible(chatKey), messages, notHere: m => !nearPlace(m, scenePlace, placeNames) })) {
+            for (const c of stepPocket(menu, { verified: !!planner?.checkTurn, exhausted, today, part: tl.part, dayOf, at: lastPos, timeScale: scaleFor(store, chatKey), pace: paceFor(store, chatKey), contentTier, stacked, firm: { today, dayOf, periodAt: pocketTime(tl).periodAt }, hold: promised?.hold ?? null, keep: promised?.keeps ?? (() => false), gone, visible: records.visible(chatKey), messages, notHere: m => !nearPlace(m, scenePlace, placeNames) })) {
                 store.updateMenu(chatKey, c.id, c.status === 'pocket' ? { ...c, basisDay: today } : c);
                 if (c.why && (c.status === 'expired' || c.status === 'void')) store.logEvent?.(chatKey, c.status === 'expired' ? 'menu_expired' : 'menu_void', { id: c.id, why: c.why });
             }
@@ -2368,6 +2405,15 @@ export function planningInput(store, records, chatKey, { present = null, board =
         awaiting: messages.slice(-2).some(m => !m.is_user && records.isDone?.(context.chat.story_id, m.fp) === false),
         at: context.lastPos, pace: paceFor(store, chatKey), visible: context.visible, messages };
     return { snapshot, menu, scene, context };
+}
+
+export function supplyAtNow(store, records, chatKey, menu) {
+    const waiting = menu.filter(m => ['waiting', 'pocket', 'shown'].includes(m.status));
+    if (!records || !waiting.length) return [];
+    const { scene, context } = planningInput(store, records, chatKey);
+    const classified = classifySupply(menuDays(store, menu, context.dayOf), { ...scene, timeScale: context.ts });
+    const byId = new Map(classified.map(row => [row.id, row]));
+    return waiting.map(m => ({ title: m.title, ...byId.get(m.id) }));
 }
 export function completePlanningBeat(store, records, chatKey, input, empty) {
     const state = evaluationState(store, chatKey), done = state.echoesDone ?? [];
@@ -2946,6 +2992,19 @@ export function timelineFor(store, records, chatKey, messages = store.currentMes
     const seenTimeline = seen && pending ? timeline({ messages, timeRecs: [], marks: marks.filter(m => m.provisional), notes: [], start, isDone, noteDays: false, base: firm }) : firm;
     return { start, seed: chat.story_id, ...(seen ? seenTimeline : firm), timeView: seen ? 'seen' : 'firm', firmDayOf: firm.dayOf, firmToday: firm.today, firmPart: firm.part, firmRows: firm.rows };
 }
+
+// 按时间主件的确认日序与时段顺序编号。粗时段、冲突和楼后未定的时段都答不出精确位置。
+export function pocketTime(tl) {
+    const rows = new Map(tl.firmRows.map(r => [r.pos, r]));
+    const last = tl.firmRows.at(-1);
+    const periodAt = pos => {
+        const row = rows.get(pos);
+        if (!row || row.unsure || !Number.isInteger(row.day) || (row === last && row.day !== tl.firmToday)) return null;
+        const partIndex = tl.parts.indexOf(row.part);
+        return partIndex < 0 ? null : { day: row.day, part: row.part, index: row.day * tl.parts.length + partIndex };
+    };
+    return { today: tl.firmToday, dayOf: tl.firmDayOf, periodAt };
+}
 // 版本包含来源、手标、确认状态和折算结果，同锚点的日期供料随确认变化重组。
 function timeStatusOf(tl, pos = Infinity) {
     const reset = (tl.dayOf.marks ?? []).filter(m => m.pos <= pos && m.setDay != null && !m.conflict
@@ -3053,10 +3112,8 @@ export function settledBy(visible, { dayOf = () => 0, partAt = () => null, weekd
     for (const r of visible) if (r.type === '了结' && r.idea_ref != null && !(out.get(r.idea_ref)?.pos <= r.pos) && (r.outcome !== LAPSED || lapsedThen(r))) out.set(r.idea_ref, r);
     return out;
 }
-export const HOLD_FOR = 20;
 const ONCE = p => s => s === 'eve' || s === 'met' || s === 'lapse' || (s === 'late' && p.due?.soon);
-export function promisesNow(store, records, chatKey, { visible, messages, dayOf, today, present = [], rosterNames = [], rel = null, setup = null }) {
-    const tl = timelineFor(store, records, chatKey, messages);
+export function promisesNow(store, records, chatKey, { visible, messages, dayOf, today, present = [], rosterNames = [], rel = null, setup = null, tl = timelineFor(store, records, chatKey, messages) }) {
     const rows = new Map(tl.rows.map(r => [r.pos, r.part]));
     const weekdayOf = d => weekdayIndex(tl.start, d);
     const closedAt = new Map([...settledBy(visible, { dayOf, partAt: pos => rows.get(pos) ?? null, weekdayOf, timeScale: tl.scale })].map(([k, r]) => [k, r.pos]));
@@ -3075,12 +3132,35 @@ export function promisesNow(store, records, chatKey, { visible, messages, dayOf,
     // 约定里说到的人（别名也认）：后台排的事是不是由他牵头
     const { names } = nameFinder(rel, rosterNames);
     const here = [...present];
-    // 今天说好的事让后台排的事先放着，只放 HOLD_FOR 条：从今天开头（今天才说的从说的那条）算起过了这么多条还没去办，就不再拦
-    // （试玩 10/5：废品站、验货这几件一直没去，剧情停在第五天八十来条，口袋全冻着，不递也不沉）。
     const lastPos = messages.at(-1)?.pos ?? 0;
     const todayFrom = messages.find(m => dayOf(m.pos + 0.5) >= today)?.pos ?? lastPos;
-    const due = stages.filter(({ p, stage }) => stage === 'today' && [...p.doers, ...p.with].some(x => here.some(n => same(n, x)))
-        && lastPos - Math.max(todayFrom, p.r.pos ?? 0) < HOLD_FOR);
+    const { periodAt } = pocketTime(tl);
+    const boardAt = lazyBoardAt(store, records, chatKey);
+    // 从今天开头或说定的那楼开始。已换过时段或场面，后来回去也不重开让路。
+    const sameWindow = (p, parties) => {
+        const since = Math.max(todayFrom, p.r.pos ?? 0);
+        const window = messages.filter(m => m.pos >= since);
+        const periods = new Set(window.map(m => periodAt(m.pos)?.index).filter(Number.isInteger));
+        if (periods.size > 1) return false;
+        let place = null;
+        const seen = new Set();
+        for (const m of window) {
+            const board = boardAt(m.pos);
+            const nextPlace = board?.camera?.place;
+            if (place && nextPlace && place !== nextPlace) return false;
+            place ??= nextPlace;
+            for (const who of parties) {
+                const row = board?.people?.find(n => same(n.name, who));
+                if (row?.status === 'present' || row?.status === 'remote') seen.add(who);
+                else if (row && seen.has(who)) return false;
+            }
+        }
+        return true;
+    };
+    const due = stages.filter(({ p, stage }) => {
+        const parties = [...p.doers, ...p.with];
+        return stage === 'today' && parties.some(x => here.some(n => same(n, x))) && sameWindow(p, parties);
+    });
     const relatedOne = m => (m.promise_ref != null
         ? allStages.find(({ p, stage }) => p.id === m.promise_ref && (stage === 'today' || stage === 'soon'))
         : null) ?? due.find(({ p }) => relatedTo(p, m, { same, names, present: here }));
@@ -3246,11 +3326,12 @@ const isDoneFor = (store, records, chatKey) => {
     return storyId != null ? fp => records.isDone(storyId, fp) : null;
 };
 const HOLD_SPAN = OFFER_HOLD_SPAN, AIM_WAIT = 6, ERRAND_GAP = 12, NODE_EVERY = 40, POCKET_KIND = 'pocket';
+const NEAR_POCKET_KIND = 'near-pocket';
 const focusNodeFor = (store, chatKey) => {
     const last = playModeOf(store, chatKey) === 'full' ? store.lastReadyPlan?.(chatKey) : null;
     return effectivePlanNode(store, chatKey, last);
 };
-function menuFor(store, chatKey, { records = null, isCarded = () => false, scene = '', partAt = () => null, awaySince = () => false, speaker, present, recentUser, userName, today, dayOf = null, firm = null, at = 0, passive = false, record, carry = null, followers = () => [], giver = () => null, face = () => false, faceCard = () => false, player = [], hold = null, keep = () => false, stranger = () => null, named = () => [], same = () => false, camera = false, carded = () => false, arrive = null, board = null, speakerRow = null, wentOff = null, anchorAt = null, anchorMsg = null, upto = null, given = null, hide = () => false }) {
+export function menuFor(store, chatKey, { records = null, isCarded = () => false, scene = '', partAt = () => null, awaySince = () => false, speaker, present, recentUser, userName, today, dayOf = null, firm = null, at = 0, passive = false, record, carry = null, followers = () => [], giver = () => null, face = () => false, faceCard = () => false, player = [], hold = null, keep = () => false, stranger = () => null, named = () => [], same = () => false, camera = false, carded = () => false, arrive = null, board = null, speakerRow = null, wentOff = null, anchorAt = null, anchorMsg = null, upto = null, given = null, hide = () => false }) {
     // 在同一条上换了个人开口：前一个人那一步（他那条回复删了）不算，那件回到之前那一步（store.menuOf）
     const allowed = intimateAllowed(store, records, chatKey, { present });
     const allMenu = menuDays(store, store.menuOf(chatKey, { speaker }), dayOf);
@@ -3281,10 +3362,6 @@ function menuFor(store, chatKey, { records = null, isCarded = () => false, scene
         return retime(String(r.text ?? '').slice(0, 120), dayOf?.(r.pos) ?? today, today, menuTs);
     };
     const shownAs = m => warmItem(maskName({ ...dated(m), causeText: causeText(m), early_why: m.early_why && m.who === speaker ? retime(m.early_why, m.pocket_day ?? today, today, menuTs) : '' }, stranger(m.who)));
-    for (const m of menu.filter(m => m.status === 'sunk')) {
-        add(3, sinkLines(shownAs(m)), 'mid');
-        if (record) store.updateMenu(chatKey, m.id, { ...step('sunk_told'), ...(m.settled_day != null ? { basisDay: today } : {}) });
-    }
     // 口袋里可以同时有几件（份数看事态，见 stepPocket）。这一格只给和他有关的：他牵头的，外加至多一两件不在场的人或"世界"牵头的。
     // 玩家牵头的事（规划写成了"V 查账户""V 去找谁"）：没有哪个角色是玩家，交给在场开口的人，从他眼里带出来（试玩 9/30）
     const isPlayer = who => player.includes(who);
@@ -3295,7 +3372,30 @@ function menuFor(store, chatKey, { records = null, isCarded = () => false, scene
     // 冲着某个在场的人来的（路人冲谁嚷嚷）：先等那个人开口；等了 AIM_WAIT 条还没轮到，才给别人，并写明只写自己看见听见的。
     const holder = m => (m.held_by && present.some(n => sameAs(n, m.held_by)) && at - (m.held_pos ?? -Infinity) < HOLD_SPAN ? m.held_by : null);
     const remoteSpeaker = speakerRow?.status === 'remote';
-    const mine = m => remoteSpeaker ? m.who === speaker : (m.who === speaker || ((isPlayer(m.who) || !present.includes(m.who)) && (h => !h || sameAs(h, speaker))(holder(m))));
+    const peopleHere = (board?.people ?? []).filter(p => p.status === 'present' || p.status === 'remote');
+    const namedHere = present.map(name => ({ name }));
+    const recipient = speakerRow ?? resolveIdentity(peopleHere, speaker).person;
+    const mine = m => {
+        const near = entryOf(m) === '眼前';
+        if (near && remoteSpeaker) return false;
+        if (near && m.who === WORLD) return true;
+        const target = resolveIdentity(peopleHere, m.who);
+        if (target.person) return !camera && sameIdentity(target.person, recipient) && (!near || target.person.status === 'present');
+        if (target.status === 'ambiguous') return false;
+        const inPresent = resolveIdentity(namedHere, m.who).person;
+        if (near) return !camera && !board && m.who === speaker && !!inPresent;
+        return remoteSpeaker ? m.who === speaker : (m.who === speaker || ((isPlayer(m.who) || !inPresent) && (h => !h || sameAs(h, speaker))(holder(m))));
+    };
+    const nearCandidate = (m, rank, commit) => ({ kind: NEAR_POCKET_KIND, sourceKey: sourceKey(m), rank: [rank, m.offered_n ?? 0, m.id], commit });
+    for (const m of menu.filter(m => m.status === 'sunk')) {
+        const tell = () => { if (record) store.updateMenu(chatKey, m.id, { ...step('sunk_told'), ...(m.settled_day != null ? { basisDay: today } : {}) }); };
+        if (entryOf(m) === '眼前') {
+            if (mine(m)) add(3, sinkLines(shownAs(m)), 'now', nearCandidate(m, 2, tell));
+        } else {
+            add(3, sinkLines(shownAs(m)), 'mid');
+            tell();
+        }
+    }
     const forOthers = m => {
         if (m.who === speaker) return null;
         const aimed = present.filter(n => !isPlayer(n) && !sameAs(n, m.who) && named(`${m.title ?? ''}${m.surface ?? ''}`).some(x => sameAs(x, n)));
@@ -3308,8 +3408,11 @@ function menuFor(store, chatKey, { records = null, isCarded = () => false, scene
     // 牵头的是不在场的有卡的人（他发来的消息、他的事）：后半截是他的话，只交给他本人——他从门上进来（发消息、打电话、上门）时拿；
     // 镜头、别的人不替他说（试玩 10/9：他发来的消息拿出来了，后半截交给了先开口的旁白，他本人一直拿不到）
     for (const m of menu.filter(m => m.status === 'shown' && mine(m) && mayTake(m) && !(carded(m.who) && !sameAs(m.who, speaker)))) {
-        add(0, [...shownLines(shownAs(m), { userName: userName ?? '玩家', speaker, faceLead: faceLead(m) }), ...intimateLines(m), ...aside(m)], 'now', { carry: true, sourceKey: sourceKey(m) });
-        if (record) store.updateMenu(chatKey, m.id, { ...step('used'), ...(m.conditionStep ? { conditionStep: m.conditionStep } : {}) });
+        const use = () => { if (record) store.updateMenu(chatKey, m.id, { ...step('used'), ...(m.conditionStep ? { conditionStep: m.conditionStep } : {}) }); };
+        const near = entryOf(m) === '眼前';
+        add(0, [...shownLines(shownAs(m), { userName: userName ?? '玩家', speaker, faceLead: faceLead(m) }), ...intimateLines(m), ...aside(m)], 'now',
+            near ? nearCandidate(m, 0, use) : { carry: true, sourceKey: sourceKey(m) });
+        if (!near) use();
     }
     // 在这一条上交给他、他这一条又删了重来的（试玩 10/7：#287 删了重新生成，那件挂在 #286 上一直算用过，后面几版都拿不到）：
     // 交的那一步就在眼下这一条上、交给的就是他——这一版照样给他，当它还在口袋里
@@ -3347,6 +3450,20 @@ function menuFor(store, chatKey, { records = null, isCarded = () => false, scene
     }
     for (const pocket of pockets) {
         const entry = entryOf(pocket);
+        if (entry === '眼前') {
+            const shown = shownAs(pocket);
+            if (recentUser && reachedFor(pocket, recentUser)) {
+                add(0, [...respondLines(shown, { userName: userName ?? '玩家', speaker }), ...intimateLines(pocket), ...aside(pocket)], 'now', nearCandidate(pocket, 0, () => {
+                    carry?.push(pocketCarry(shown, { userName: userName ?? '玩家', speaker }));
+                    if (record) store.updateMenu(chatKey, pocket.id, step('used'));
+                }));
+            } else if (mayTake(pocket) && !awaiting(pocket)) {
+                add(1, [...pocketLines(shown, { userName: userName ?? '玩家', speaker, camera }), ...intimateLines(pocket), ...aside(pocket)], 'now', nearCandidate(pocket, 1, () => {
+                    if (record) store.updateMenu(chatKey, pocket.id, step('offered'));
+                }));
+            }
+            continue;
+        }
         if (entry === '镜头外' && !(recentUser && reachedFor(pocket, recentUser) && passed(pocket))) {
             // 当场不递（质量窗 10/5：前台在实时场面里替他把镜头外的事做完，"几分钟内跳了个'去找过中介了'"）。
             // 剧情时间真过去了，牵头的人下次开口时给他一句"这段时间你自己碰上过"——他一直守着没走开，就当没发生

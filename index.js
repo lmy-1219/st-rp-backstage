@@ -511,6 +511,11 @@ export function planStatusText(ps, planning) {
     if (ps.provider === 'off') return '规划关着';
     return [planning?.summary ?? '暂时没有规划', `口袋 ${ps.counts?.pocket ?? 0} 件`, `等着 ${ps.counts?.waiting ?? 0} 件`, planning?.message, planning?.repairAvailable ? planning.repairReason : ''].filter(Boolean).join(' · ');
 }
+export function planSupplyHtml(rows, esc) {
+    const wording = { 未核: '还缺出场所需的信息', 未到: '还没到出场的时候', 不适用: '眼下这个场面用不上',
+        让路: '先等别的事过去', 可用: '等合适的时候带进戏里', 待应答: '已经露面，在等回应', 退出: '这件事已经排不上了' };
+    return (rows ?? []).map(row => `<li>${esc(row.title)} · ${esc(row.reason ?? wording[row.kind])}</li>`).join('');
+}
 export function planRevealHtml(p, esc) {
     const ended = new Set(['void','expired','sunk','sunk_told','used']);
     const current = (p.menu ?? []).filter(m => !ended.has(m.status)), old = (p.menu ?? []).filter(m => ended.has(m.status));
@@ -3254,7 +3259,7 @@ export function panelPageHtml(page) {
     if (page === 'now') return `<div data-role="start-guide"></div><div data-joined>${card('此刻的场面', '<div data-role="board-row"></div><div data-role="presence-confirm"></div><div data-role="schedule-status"></div><div class="rpe-grid">' + button('board-edit', '纠正场面') + button('camera-now', '旁白来一段') + '</div>')}
         <details class="rpe-card" data-role="glance"><summary>眼下</summary><div data-role="glance-body"></div></details>
         <section class="rpe-card" data-role="tasks-card" hidden><h4>待处理</h4><div data-role="tasks"></div></section>
-        ${card('幕后', '<p data-role="plan"></p><small data-role="secret-hint"></small><div data-role="plan-row" class="rpe-grid">' + button('plan-reroll', '重新规划') + '<button class="menu_button" type="button" data-action="plan-repair" hidden title="只修已保存规划的格式，建议先看失败原因。">修格式</button><button class="menu_button" type="button" data-action="plan-abandon" hidden title="放弃挂着的规划，继续用已生效那份。">放弃这次重抽</button>' + button('plan-reveal', '看幕后（剧透）') + '</div>')}
+        ${card('幕后', '<p data-role="plan"></p><ul data-role="plan-supply" hidden></ul><small data-role="secret-hint"></small><div data-role="plan-row" class="rpe-grid">' + button('plan-reroll', '重新规划') + '<button class="menu_button" type="button" data-action="plan-repair" hidden title="只修已保存规划的格式，建议先看失败原因。">修格式</button><button class="menu_button" type="button" data-action="plan-abandon" hidden title="放弃挂着的规划，继续用已生效那份。">放弃这次重抽</button>' + button('plan-reveal', '看幕后（剧透）') + '</div>')}
         <details class="rpe-card" data-role="handoff-details"><summary>外援</summary><small>把未完成任务交给其他AI，建议按题目交回。</small><div data-role="handoffs" hidden></div><div data-role="extract-alert"></div></details></div>`;
     if (page === 'story') return `<div data-joined><div data-role="relations-draft"></div>${card('这一局', '<p><small>有局预设：套上就行。没有：用“填写表单”编辑，或“填写大纲”让后台拆，核对确认后可保存、导出为局预设。开局包是作者用 skill 生成的整套卡、书和设定，点“导入开局包”会新建群。</small></p><div data-role="content-controls"></div><label class="checkbox_label"><input type="checkbox" data-opt="absencePaused"> 暂停离开计时</label>')}
         <div class="rpe-grid">${button('setup', '开局单')}${button('cast', '名册')}${button('relations', '关系表')}${button('presets', '局预设')}${button('opening-pack', '导入开局包')}</div>
@@ -3405,6 +3410,10 @@ function mountPanel() {
         $('[data-action="plan-abandon"]').hidden = !planning?.canAbandon;
         $('[data-action="plan-abandon"]').textContent = planning?.readyId ? '放弃这次重抽' : '放弃这次规划';
         $('[data-role="plan"]').textContent = !state.chatKey ? '' : planStatusText(ps, planning);
+        const supply = $('[data-role="plan-supply"]');
+        supply.innerHTML = state.chatKey && state.planSupply?.chatKey === state.chatKey && state.planSupply.epoch === state.epoch
+            ? planSupplyHtml(state.planSupply.rows, escapeHtml) : '';
+        supply.hidden = !supply.innerHTML;
         $('[data-opt="windowConnected"]').checked = !!state.chatKey && st?.enabled !== false;
         $('[data-opt="windowConnected"]').disabled = !s.enabled;
         const daily = $('[data-opt="dailyBudget"]');
@@ -6797,9 +6806,11 @@ function refreshPlanStatus() {
     const chatKey = state.chatKey, epoch = state.epoch;
     clearTimeout(state.planningTimer);
     refreshContent().catch(() => {});
-    Promise.all([api('plan', { chatKey }), api('status', { chatKey })]).then(([p, st]) => {
+    Promise.all([api('plan', { chatKey, reveal: true }), api('status', { chatKey })]).then(([p, st]) => {
         if (state.chatKey !== chatKey || state.epoch !== epoch) return;
-        state.planStatus = p; state.status = st;
+        const { supply, goal, node, menu, ...summary } = p;
+        state.planSupply = { chatKey, epoch, rows: supply };
+        state.planStatus = summary; state.status = st;
         noticeStory(chatKey, st.notice); noticeStory(chatKey, st.secretNotice, 'secret'); render();
         if (p.awaitingPersona) void askPlanPersona(p.awaitingPersona);
         // 长规划在后台完成，玩家不发消息也要能看到失败和生效；只在有待完成规划时读状态。
