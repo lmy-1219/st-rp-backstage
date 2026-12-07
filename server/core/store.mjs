@@ -16,7 +16,7 @@ import { freshChain, freshAncestorIn, legacySame, sourceView, sameText, sameSour
 import { sameIdentity, cardMeta } from './cast.mjs';
 import { activeRoster } from '../extension/sync.mjs';
 import { META } from './state-registry.mjs';
-import { isVerifyVeto } from './planner.mjs';
+import { evaluationState, isVerifyVeto } from './planner.mjs';
 
 // 按函数对象登记，不导出；只有正式绑定和统一派生 API 能创建合法的来源读口。
 const KNOCK_READERS = new WeakSet();
@@ -1807,7 +1807,8 @@ export function openStore(file) {
         const message = [failure && `规划没成功（${labels[failure] ?? '连接断了'}）；${external && autoRetry ? '后台会再试' : '可以点“再试一次”或交外援'}`, external && '规划交给外援了', running && (plan?.reason === 'reroll' ? '正在重新规划' : '正在规划'), timingHint].filter(Boolean).join('。');
         const summary = running ? '在规划……' : pending ? `${activeText}；${persona ? '等你确认人设' : external ? '新的一份没成功，交给外援了' : failure ? '新的一份没成功' : '新的一份暂未开始，等待处理'}` : activeText;
         const repair = !running && planRepairCandidate(chatKey);
-        return { planId: plan?.id ?? null, planNumber: planNumber(plan?.id, chatKey), readyId: ready?.id ?? null, readyNumber, reason: plan?.reason ?? null, pending, canAbandon: !!pending && !running, running: !!running, external, failure, autoRetry, summary, timingHint, message, repairAvailable: !!repair, repairReason: repair?.reason ?? null, attempts, funnel: planFunnel(chatKey, ready, readyNumber) };
+        const { beatWait = null } = evaluationState({ getMeta }, chatKey);
+        return { planId: plan?.id ?? null, planNumber: planNumber(plan?.id, chatKey), readyId: ready?.id ?? null, readyNumber, reason: plan?.reason ?? null, pending, canAbandon: !!pending && !running, running: !!running, external, failure, autoRetry, summary, timingHint, message, repairAvailable: !!repair, repairReason: repair?.reason ?? null, attempts, beatWait, funnel: planFunnel(chatKey, ready, readyNumber) };
     }
     // 面板调试规划栏那一行（T173）：生效那一份写了几件、收下几件、没收的按原因各几件、规整记了几笔、接手时没作答的旧件几件。
     // 只读现成的 plan_dropped／plan_warnings／plan_chain_dropped 事件和 menu、menu_log，不新建表；没有 written 的旧规划不出这一行

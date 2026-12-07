@@ -180,7 +180,7 @@ export const PLAN_SYSTEM = [
     "  团里：这一段他与某人的关系处境，写当前阶段、尚未解开的分歧或共同牵挂，以及来历；会改变关系的事另排成事件。想干的是他自己的事。",
     '  下一步、打算、心思只用他眼下已经知道的：别人那边安排给他的、约他的、要派给他的活，他还没收到，就先排成一件事（谁、怎么把话递到他手上），递到了以后他才会去做——别直接写进他的下一步，他会编一个自己怎么知道的来圆。',
     // 心思（用户 10/12，数据约定第 2、3 条）：他背后的用意以前只在"来由"里，前台和他本人都拿不到，多拍的、本人心里有数的事装不下
-    '  心思：想要（一句阶段愿望）、出发点（依据经历、处境或性格说明缘由，必须写）；这两格会递给本人。打算（一两步准备办的事）、瞒着（可空）、识破了（可能的局面变化）、到哪为止（阶段终点）只供后台排事。',
+    '  心思：想要（这几天想从谁那儿得到哪句具体的话、哪个动作或哪个承认，拖下去会失去什么）、出发点（依据经历、处境或性格说明缘由，必须写）；这两格会递给本人。打算（一两步准备办的事）、瞒着（可空）、识破了（可能的局面变化）、到哪为止（阶段终点）只供后台排事。',
     "  写清他在乎什么、为什么仍有顾虑；认知沿用他确实知道的那一版，拿不准就保留拿不准。",
     '  打算属于小心思一类的（示弱、激将、欲擒故纵、吃醋使性子、装糊涂、苦肉计、先斩后奏），心思里加 "小心思": true；一个节点至多一件，出发点必须写。',
     '  主角团以外，这一段有自己打算、会出手的要紧的人，至多再写两个，放在"要紧的人"里，心思照上面写。',
@@ -202,7 +202,7 @@ export const PLAN_SYSTEM = [
     '【上一个节点里的事】带着先前的走向；已发生的结果照事实接。没下文的口子逐件答收或续：收写一句落地；续在这一份排接着处理它的事，续成写题。一件最多续一次，标了这次只能收的就收；过程性的、玩家没再追的，收。沉了的事也可以留下影响。',
     '那里面还排着、在口袋里的，每件在“旧件”里按材料给的编号答一句：留（照旧留着，这一份别再写它）、撤（不合眼下了，写依据）、换（这一份里有一件接替它，“换成”写那件唯一的题，写依据）。不按题认旧件，同题的几件也分别答；留只表示保留，不代表前提已经核过。',
     '',
-    "{\n  \"局面\": \"角色甲借阅的资料已经看完，正准备与角色乙见面。\",\n  \"节点\": {\n    \"目标\": \"让这次借阅有着落\",\n    \"算成\": \"资料交还，双方确认这次借阅已结束\",\n    \"落空\": \"资料无法归还，双方明确放弃原交接\",\n    \"焦点\": \"角色甲如何解释资料中的分歧\",\n    \"焦点线\": \"线甲\"\n  },\n  \"线\": [\n    {\n      \"名\": \"线甲\",\n      \"走向\": \"从借阅后的分歧走到当面确认\",\n      \"收在\": \"资料交接和分歧有明确结果\"\n    }\n  ],\n  \"往后\": [\n    \"照这次交接的结果决定下一段\"\n  ],\n  \"下次带上\": [],\n  \"关系现状\": [\n    {\n      \"谁\": \"角色甲\",\n      \"对谁\": \"角色乙\",\n      \"现在\": \"角色甲想当面说明自己的看法\",\n      \"界线\": \"\"\n    }\n  ],\n  \"这一段留下的\": [],\n  \"主角团\": [\n    {\n      \"谁\": \"角色甲\",\n      \"想干\": \"把资料归还清楚\",\n      \"下一步\": \"与角色乙当面见面\",\n      \"拉她\": \"邀请玩家一起查看资料\",\n      \"团里\": [\n        {\n          \"跟谁\": \"角色乙\",\n          \"什么\": \"对资料内容仍有分歧\"\n        }\n      ],\n      \"心思\": {\n        \"想要\": \"把分歧说清楚\",\n        \"出发点\": \"角色甲重视这次借阅的信任\",\n        \"打算\": \"见面时说明看法\",\n        \"瞒着\": \"\",\n        \"识破了\": \"\",\n        \"到哪为止\": \"双方明确彼此的看法\"\n      }\n    }\n  ],\n  \"感情线\": \"从各自猜测到听清彼此的看法\",\n  \"要紧的人\": [],\n  \"心里压着的事\": [\n    {\n      \"谁\": \"角色甲\",\n      \"事\": \"角色甲想说明对资料的一处疑虑\",\n      \"对谁\": \"角色乙\",\n      \"处置\": \"挑时候说\",\n      \"开口条件\": \"双方能单独谈话\",\n      \"说的场合\": \"地点乙没有其他人在场时\",\n      \"为什么\": \"角色甲不想让角色乙当众难堪\",\n      \"沿用\": \"\"\n    }\n  ],\n  \"假设\": [\n    {\n      \"内容\": \"角色乙可能仍愿意听角色甲说明\",\n      \"依据\": \"这是待确认的推想，尚未当面问过\"\n    }\n  ],\n  \"新面孔\": [],\n  \"旧件\": [],\n  \"口子\": [],\n  \"事件\": [\n    {\n      \"线\": \"线甲\",\n      \"谁\": \"角色甲\",\n      \"题\": \"归还资料\",\n      \"露面\": \"角色甲带着角色乙借出的资料来到地点乙。\",\n      \"应答\": \"角色甲带来了资料，也说明了查到的内容。\",\n      \"沉底\": \"角色甲先保管资料，等合适时再联系角色乙。\",\n      \"知情\": \"角色甲先前从角色乙处收到这份资料。\",\n      \"来由\": \"角色乙先前把资料借给角色甲查看。\",\n      \"第几天后\": 0,\n      \"跟着约定\": \"\",\n      \"用在\": \"角色甲与角色乙在地点乙闲下来时\",\n      \"进场\": \"找上门\",\n      \"在哪\": \"\",\n      \"谁去\": \"\",\n      \"由头\": \"\",\n      \"路标\": \"\",\n      \"入戏依据\": null,\n      \"引子\": \"\",\n      \"分量\": \"半轮\",\n      \"母题\": \"归还借物\",\n      \"类别\": \"日常\",\n      \"用意\": \"关系\",\n      \"触发\": {\n        \"场景\": \"角色甲能当面见到角色乙\",\n        \"目标\": \"角色甲已经看完资料\",\n        \"时间\": \"\"\n      },\n      \"时效\": {\n        \"直到\": \"角色甲已把这份资料交还角色乙\"\n      },\n      \"前提\": \"角色甲仍保管着角色乙借出的这份资料。\",\n      \"起因\": {\n        \"记录\": 1\n      },\n      \"持续条件\": [\n        {\n          \"条件\": \"角色甲仍保管着这份资料\",\n          \"依据\": {\n            \"记录\": 1\n          }\n        }\n      ],\n      \"接了会怎样\": \"这次借阅有了着落。\",\n      \"没接会怎样\": \"角色甲暂时继续保管资料。\",\n      \"露面条件\": \"角色甲带着资料在角色乙面前提起归还。\",\n      \"收尾\": \"角色甲把这份资料交还角色乙，交接完成就收。\",\n      \"变数\": \"\"\n    }\n  ]\n}",
+    "{\n  \"局面\": \"角色甲借阅的资料已经看完，正准备与角色乙见面。\",\n  \"节点\": {\n    \"目标\": \"让这次借阅有着落\",\n    \"算成\": \"资料交还，双方确认这次借阅已结束\",\n    \"落空\": \"资料无法归还，双方明确放弃原交接\",\n    \"焦点\": \"角色甲如何解释资料中的分歧\",\n    \"焦点线\": \"线甲\"\n  },\n  \"线\": [\n    {\n      \"名\": \"线甲\",\n      \"走向\": \"从借阅后的分歧走到当面确认\",\n      \"收在\": \"资料交接和分歧有明确结果\"\n    }\n  ],\n  \"往后\": [\n    \"照这次交接的结果决定下一段\"\n  ],\n  \"下次带上\": [],\n  \"关系现状\": [\n    {\n      \"谁\": \"角色甲\",\n      \"对谁\": \"角色乙\",\n      \"现在\": \"角色甲想当面说明自己的看法\",\n      \"界线\": \"\"\n    }\n  ],\n  \"这一段留下的\": [],\n  \"主角团\": [\n    {\n      \"谁\": \"角色甲\",\n      \"想干\": \"把资料归还清楚\",\n      \"下一步\": \"与角色乙当面见面\",\n      \"拉她\": \"邀请玩家一起查看资料\",\n      \"团里\": [\n        {\n          \"跟谁\": \"角色乙\",\n          \"什么\": \"对资料内容仍有分歧\"\n        }\n      ],\n      \"心思\": {\n        \"想要\": \"这两天想听角色乙承认自己没有看过那页批注；再拖下去，他就没有借还资料当面问明白的机会了\",\n        \"出发点\": \"角色甲重视这次借阅的信任\",\n        \"打算\": \"见面时说明看法\",\n        \"瞒着\": \"\",\n        \"识破了\": \"\",\n        \"到哪为止\": \"双方明确彼此的看法\"\n      }\n    }\n  ],\n  \"感情线\": \"从各自猜测到听清彼此的看法\",\n  \"要紧的人\": [],\n  \"心里压着的事\": [\n    {\n      \"谁\": \"角色甲\",\n      \"事\": \"角色甲想说明对资料的一处疑虑\",\n      \"对谁\": \"角色乙\",\n      \"处置\": \"挑时候说\",\n      \"开口条件\": \"双方能单独谈话\",\n      \"说的场合\": \"地点乙没有其他人在场时\",\n      \"为什么\": \"角色甲不想让角色乙当众难堪\",\n      \"沿用\": \"\"\n    }\n  ],\n  \"假设\": [\n    {\n      \"内容\": \"角色乙可能仍愿意听角色甲说明\",\n      \"依据\": \"这是待确认的推想，尚未当面问过\"\n    }\n  ],\n  \"新面孔\": [],\n  \"旧件\": [],\n  \"口子\": [],\n  \"事件\": [\n    {\n      \"线\": \"线甲\",\n      \"谁\": \"角色甲\",\n      \"题\": \"归还资料\",\n      \"露面\": \"角色甲带着角色乙借出的资料来到地点乙。\",\n      \"应答\": \"角色甲带来了资料，也说明了查到的内容。\",\n      \"沉底\": \"角色甲先保管资料，等合适时再联系角色乙。\",\n      \"知情\": \"角色甲先前从角色乙处收到这份资料。\",\n      \"来由\": \"角色乙先前把资料借给角色甲查看。\",\n      \"第几天后\": 0,\n      \"跟着约定\": \"\",\n      \"用在\": \"角色甲与角色乙在地点乙闲下来时\",\n      \"进场\": \"找上门\",\n      \"在哪\": \"\",\n      \"谁去\": \"\",\n      \"由头\": \"\",\n      \"路标\": \"\",\n      \"入戏依据\": null,\n      \"引子\": \"\",\n      \"分量\": \"半轮\",\n      \"母题\": \"归还借物\",\n      \"类别\": \"日常\",\n      \"用意\": \"关系\",\n      \"触发\": {\n        \"场景\": \"角色甲能当面见到角色乙\",\n        \"目标\": \"角色甲已经看完资料\",\n        \"时间\": \"\"\n      },\n      \"时效\": {\n        \"直到\": \"角色甲已把这份资料交还角色乙\"\n      },\n      \"前提\": \"角色甲仍保管着角色乙借出的这份资料。\",\n      \"起因\": {\n        \"记录\": 1\n      },\n      \"持续条件\": [\n        {\n          \"条件\": \"角色甲仍保管着这份资料\",\n          \"依据\": {\n            \"记录\": 1\n          }\n        }\n      ],\n      \"接了会怎样\": \"这次借阅有了着落。\",\n      \"没接会怎样\": \"角色甲暂时继续保管资料。\",\n      \"露面条件\": \"角色甲带着资料在角色乙面前提起归还。\",\n      \"收尾\": \"角色甲把这份资料交还角色乙，交接完成就收。\",\n      \"变数\": \"\"\n    }\n  ]\n}",
 ].join('\n');
 
 // 调 API 写的规划附这一段：每格写短些，一次写得完、不被截断。
@@ -496,9 +496,12 @@ export const verificationSettled = (row, max = 3) => !!row?.tally && (!row.tally
 // 件的内容一变，tally 不认，照常重核。原来这道刹车只在缺料时（stuck）生效，1b 让没核出结论的件算供给以后不再缺料，所以收到这里。
 export const verificationSpent = (row, max = 3) => !!row?.tally?.unknown && (row.tally.failures ?? 0) >= max;
 export const askableAgenda = (agenda, max = 3) => agenda.map(x => (x.due && verificationSpent(x, max) ? { ...x, due: false, spent: true } : x));
-// 缺料补拍（核验没结论时越过核验）两次之间至少隔几楼：配置 planner.stuckBeatGap（默认、范围见 RETRY_AUTO.stuckGap）；每楼都补会把每轮都变成一次规划调用。
 const liveMark = (mark, messages) => !!mark && Number.isInteger(mark.pos)
     && (!Array.isArray(messages) || !messages.length || (mark.fp ? !!messageIn(messages, mark) : messages.some(m => m.pos === mark.pos)));
+export function beatsInPeriod(scene, marks = []) {
+    const period = scene.periodAt?.(scene.at);
+    return period ? marks.filter(mark => liveMark(mark, scene.messages) && scene.periodAt(mark.pos)?.index === period.index) : [];
+}
 export function firstVerificationDue(agenda, state, basis) {
     // 无逐项账的旧状态仍兼容 checked；有账后由同依据的尝试记录决定，不能挡下一批。
     if (state.checked === basis && !Object.keys(state.verification ?? {}).length) return false;
@@ -570,18 +573,22 @@ export function planningDecision({ snapshot, menu = snapshot.menu, scene, state 
     if (scene.hold || scene.stacked > 0 || scene.awaiting || supply.some(x => x.kind === '待应答')) return decided('wait', '场面正在承接');
     if (supply.some(x => x.kind === '让路')) return decided('wait', '保留容量与资格让路');
     if (supply.some(x => x.kind === '可用')) return decided('wait', '已有可用供给');
+    const last = liveMark(state.beatAt, scene.messages) ? state.beatAt : null;
+    const freshRefill = refill && (!last || last.pos < state.refill.pos);
+    const period = scene.periodAt?.(scene.at), lastPeriod = last && scene.periodAt?.(last.pos);
+    const beats = beatsInPeriod(scene, state.periodBeats);
+    const beatWait = beats.filter(mark => mark.empty).length >= 2 ? '连空两回'
+        : !freshRefill && (beats.length || (period && lastPeriod?.index === period.index)) ? '这一时段已补拍过' : null;
+    if (beatWait) return { ...decided('wait', beatWait), beatWait };
     // 本依据核验耗尽的件（T140b 第三项，D-300）：无论曾否核成"还成立"，一律不算可递供给、也不占容量，不在此拦截；
     // 事实层旧结论原样保留（见 classifySupply 不改 menu.verification）。场面缺料就照常落到下面的补拍，
     // 补拍仍受 empty/supplemented 同事实防重拍与全局补拍上限约束；已 shown、已递出待承接的件在 exhaustedSupply 里已排除。
     if (state.empty === basis) return decided('wait', '同依据成功空表');
     if (state.supplemented === verificationMaterial(snapshot, scene)) return decided('wait', '同事实已补短拍，等待新依据');
     if ((state.failures ?? 0) >= (state.retryMax ?? 3) || nowMs < (state.coolUntil ?? 0)) return decided('wait', '失败上限或冷却');
-    if (stuck) {
-        // 间隔从上一次补拍发起算；跳时间后头一次补货不等间隔（补过一次、还没补成的，照样等间隔）
-        const last = liveMark(state.beatAt, scene.messages) ? state.beatAt : null;
-        const fresh = refill && (!last || last.pos < state.refill.pos);
-        if (!fresh && last && Number.isFinite(scene.at) && scene.at - last.pos < (state.stuckGap ?? RETRY_AUTO.stuckGap.default)) return decided('wait', '缺料补拍间隔未到');
-    }
+    // 时段不明时，越过核验的补拍仍按发起楼数间隔；跳时间后的首次补货沿用豁免。
+    if (stuck && !freshRefill && last && (!period || !lastPeriod) && Number.isFinite(scene.at)
+        && scene.at - last.pos < (state.stuckGap ?? RETRY_AUTO.stuckGap.default)) return decided('wait', '缺料补拍间隔未到');
     return decided('beat', refill ? '跳时间后补货' : stuck ? '核验没结论，此刻缺料' : '此刻缺料');
 }
 function verificationProof(row, snapshot, infer = false) {
@@ -1854,7 +1861,7 @@ export function needsPlan({ lastPlan, activeItems, newNotes, directNotes = false
 // attempts：这一份规划的尝试，新的在前（store.planAttempts 的样子）。拿不准（时间读不出、没有失败记录）一律当不到时候。
 export const RETRY_FAILURES = Object.freeze(['connection', 'timeout', 'overloaded', 'unavailable']);
 export const RETRY_AUTO = Object.freeze({ gapMin: { default: 10, min: 1, max: 1440 }, max: { default: 3, min: 1, max: 10 },
-    // T149a：核验没结论、场面缺料时越过核验补拍，两次之间至少隔几楼
+    // T149a：时间主件答不出时段时，越过核验的补拍两次之间至少隔几楼
     stuckGap: { default: 8, min: 2, max: 60 } });
 export const retryKnob = (v, k) => { const r = RETRY_AUTO[k], n = Number(v); return v != null && v !== '' && Number.isInteger(n) && n >= r.min && n <= r.max ? n : r.default; };
 export function planRetryDue({ plan, attempts = [], running = false, nowMs = Date.now(), gapMin, max } = {}) {

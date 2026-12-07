@@ -48,7 +48,7 @@ import { unansweredLine, promisesFor, pullOf, placeNow } from './waiting.mjs';
 import { doorFor, narratorHandoff, doorHandoffLive, fallbackPick } from './door.mjs';
 import { knockNow, knockCandidate, beginKnock, knockAdvance, answerKnock, turnFor, autoLeave, markLeft, waitingKnock, pendingKnock, knocksOf, sourceStep, recentLapsed, leaveDoubts, answerLeaves, cameDoubts, answerCame, takePendingLeft, acknowledgeLeaves, KNOCK_JUDGE_SYSTEM, knockJudgePrompt, parseKnockJudge } from './auto.mjs';   // 自动进离场与调度（D-201）
 import { pendingFor } from './pending.mjs';
-import { beatBrief, planningInput, completePlanningBeat, receivePlanningCheck, planningCheckBasis, planBrief, planningView, nodeCheckLines, nodeCheckTaken, writeNodeVerdict, awayMaterial, storyContext, sceneMaterial, advanceImpulse, prepMaterial, situationMaterial, prefetchFor, intimatePlanOptions, intimateSetup } from './slot.mjs';
+import { beatBrief, planningInput, startPlanningBeat, completePlanningBeat, receivePlanningCheck, planningCheckBasis, planBrief, planningView, nodeCheckLines, nodeCheckTaken, writeNodeVerdict, awayMaterial, storyContext, sceneMaterial, advanceImpulse, prepMaterial, situationMaterial, prefetchFor, intimatePlanOptions, intimateSetup } from './slot.mjs';
 import { AWAY_SYSTEM, AWAY_REVISE_SYSTEM, parseAway, awayPrompt, revisePrompt, pinNames, actualDaysOf } from './away.mjs';
 import { FRESH_SYSTEM, freshPrompt, staleSpans, applyFresh, freshAnswerValid, voiceOf, PREVIOUS } from './fresh.mjs';
 import { STAY_SYSTEM, stayPrompt, parseStay, applyStay } from './stay.mjs';
@@ -672,6 +672,7 @@ async function addToPlan({ chatKey, planId, at, basis, input: offeredInput = nul
     const started = Date.now();
     store.setMeta(`plan_attempt_context:${attempt}`, JSON.stringify({ mode: 'beat', basis }));
     try {
+        startPlanningBeat(store, chatKey, input.scene, at);
         const brief = beatBrief(store, records, chatKey, input);
         store.updatePlanAttempt(attempt, { briefChars: brief.length });
         const r = await completePlan(createModelClient({ ...e, ...s, maxOutputTokens: 6000, timeoutMs: 600000, stream: true, idleMs: 300000 }),

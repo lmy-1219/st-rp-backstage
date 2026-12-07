@@ -39,7 +39,7 @@ import { openGaps, CLOSE_UNITS, intimatePair } from './planner.mjs';
 import { toText as relationsText } from './relations.mjs';
 import { normalizeRelations, slotLines as relationLines, leaderOf, followersOf, personOf, givesWork, giverLine, mentionLines, currentRelations } from './relations.mjs';
 import { pickSeed, seedLines, storyYear } from './world.mjs';
-import { verificationSnapshot, selectVerification, deliveryVerified, retryKnob, evaluationState, saveEvaluation, signalEvaluation, planningDecision, evaluationBasis, commitVerification, verificationAgenda, firstVerificationDue, verificationMaterial, exhaustedSupply, askableAgenda, classifySupply } from './planner.mjs';
+import { verificationSnapshot, selectVerification, deliveryVerified, retryKnob, evaluationState, saveEvaluation, signalEvaluation, planningDecision, beatsInPeriod, evaluationBasis, commitVerification, verificationAgenda, firstVerificationDue, verificationMaterial, exhaustedSupply, askableAgenda, classifySupply } from './planner.mjs';
 import { OFFER_HOLD_SPAN } from './menu-evidence.mjs';
 import { picksOf } from './guide.mjs';
 import { SIGN_PICKS_MAX, NOW_MOTIF, placesIn, buildBrief, needsPlan, stepPocket, stackedHere, reachedFor, awaitingExtract, AWAIT_SPAN, pocketLines, respondLines, shownLines, sinkLines, storyDigest, WORLD, OFFSCREEN_FIT, entryOf, nearPlace, timePassed, offscreenLines, errandLines, entryProjection, ifTakenOf, ifSunkOf, takenOf, expiredPocket, premiseGone, storyLayers, layerNote, briefBlocks, BRIEF_CHARS, BRIEF_SHARES, UNSQUEEZED, categoryCounts, draggingLines, overdueAhead, LOOKBACK_PLANS } from './planner.mjs';
@@ -2392,11 +2392,12 @@ export function planningInput(store, records, chatKey, { present = null, board =
     const last = store.lastReadyPlan(chatKey), messages = context.messages;
     const snapshot = verificationSnapshot(store, records, chatKey, last?.id);
     const menu = store.menuOf(chatKey);
-    board ??= boardFor(store, records, chatKey, { present: context.present, timeline: timelineFor(store, records, chatKey, messages) });
+    const timeline = timelineFor(store, records, chatKey, messages);
+    board ??= boardFor(store, records, chatKey, { present: context.present, timeline });
     context.present = [...new Set([context.userName, ...(board?.people ?? []).filter(p => ['present', 'remote'].includes(p.status)).map(p => p.name)].filter(Boolean))];
     today ??= context.today; dayOf ??= context.dayOf;
     promised ??= promisesNow(store, records, chatKey, { visible: context.visible, messages, dayOf, today, present: context.present, rosterNames: context.roster.map(x => x.name), setup: intimateSetup(store, chatKey) });
-    const scene = { today, dayOf, part: timelineFor(store, records, chatKey, messages).part,
+    const scene = { today, dayOf, part: timeline.part, periodAt: pocketTime(timeline).periodAt,
         allowIntimate: intimateAllowed(store, records, chatKey, { present: context.present }),
         contentTier: activeIntimate(intimateSetup(store, chatKey)).length ? promptOptionsFor(store, chatKey).tier : null,
         place: board?.camera?.place || confirmedScenePlace(messages, store.stateNotesOf?.(chatKey) ?? [], context.lastPos, context.userName),
@@ -2415,6 +2416,14 @@ export function supplyAtNow(store, records, chatKey, menu) {
     const byId = new Map(classified.map(row => [row.id, row]));
     return waiting.map(m => ({ title: m.title, ...byId.get(m.id) }));
 }
+export function startPlanningBeat(store, chatKey, scene, at) {
+    if (!at) return;
+    const beatAt = { pos: at.pos, fp: at.fp };
+    const { periodBeats } = evaluationState(store, chatKey);
+    // 以发起楼为锚。时段不明时保留上次确认时段的记录，并更新楼数兜底的锚点。
+    saveEvaluation(store, chatKey, { beatAt, ...(scene.periodAt?.(scene.at)
+        ? { periodBeats: [...beatsInPeriod(scene, periodBeats), beatAt] } : {}) });
+}
 export function completePlanningBeat(store, records, chatKey, input, empty) {
     const state = evaluationState(store, chatKey), done = state.echoesDone ?? [];
     const at = input.context.messages.at(-1);
@@ -2423,8 +2432,12 @@ export function completePlanningBeat(store, records, chatKey, input, empty) {
         failures: 0, coolUntil: 0, pending: [], refill: null });
     const current = planningInput(store, records, chatKey, { through: input.snapshot.through });
     const basis = evaluationBasis(current.snapshot, current.scene);
+    // 回空记在发起的时段。计数只认这一时段还在的锚点，换时段从零开始。
+    const periodBeats = empty ? beatsInPeriod(input.scene, state.periodBeats)
+        .map(mark => sameSource(mark, at) ? { ...mark, empty: true } : mark) : [];
     saveEvaluation(store, chatKey, { empty: empty ? basis : null,
         supplemented: verificationMaterial(current.snapshot, current.scene),
+        ...(periodBeats.length ? { periodBeats } : {}),
         ...(empty && state.checked === evaluationBasis(input.snapshot, input.scene) ? { checked: basis } : {}) });
 }
 export function planningEvaluation(store, records, chatKey, planner = {}, options = {}) {
@@ -2540,10 +2553,11 @@ export function evaluatePlanning(store, records, chatKey, planner, options = {})
     const posDue = stable && stable.pos - Number(store.getMeta?.(`node_checked_pos:${lastPlan?.id}`) ?? lastPlan?.anchor_pos ?? 0) >= NODE_EVERY;
     if (lastPlan?.status === 'ready' && planner.checkNode && stable && (dayDue || posDue) && !state.checking && decision.kind !== 'full' && !fresh.length && !outside.length) {
         store.setMeta(`node_checked:${lastPlan.id}`, String(scene.today)); store.setMeta(`node_checked_pos:${lastPlan.id}`, String(stable.pos));
+        saveEvaluation(store, chatKey, { beatWait: decision.beatWait ?? null });
         planner.checkNode({ chatKey, planId: lastPlan.id, at: stable })?.catch?.(() => {});
         return { ...decision, kind: 'verify', why: '核对节点实际收束' };
     }
-    saveEvaluation(store, chatKey, { decision: decision.kind, basis: decision.basis, enforce: !!planner.checkTurn, retryMax: state.retryMax });
+    saveEvaluation(store, chatKey, { decision: decision.kind, basis: decision.basis, enforce: !!planner.checkTurn, retryMax: state.retryMax, beatWait: decision.beatWait ?? null });
     const at = stable;
     if (decision.kind === 'verify') {
         if (!planner.checkTurn) return decision;
@@ -2561,8 +2575,6 @@ export function evaluatePlanning(store, records, chatKey, planner, options = {})
         if (decision.why !== 'first' || store.setupOf?.(setupKeyOfChat(store, input.context.chat)) || store.currentMessages(chatKey).some(m => m.is_user))
             requestPlanNow(store, records, chatKey, planner, { reason: decision.why, present: scene.here, verdict: verdict?.why, thread: verdict?.thread, ...(decision.why === 'first' ? {} : { anchor: at, basis: at }) });
     } else if (decision.kind === 'beat') {
-        // 记下这次补拍发起在哪条（缺料补拍的间隔从这里算；那条删了就不算）
-        if (at) saveEvaluation(store, chatKey, { beatAt: { pos: at.pos, fp: at.fp } });
         planner.onBeat?.({ chatKey, planId: snapshot.planId, at, basis: decision.basis, input })?.catch?.(() => {});
     }
     return decision;
