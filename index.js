@@ -1837,7 +1837,8 @@ async function openStages() {
         try {
             const r = await api('stage-test', body);
             if (result.textContent !== waiting) return;
-            result.textContent = r.ok ? `通了，${(r.ms / 1000).toFixed(1)} 秒${r.served ? `，回应型号 ${r.served}` : ''}`
+            const modelLabel = r.embeddingModel ? `，向量型号 ${r.embeddingModel}` : r.served ? `，回应型号 ${r.served}` : '';
+            result.textContent = r.ok ? `通了，${(r.ms / 1000).toFixed(1)} 秒${modelLabel}`
                 : `不通：${r.reason}${r.status ? `（${r.status}）` : ''}`;
         } catch (error) {
             if (result.textContent === waiting) result.textContent = error.name === 'TimeoutError' ? '不通：等待后台超时' : '不通：后台没能完成连接测试';

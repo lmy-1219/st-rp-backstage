@@ -11,6 +11,8 @@ import { IDLE_MS, modelRequest, usesNativeMessages } from './model.mjs';
 const tail = key => (key ? `…${key.length > 4 ? key.slice(-4) : ''}` : '');
 const cleanUrl = v => (typeof v === 'string' ? v.trim().replace(/\/+$/, '') : '');
 const CHANNEL_TIMEOUT_MS = 20000;
+// 未被配置标为向量的型号，兜底只认名字里独立的 embedding 或 embed。
+const EMBEDDING_MODEL_NAME = /(?:^|[^a-z0-9])embed(?:ding)?(?:$|[^a-z0-9])/i;
 const embedRequest = (baseUrl, apiKey, model) => ({
     url: `${baseUrl}/embeddings`,
     init: { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` }, body: JSON.stringify({ model, input: ['好'] }) },
@@ -276,7 +278,7 @@ export function createStagesAdmin({ home, db = null, fetchImpl = fetch, onKeys =
         };
         const fail = (reason, detail) => result(false, detail ? `${reason}（${detail.slice(0, 120)}）` : reason);
         const signal = AbortSignal.timeout(CHANNEL_TIMEOUT_MS);
-        const embed = stage === 'embed';
+        const embed = stage === 'embed' || model === EMBED_MODEL || model === config.stages.embed?.model || EMBEDDING_MODEL_NAME.test(model);
         const protocol = config.effortProbe[probeKey(baseUrl, model)] === 'output_config' ? { output_config: {} }
             : s?.baseUrl === baseUrl && s.model === model ? s.extraBody : null;
         const native = usesNativeMessages(baseUrl, protocol);
@@ -290,12 +292,19 @@ export function createStagesAdmin({ home, db = null, fetchImpl = fetch, onKeys =
             try { body = JSON.parse(text); } catch { /* 渠道有时回纯文本错误 */ }
             if (!response.ok) {
                 const detail = redact(body?.error?.message ?? body?.message ?? (typeof body?.error === 'string' ? body.error : text));
-                return fail(testHttpReason(status, detail), detail);
+                const failure = fail(testHttpReason(status, detail), detail);
+                if (!embed && status === 404 && EMBEDDING_MODEL_NAME.test(model)) {
+                    failure.reason += '。这像是向量型号，按向量方式再测';
+                }
+                return failure;
             }
             const reply = native ? (Array.isArray(body?.content) ? body.content.find(part => part?.type === 'text')?.text : null)
                 : body?.choices?.[0]?.message?.content;
             if (!(embed ? hasEmbedding(body) : typeof reply === 'string' && reply.trim())) return result(false, '渠道没有返回有效回应');
-            return result(true, null, redact(body?.model).slice(0, 200) || null);
+            const served = redact(body?.model).slice(0, 200) || null;
+            const passed = result(true, null, served);
+            if (embed) passed.embeddingModel = served || redact(model).slice(0, 200);
+            return passed;
         } catch (error) {
             const { name, message, cause } = error ?? {};
             const timedOut = signal.aborted || name === 'TimeoutError' || /timeout|timed.out|ETIMEDOUT/i.test(String(cause?.code ?? message));
