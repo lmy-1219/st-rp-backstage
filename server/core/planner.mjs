@@ -11,10 +11,11 @@ import { registerPromptDefaults, promptText, promptTier } from './prompt-slots.m
 // 上菜归程序：到时候的、前面那件已经了结的才进口袋，同时最多一样；过两个剧情日没人碰就沉底。
 import { createHash } from 'node:crypto';
 import { briefSection, activeIntimate, checkIntimate } from './setup.mjs';
-import { HOLD_KEYS, holdOf, effectivePlanNode, nodeContext, nodeBasis, confirmedFacts, factKnownTo, validNodeRevision, verificationProofLive, correctionRev } from './held.mjs';
+import { HOLD_KEYS, holdOf, heldStateOf, effectivePlanNode, nodeContext, nodeBasis, confirmedFacts, factKnownTo, validNodeRevision, verificationProofLive, correctionRev } from './held.mjs';
 import { briefSection as relationsSection } from './relations.mjs';
 import { repairQuotes } from './extract.mjs';
 import { diceLines } from './dice.mjs';
+import { PULSE_HEADING, pulseLines, romancePulse } from './pulse.mjs';
 import { profileParts } from './profile.mjs';
 import { RETIRES_POCKET, hisReply } from './store.mjs';
 import { scaleOf, scaleNote, DAY } from './timescale.mjs';
@@ -194,6 +195,8 @@ export const PLAN_SYSTEM = [
     '  为什么（过一遍再定：他的性子；两人眼下的温度；他对这件事有多笃定；说了会丢什么——面子、主动权、对方起别的心思；不说保住了什么；外头的压力；有没有别的出口；也可以是这些以外的，写对得上的那几样）。',
     '  开局单或上一份已经写了处置的，照它接着写，这一段变了就改；没写的你补成候选。认知错位（甲知道、乙不知道；甲记得的版本和实际不一样）这一段会起作用的，另当一条线写：谁知道哪一版、什么在维持它、什么会把它捅破、捅破后各人往哪走。',
     '  排事时，揭晓接在条件成立之后；尚未说开的保持未说开，留出发展。镜头外遇到的事也有说与不说的缘由，按人物处境排，别默认回来就汇报。',
+    '  心事还没说时，想递给本人一点分量，「不说时外显」可以写「这件事仍挂在心上，分量不重」或「这件事仍压在心上，分量不轻」，也可以不写。',
+    '  心事还没揭晓，也可以顺着它排一件口袋件，让玩家从「露面」看见一角，背后的缘故留在「来由」。',
     '',
     // 怎么排才好看（章程 J1，见 PLAN_TASTE）；简报里程序另给三样对账：类别排了几件、拖着的线、该来的还没来（见 buildBrief）
     ...PLAN_TASTE,
@@ -855,6 +858,8 @@ export function buildBrief(s) {
         ...(node.心事?.length ? ['心里压着的事及已说出的历史（编号保持；已说出的只作历史约束，不再写成还想第一次说；机会已到过不等于心事已表达）：', ...node.心事.map(r => `· ${heartLabel(r)}：${r.事}${r.对谁 ? `（对${r.对谁}）` : ''}——${HOLD_KEYS.filter(k => k !== '不说时外显' && r[k]).map(k => `${k}：${r[k]}`).join('；')}`)] : []));
     // 三样对账（章程 J1：基调和类别要算数、拖着的要收、该来的要来）：数是程序数的，见 categoryCounts、draggingLines、overdueAhead。
     if (s.rhythm?.length) out.push('', `上一份排完，程序看到：${s.rhythm.join('；')}。`);
+    const trajectory = pulseLines(s.pulse, s.pulseOptions);
+    if (trajectory.length) out.push(...(s.rhythm?.length ? [] : ['', PULSE_HEADING]), ...trajectory);
     // 放在上一个节点之后、它里面的事之前，算进"上一个节点"那一块（不压）
     if (s.mix?.length) out.push('', '【类别排了几件】（开局单的类别，最近两份规划里各排了几件）',
         ...s.mix.map(p => `· ${p.which}：${p.counts.map(([c, n]) => `${c} ${n}`).join('、')}${p.other ? `（另有 ${p.other} 件写的不是开局单里的类别）` : ''}`));
@@ -882,7 +887,7 @@ export function buildBrief(s) {
             ...(solo ? [] : crew.names.flatMap(n => [`· ${isPlayer(n) ? `${n}（玩家的角色）` : entry(n) ? rosterLine(entry(n)) + personSituation(entry(n)) : n}`,
                 ...(lastOf(n) && said(lastOf(n)) ? [`  上一份写的：${said(lastOf(n))}`] : [])])),
             ...(!solo && crew.ties?.length ? ['团里两两眼下的关系：', ...crew.ties.map(t => `· ${t.谁}对${t.对谁}：${clip(t.现在, 160)}`)] : []),
-            ...(crew.romance ? [`上一份写的感情线（走到哪了照聊天和账本里发生的；这一段接着往下挪一步，别从头再来，也别原地再写一遍）：${clip(crew.romance, 300)}`] : []));
+            ...(crew.romance ? [romancePulse(`上一份写的感情线（走到哪了照聊天和账本里发生的；这一段接着往下挪一步，别从头再来，也别原地再写一遍）：${clip(crew.romance, 300)}`, s.pulse?.romanceTurn)] : []));
     }
     const minds = previousMindLines(s.minds);
     if (minds.length) out.push('', ...minds);
@@ -1151,7 +1156,7 @@ const BLOCK_OF = {
     人物关系表: '关系表', 关系的最新变化: '关系表', 名册: '名册',
     这一局到现在: '这一局到现在', 一直有效的改变: '这一局到现在', 之前的节点: '之前的节点',
     上一个节点: '上一个节点', 上一个节点里的事: '上一个节点', 上一张菜单的情况: '上一个节点', 上次你说下次要带上的: '上一个节点',
-    类别排了几件: '上一个节点', 拖着的线: '上一个节点', 该来的还没来: '上一个节点',   // 章程 J1 的三样对账：跟着上一个节点，不压
+    类别排了几件: '上一个节点', 拖着的线: '上一个节点', 该来的还没来: '上一个节点', 走势对账: '上一个节点',   // 对账跟着上一个节点，不压
     主角团: '上一个节点', 还没下文的口子: '上一个节点',   // 章程 K1：主角团、还没下文的口子，和三样对账挨着，不压
     玩家的角色: '上一个节点',   // 玩家的人设（用户 10/12）：挨着主角团，不压
     还开着的想法和答应过的事: '开着的事', '碰上了、还没下文的事': '开着的事', 没着落的改变: '开着的事', 说好的事: '开着的事', 钱上没了结的: '开着的事', '不在场、有事挂着的人': '开着的事',
@@ -1492,10 +1497,12 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
     const events = Array.isArray(raw['事件']) ? raw['事件'] : Array.isArray(raw['菜单']) ? raw['菜单'] : [];
     const n = raw['节点'] && typeof raw['节点'] === 'object' ? raw['节点'] : null;
     const lines = (Array.isArray(raw['线']) ? raw['线'] : []).map(l => ({ 名: str(l?.['名'], 30), 走向: str(l?.['走向'], 400), ...(str(l?.['收在'], 200) ? { 收在: str(l['收在'], 200) } : {}) })).filter(l => l.名).slice(0, 12);
-    // 心事的处置是候选，只存在这份规划里；「不说时外显」仍然不收。
+    // 心事的处置是候选，只存在这份规划里；外显只收整句确认过的状态和分量。
     const held = (Array.isArray(raw['心里压着的事']) ? raw['心里压着的事'] : []).map(r => {
         const { 不说时外显, ...hold } = holdOf(r, 160) ?? {};
-        return { 谁: str(r?.['谁'], 40), 事: atStop(str(r?.['事'], 600), 200), 对谁: str(r?.['对谁'], 40), ...hold, 为什么: str(r?.['为什么'], 300), ...(sourceIds?.minds?.has(r?.沿用) ? { 编号: r.沿用 } : {}) };
+        const state = heldStateOf({ 处置: hold.处置, 不说时外显: r?.不说时外显 });
+        return { 谁: str(r?.['谁'], 40), 事: atStop(str(r?.['事'], 600), 200), 对谁: str(r?.['对谁'], 40), ...hold,
+            ...(state ? { 不说时外显: state } : {}), 为什么: str(r?.['为什么'], 300), ...(sourceIds?.minds?.has(r?.沿用) ? { 编号: r.沿用 } : {}) };
     }).filter(r => r.谁 && r.事 && r.处置 && !player.includes(r.谁)).slice(0, 6);
     const registeredPerson = name => resolvePerson(name) ?? (allowed.includes(name) || player.includes(name) ? name : null);
     const samePerson = (a, b) => {

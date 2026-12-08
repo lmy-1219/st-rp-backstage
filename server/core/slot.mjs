@@ -18,6 +18,7 @@ import { absentPeople, pickContact, contactLines } from './contacts.mjs';
 import { detectGap, absenceMarks, attemptsDuring, returnLines, returnCarry, phoneCarry, dueReturn } from './absence.mjs';
 import { awayLines, awayBrief, awayCarry } from './away.mjs';
 import { rollDice, motifLedger } from './dice.mjs';
+import { PULSE_HEADING, pulseWindow, selectTurn, projectPulse, pulseLines } from './pulse.mjs';
 import { carryParts, lingerLines, afterLines, cueLine, pocketCarry, dedupHistoryLines, withHistoryContext } from './mood.mjs';
 import { impulseLines, IN_PLACE, looseEnds, STAY_STATES, stillThere } from './scene.mjs';
 import { profileParts } from './profile.mjs';
@@ -2629,7 +2630,11 @@ export function beatBrief(store, records, chatKey, input = planningInput(store, 
     const active = activeIntimate(intimateSetup(store, chatKey));
     const intimate = promptOptionsFor(store, chatKey).tier !== 'SFW' && active.length;
     const signals = (evaluationState(store, chatKey).pending ?? []).filter(s => !s.at || !!messageIn(context.messages, s.at));
+    const view = planningView(store, records, chatKey, snapshot.through);
+    const { breathing } = pulseFor(view.store, view.records, chatKey, { context });
+    const trajectory = pulseLines({ breathing }, promptOptionsFor(store, chatKey));
     return ['【正在演的这一场和刚发生的结果】', JSON.stringify({ 在哪: scene.place, 谁在场: scene.here, 现在: scene.part, 剧情日: scene.today }),
+        ...(trajectory.length ? [PULSE_HEADING, ...trajectory] : []),
         ...context.messages.slice(-6).map(m => JSON.stringify({ 位置: m.pos, 指纹: m.fp, 谁: m.name, 原文: m.text })),
         ...lines(context.visible.filter(r => ['做', '说', '了结', '改变', '关系', '消息'].includes(r.type)).slice(-16).map(record)), ...lines(facts), ...lines((scene.world ?? []).map(r => JSON.stringify(r))),
         '【眼下这个节点】', ...lines(node ? [JSON.stringify({ 目标: node.目标状态 === false ? null : node.目标, 焦点: node.焦点, 焦点线: node.焦点线,
@@ -3622,6 +3627,7 @@ export function planningView(store, records, chatKey, through = null) {
             readyPlans: key => key === chatKey ? plans() : store.readyPlans(key),
             lastReadyPlan: key => key === chatKey ? plans().at(-1) ?? null : store.lastReadyPlan(key),
             menuOf: (key, opts = {}) => store.menuOf(key, key === chatKey ? { ...opts, logUpTo } : opts).filter(m => key !== chatKey || (planIds().has(m.plan_id) && (m.anchor_pos == null || m.anchor_pos <= through))),
+            menuAppearances: key => store.menuAppearances?.(key, key === chatKey ? { logUpTo } : {}),
             notesOf: key => store.notesOf(key).filter(n => key !== chatKey || within(n)),
             stateNotesOf: key => store.stateNotesOf(key).filter(n => key !== chatKey || within(n)),
         }),
@@ -3656,6 +3662,50 @@ export function storyContext(store, records, chatKey, { present = null, through 
     const when = r => timeTag(dayOf(r.pos), { start: timeStart, today, timeScale: ts });
     return { chat, visible, messages, lastPos, dayOf, today, timeline: time, firm: { today: time.firmToday, dayOf: time.firmDayOf }, ts, userName, present: here, roster, openIdeaIds, closenessOf, when,
         people: () => absentPeople({ records: visible, messages, present: here, userName, roster, openIdeaIds, closenessOf, dayOf, timeScale: ts }) };
+}
+
+// 顺逆、松紧所需的现有读口。计划的历史写法由回放工具和产品共用。
+export function pulseFor(store, records, chatKey, { context = null, ready = null, focus = null } = {}) {
+    const s = context ?? storyContext(store, records, chatKey);
+    const planned = ready ?? store.readyPlans?.(chatKey) ?? [];
+    const plans = planned.map(plan => ({ plan, node: effectivePlanNode(store, chatKey, plan, { messages: s.messages }) })).filter(p => p.node);
+    const rel = normalizeRelations(store.relationsOf?.(setupKeyOfChat(store, s.chat)) ?? {});
+    const roster = activeRoster(s.roster);
+    const names = [...new Set([...roster.map(r => r.name), ...(rel?.人 ?? []).map(r => r.名), s.userName].filter(Boolean))];
+    const canonical = name => personOf(rel, name, names)?.名 ?? resolveIdentity(roster, name).person?.name ?? name;
+    const items = store.planItems?.(chatKey, planned.map(p => p.id)) ?? [];
+    const periodAt = pocketTime(s.timeline).periodAt;
+    const dates = { dayOf: s.dayOf, partAt: pos => periodAt(pos)?.part, weekdayOf: d => weekdayIndex(s.timeline.start, d), timeScale: s.ts };
+    const appearances = store.menuAppearances?.(chatKey);
+    const used = (appearances?.used ?? []).filter(r => r.pos <= s.lastPos);
+    const reached = new Map([...(appearances?.shown ?? []), ...used]
+        .filter(r => r.pos <= s.lastPos).sort((a, b) => b.pos - a.pos).map(r => [r.id, r.pos]));
+    const live = {
+        pace: paceFor(store, chatKey), story: s.chat.story_id, round: planned.length, at: s.lastPos,
+        planRounds: new Map(planned.map((p, i) => [p.id, { round: i, pos: p.anchor_pos }])),
+        periodAt, messages: s.messages, dayOf: s.dayOf, menu: items, used,
+        promises: s.visible.filter(r => r.promise).map(r => promiseOf(r, dates)).filter(Boolean),
+        time: { today: s.today, part: s.timeline.firmPart, timeScale: s.ts },
+        settled: settledBy(s.visible, dates),
+        planLeftLive: p => !!messageIn(s.messages, { pos: p.anchor_pos, fp: p.anchor_fp, sid: p.anchor_sid }),
+        turnVisible: (m, target, result) => target?.type === '做' && !target.matter?.kind
+            && target.pos >= reached.get(m.id) && result.pos >= target.pos,
+    };
+    const pulse = pulseWindow({ plans, records: s.visible, items, names, canonical, live });
+    const node = plans.at(-1)?.node;
+    const turn = selectTurn(pulse, focus ?? node?.焦点线, names);
+    // 感情线是旧的一句话。只有能唯一对上同一对人，才改它的走向提醒。
+    const romance = node?.感情线;
+    const exactPair = romance && pulse.lines.filter(l => l.people?.every(n => romance.includes(n)));
+    const romanceTurn = !!turn && exactPair?.length === 1 && exactPair[0] === turn;
+    return { ...pulse, turn, romanceTurn };
+}
+
+export function pulsePanel(store, records, chatKey) {
+    const s = storyContext(store, records, chatKey);
+    const pulse = pulseFor(store, records, chatKey, { context: s });
+    const knows = s.userName && store.recordKnowledgeFor?.({ chatKey, avatar: 'user', kind: 'user' }, { speakerName: s.userName, projected: true });
+    return projectPulse(pulse, s.visible, r => !!knows && knows(r).allow);
 }
 
 // 近期因果只看同一窗口里仍有效的来源记录，以及记录认定的当事人。
@@ -3753,6 +3803,7 @@ function rhythmFor(store, chatKey, planId) {
 // prep：规划前备料、参谋备忘（各一段文字），放在设定之后、局面之前
 // budget：简报至多多少字（章程 H4，planner.briefChars）；超了按远近压（squeezeBrief），没超一个字不动
 export function planBrief(store, records, chatKey, { present = null, reason = null, rerollOf = null, verdict = null, thread = null, factionNet = null, sit = null, prices = null, facts = null, prep = [], budget = BRIEF_CHARS, seeds = [], through = null } = {}) {
+    const pulseOptions = promptOptionsFor(store, chatKey);
     ({ store, records } = planningView(store, records, chatKey, through));
     const s = storyContext(store, records, chatKey, { present });
     let planningBoard = null;
@@ -3808,12 +3859,15 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
         status: personState(e.name)?.status ?? 'never', place: personState(e.name)?.place ?? null, way: personState(e.name)?.way ?? null }));
     // 还没下文的口子（章程 K1）：收期按节奏表（K2 加的 close；没有就按档），续过几次看 meta matter_cont:<窗口>:<编号>
     const pace = paceOf(setup, s.ts);
+    const pulse = pulseFor(store, records, chatKey, { context: s, ready, focus: lastNode?.焦点线 });
     const close = Number.isFinite(pace.close) ? pace.close : CLOSE_UNITS[pace.name] ?? CLOSE_UNITS.中;
     const base = {
         secretLeaks: secretLeakLines(activeLeaks(store, records, chatKey)),
         ...(replaced.size ? { reroll: { titles: rerollTitles, changes: setupChanges.slice(0, 40), more: Math.max(0, setupChanges.length - 40) } } : {}),
         ts: s.ts,
         rhythm: rhythmFor(store, chatKey, last?.id),
+        pulse,
+        pulseOptions,
         // 玩家的人设（用户 10/12，M 数据约定第 1 条）：扩展交来的，存在 meta persona:<窗口>；简报里【玩家的角色】那一块，没有就不出
         persona: (() => { try { const p = JSON.parse(store.getMeta?.(`persona:${chatKey}`) ?? 'null'); return p && String(p.text ?? '').trim() ? { name: String(p.name ?? '').trim() || s.userName || '', text: String(p.text) } : null; } catch { return null; } })(),
         // romance：上一份写的感情线（以前只存着，下一份看不到，每份从头排；试玩 10/13）
@@ -3829,7 +3883,7 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
         lastNode, drive: driveMaterial(store, records, chatKey, { seeds, prices, sit, context: s, node: lastNode, planId: last?.id ?? null }),
         pastNodes: replaced.size ? ready.filter(p => !replaced.has(p.id)).slice(0, -1).filter(p => p.node).map(p => ({ id: p.id, 目标: effectivePlanNode(store, chatKey, p)?.目标, verdict: verdictOf(store, chatKey, p.id) })).filter(n => n.目标) : pastNodesOf(store, chatKey),
         story: digest.days, storyCut: digest.cut,
-        dice: rollDice(`${chatKey}:${s.lastPos}:${(store.readyPlans?.(chatKey) ?? []).length}`, 3),   // 同一处再要一份（比如弄断后接着要）也换一组骰子
+        dice: rollDice(`${chatKey}:${s.lastPos}:${ready.length}`, 3, { ...pulseOptions, turn: !!pulse.turn }),   // 同一处再要一份（比如弄断后接着要）也换一组骰子
         motifs: motifLedger((store.menuOf?.(chatKey) ?? []).filter(m => !unseen(m) && (m.plan_id === last?.id || m.status !== 'waiting'))),
         // 第几天和消息上的日期标签同一套数法（开局单的"开场是第几天"、日期）；时段单给
         day: s.today, ...(() => { try { const tl = timelineFor(store, records, chatKey, s.messages); return { start: tl.start, part: tl.part ?? null, clock: clockNow(tl.start, { today: tl.today, part: tl.part ?? tl.coarsePart, seed: tl.seed }) }; } catch { return { clock: null }; } })(),

@@ -3298,6 +3298,7 @@ export function panelPageHtml(page) {
         <details class="rpe-card" data-role="glance"><summary>眼下</summary><div data-role="glance-body"></div></details>
         <section class="rpe-card" data-role="tasks-card" hidden><h4>待处理</h4><div data-role="tasks"></div></section>
         ${card('幕后', '<p data-role="plan"></p><ul data-role="plan-supply" hidden></ul><small data-role="secret-hint"></small><div data-role="plan-row" class="rpe-grid">' + button('plan-reroll', '重新规划') + '<button class="menu_button" type="button" data-action="plan-repair" hidden title="只修已保存规划的格式，建议先看失败原因。">修格式</button><button class="menu_button" type="button" data-action="plan-abandon" hidden title="放弃挂着的规划，继续用已生效那份。">放弃这次重抽</button>' + button('plan-reveal', '看幕后（剧透）') + '</div>')}
+        <details class="rpe-card" data-role="pulse-card" hidden><summary>走势</summary><div data-role="pulse"></div></details>
         <details class="rpe-card" data-role="handoff-details"><summary>外援</summary><small>把未完成任务交给其他AI，建议按题目交回。</small><div data-role="handoffs" hidden></div><div data-role="extract-alert"></div></details></div>`;
     if (page === 'story') return `<div data-joined><div data-role="relations-draft"></div>${card('这一局', '<p><small>有局预设：套上就行。没有：用“填写表单”编辑，或“填写大纲”让后台拆，核对确认后可保存、导出为局预设。开局包是作者用 skill 生成的整套卡、书和设定，点“导入开局包”会新建群。</small></p><div data-role="content-controls"></div><label class="checkbox_label"><input type="checkbox" data-opt="absencePaused"> 暂停离开计时</label>')}
         <div class="rpe-grid">${button('setup', '开局单')}${button('cast', '名册')}${button('relations', '关系表')}${button('presets', '局预设')}${button('opening-pack', '导入开局包')}</div>
@@ -3313,6 +3314,22 @@ export function panelPageHtml(page) {
         <details class="rpe-card"><summary>排查用（平时不用开）</summary><p data-role="status"></p><span data-role="leave-retries"></span><small data-role="waiting"></small><p data-role="warn" hidden></p>${button('confirm', '确认，是我删的')}
         <div data-role="preview-row"><select class="text_pole" data-role="preview-who"></select>${button('preview', '预览所选角色此刻的场记')}</div><div class="rpe-grid">${button('timings', '这一轮各步耗时')}${button('plan-attempts', '最近 20 次规划尝试')}${button('rejected', '被拦下的')}</div><label class="checkbox_label"><input type="checkbox" data-opt="testSlot"> 接线测试（仅测试用）</label><label class="checkbox_label"><input type="checkbox" data-opt="enabled"> 总开关</label></details>`;
 }
+
+export function pulseHtml(pulse) {
+    if (!pulse) return '';
+    const evidence = row => row.hidden ? '有一格' : `[${escapeHtml(row.id)}] ${escapeHtml(row.text)}`;
+    const stamp = row => row.hidden ? '<span>● 有一格 </span>'
+        : `<details><summary aria-label="展开一格的记录">●</summary><div>${evidence(row)}</div></details>`;
+    const empties = (size, stamped) => '○'.repeat(Math.max(0, size - stamped));
+    const cards = pulse.lines.map(line => `<section class="rpe-card"><strong>${line.kind === '关系' ? '关系线' : '事线'} · ${escapeHtml(line.name)}</strong>
+        <div class="rpe-pulse-slots">${line.stamps.map(stamp).join('')}${empties(line.size, line.stamps.length)}</div>
+        <small>${line.filled ? '已满；' : ''}上一次拐弯：${line.lastTurn ? evidence(line.lastTurn) : '还没拐过'}${line.overflow ? `；溢出 ${line.overflow} 格` : ''}</small>
+        ${line.yielded.length ? `<details><summary>两次绕开</summary>${line.yielded.map(row => `<div>${evidence(row)}</div>`).join('')}</details>` : ''}</section>`);
+    const b = pulse.breathing;
+    if (b) cards.push(`<section class="rpe-card"><strong>松紧 · ${b.tight ? '紧' : '松'}了 ${b.count} 个时段</strong>
+        <div class="rpe-pulse-slots">${b.stamps.map(p => `<details><summary aria-label="展开一个时段的记录">●</summary><div>${escapeHtml(p.part)}${p.evidence.map(row => `<div>${evidence(row)}</div>`).join('')}</div></details>`).join('')}${empties(b.size, b.stamps.length)}</div></section>`);
+    return cards.join('');
+}
 export function panelShellHtml() {
     return `<style>
     #rp_emergence_panel [hidden]{display:none!important}#rp_emergence_panel{color:var(--SmartThemeBodyColor);overflow-wrap:anywhere}
@@ -3326,6 +3343,8 @@ export function panelShellHtml() {
     #rp_emergence_panel .rpe-people{display:flex;gap:.3em;flex-wrap:wrap;margin:.6em 0}#rp_emergence_panel .rpe-person{border:1px solid var(--SmartThemeBorderColor);border-radius:1em;padding:.2em .55em}#rp_emergence_panel .rpe-remote{border-style:dashed;color:var(--SmartThemeQuoteColor)}
     #rp_emergence_panel .rpe-pace{display:flex;gap:.3em;margin:.5em 0}#rp_emergence_panel [aria-pressed=true],#rp_emergence_panel [aria-selected=true]{border-color:var(--SmartThemeQuoteColor);box-shadow:inset 0 -2px var(--SmartThemeQuoteColor)}
     #rp_emergence_panel summary{cursor:pointer;min-height:40px}#rp_emergence_panel input[type=number]{width:100%}
+    #rp_emergence_panel .rpe-pulse-slots{display:flex;align-items:flex-start;flex-wrap:wrap;gap:.4em}
+    #rp_emergence_panel .rpe-pulse-slots summary{list-style:none;min-height:1.5em}
     @media(max-width:420px){#rp_emergence_panel .rpe-grid{grid-template-columns:1fr}#rp_emergence_panel .rpe-task{flex-wrap:wrap}}
     </style><div class="inline-drawer"><div class="inline-drawer-toggle inline-drawer-header"><div class="rpe-topbar"><span class="rpe-dot" data-role="connection-dot" aria-label="未接入"></span><b>RP：幕后</b><small data-role="spend"></small><button class="menu_button" type="button" data-action="pending-tab" data-role="pending-badge" hidden title="打开待办详情，建议按需查看。"></button></div><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
     <div class="inline-drawer-content"><div data-role="installation-hint" role="status" hidden></div><nav class="rpe-tabs" role="tablist" aria-label="RP：幕后">${[['now','此刻'],['story','这一局'],['ledger','剧情现状'],['settings','设置']].map(([id,text])=>`<button type="button" class="menu_button" role="tab" data-tab="${id}" aria-controls="rpe-page-${id}" title="切换面板栏目，建议按需要查看。">${text}</button>`).join('')}</nav>${['now','story','ledger','settings','advanced'].map(id=>`<div id="rpe-page-${id}" data-page="${id}" role="tabpanel">${panelPageHtml(id)}</div>`).join('')}<small data-role="note"></small><button type="button" class="menu_button" data-action="reconnect" title="重新接入当前窗口并同步消息。">重新接入</button><div data-role="stages"></div><details><summary>认卡状态与重试</summary><div data-role="card-choices"></div></details></div></div>`;
@@ -3452,6 +3471,14 @@ function mountPanel() {
         supply.innerHTML = state.chatKey && state.planSupply?.chatKey === state.chatKey && state.planSupply.epoch === state.epoch
             ? planSupplyHtml(state.planSupply.rows, escapeHtml) : '';
         supply.hidden = !supply.innerHTML;
+        const trajectory = $('[data-role="pulse"]');
+        const pulse = state.pulse?.chatKey === state.chatKey && state.pulse?.epoch === state.epoch ? state.pulse.cards : null;
+        const html = pulseHtml(pulse);
+        if (trajectory.renderedPulse !== html) {
+            trajectory.innerHTML = html;
+            trajectory.renderedPulse = html;
+        }
+        $('[data-role="pulse-card"]').hidden = !html;
         $('[data-opt="windowConnected"]').checked = !!state.chatKey && st?.enabled !== false;
         $('[data-opt="windowConnected"]').disabled = !s.enabled;
         const daily = $('[data-opt="dailyBudget"]');
@@ -6844,10 +6871,11 @@ function refreshPlanStatus() {
     const chatKey = state.chatKey, epoch = state.epoch;
     clearTimeout(state.planningTimer);
     refreshContent().catch(() => {});
-    Promise.all([api('plan', { chatKey, reveal: true }), api('status', { chatKey })]).then(([p, st]) => {
+    Promise.all([api('plan', { chatKey, reveal: true, pulse: true }), api('status', { chatKey })]).then(([p, st]) => {
         if (state.chatKey !== chatKey || state.epoch !== epoch) return;
-        const { supply, goal, node, menu, ...summary } = p;
+        const { supply, goal, node, menu, pulse, ...summary } = p;
         state.planSupply = { chatKey, epoch, rows: supply };
+        state.pulse = { chatKey, epoch, cards: pulse };
         state.planStatus = summary; state.status = st;
         noticeStory(chatKey, st.notice); noticeStory(chatKey, st.secretNotice, 'secret'); render();
         if (p.awaitingPersona) void askPlanPersona(p.awaitingPersona);

@@ -2097,10 +2097,13 @@ export function openStore(file) {
         const key = `${chatKey}|${speaker ?? ''}|${settledOnly ? 1 : 0}|${logUpTo ?? ''}|${all ? 1 : 0}|${replacing ?? ''}`;
         return memo('menu', key, () => readMenuOf(chatKey, opts), list => list.map(m => ({ ...m })));
     }
-    function readMenuOf(chatKey, { speaker = null, settledOnly = false, logUpTo = null, all = false, replacing = null } = {}) {
+    function menuAppearances(chatKey, { logUpTo = null } = {}) {
+        return readMenuOf(chatKey, { logUpTo, settledOnly: true, appearances: true });
+    }
+    function readMenuOf(chatKey, { speaker = null, settledOnly = false, logUpTo = null, all = false, replacing = null, appearances = false } = {}) {
         const h = historyOf(chatKey);
         const plans = plansOf(chatKey, h).filter(p => p.status === 'ready');
-        if (!plans.length) return [];
+        if (!plans.length) return appearances ? { used: [], shown: [] } : [];
         const live = new Set(plans.map(p => p.id)), replaced = new Set();
         for (const p of plans) for (const old of rerollChain(Number(getMeta(`replan_of:${p.id}`)), live)) replaced.add(old);
         // replacing 只供已校验替换目标的落账预读；真实读法仅认锚点/basis 仍有效的 ready 规划。
@@ -2117,6 +2120,17 @@ export function openStore(file) {
             m.entryBasis = fromJson(m.entry_basis);
         }
         const { steps, logs, proofs } = sourceMenuSteps(chatKey, items, plans, { speaker, settledOnly, logUpTo }, h, live, replaced);
+        if (appearances) {
+            const uses = new Map(), shown = new Map();
+            for (const s of steps) {
+                if (s.status === 'waiting') { uses.delete(s.item_id); shown.delete(s.item_id); }
+                const target = s.status === 'used' ? uses : s.status === 'shown' ? shown : null;
+                if (!target || target.has(s.item_id)) continue;
+                const pos = h.where({ origin: s.chat_key, pos: s.pos, fp: s.fp, sid: s.sid, anchor: 'floor' });
+                if (pos != null) target.set(s.item_id, { id: s.item_id, pos: pos + Number(!!s.pending) });
+            }
+            return { used: [...uses.values()], shown: [...shown.values()] };
+        }
         const active = plans.filter(p => !replaced.has(p.id)).at(-1);
         const current = active?.id;
         // 转向、弄断、局面变了以后的新规划：旧节点里还在口袋里的也撤下（新规划里要用的已经重写进去了）
@@ -2327,6 +2341,6 @@ export function openStore(file) {
     const sourceContext = chatKey => ({ limits: historyOf(chatKey).limits, dependencies: (basis, options) => memo('arrival_dependencies', JSON.stringify([chatKey, basis, options.rawBasis ?? false, options.through ?? null]), () => arrivalDependencies(chatKey, basis, options)) });
     setSourceContext(db, sourceContext);
     return { authorizationVersion, authorizationEpoch, externalVersion, changeVersion: () => changesQ.get().n, commitSlot: tx, prepareSlotRollback, declarationsOf: readDeclarations, cachedDeclarations, putDeclarations, awayTailCutRevision,
-        memberNameIndex, recordKnowledgeFor,
+        memberNameIndex, recordKnowledgeFor, menuAppearances,
         deriveReader, arrivalBasis: (chatKey, input) => arrivalBasis({ currentMessages }, chatKey, input), menuEvidenceRecords, recordEvidenceLive, setConfirmedDayOf, confirmedDayAt: (chatKey, pos) => confirmedDayOf?.(chatKey, pos) ?? null, basisLive, sourceLive, sourceReader, knockLive, knockLiveFor, sourceStateFor, getRawMeta, setupKeyOf, setupIdMap, progressKeyOf, setAbsenceMode, planAttemptTimings, planNumber, setPlanSource, abandonPlan, savePlanPartial, planAttemptText, planRepairCandidate, intimateProgressOf, putIntimateProgress, logIntimateStop, intimateStopsOf, beginPlanAttempt, activePlanAttempt, ownsPlanAttempt, updatePlanAttempt, finishPlanAttempt, planAttempts, planningState, moveMenu, putSnapshot, snapshotOf, logEvent: log, menuLogMax, settledSince, putGiven, seeLore, loreOf, setLore, db, markFreshened, sameMessage, historyOf, inheritedMeta, playerNames, putEpisodes, episodesOf, editEpisode, putStateNotes, stateNotesOf, join, open, autoExtract, setEnabled, setOptions, putMessages, sync, syncRevision, alignCastToGroup: (storyId, members, chatKey = null) => tx(() => alignCastToGroup(storyId, members, chatKey)), currentMessages, getSlot, getSlotParts, putSlot, recentSlotIds, putCarry, carryBefore, contactOffers, putContactOffer, getCast, putCast, profileOf, putProfile, putCardText, setInterests, absences, putAbsence, markAbsenceSeen, setAbsenceStory, setAbsenceDays, getMeta, setMeta, lastPlan, lastReadyPlan, readyPlans, planById, setPlanBrief, pendingPlans, requestPlan, failPlan, submitPlan, appendMenu, menuOf, menuHandovers, planItems, updateMenu, addHandoff, handoffById, pendingHandoff, pendingHandoffs, closeHandoff, relationsOf, putRelations, setupOf, setupAt, setupDraft, startSetup, finishSetup, markSetupHandoff, failSetup, saveSetupDraft, confirmSetup, updateSetupData, discardSetupDraft, addNote, clearNotes, notesOf, status, requireChat, close: () => db.close() };
 }

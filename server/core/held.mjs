@@ -14,6 +14,7 @@ import { knowsByName, knownIn } from './records.mjs';
 export const HOLD_KINDS = ['瞒着', '闷着', '挑时候说', '直说'];
 export const HOLD_KEYS = ['处置', '开口条件', '不说时外显', '说的场合'];
 const str = v => (typeof v === 'string' ? v.trim() : '');
+const HELD_STATES = ['这件事仍挂在心上，分量不重', '这件事仍压在心上，分量不轻'];
 // 纠正版本＝改共用记录/共用设定的次数（按局）＋只改本窗的私有提议的次数（按窗）：别的窗的私有提议不会让这个窗的判断失效
 export const correctionRev = (store, chatKey) => correctionCount(store, store.requireChat(chatKey));
 
@@ -201,13 +202,21 @@ export function secretKeepNote(x) {
     return hidden.length ? hidden.includes('除知道的人以外') ? '这件事不能让别人知道（守不守、怎么守，照你自己的性子和你跟他们的关系）。' : `这件事不能让${hidden.join('、')}知道（守不守、怎么守，照你自己的性子和你跟他们的关系）。` : '';
 }
 
-// 一行：事（对谁）——此刻的处置：闷着；不说的时候：……；……才会开口，挑……
+// ASK-005 3b：整句只认这两种状态和分量，旧外显里的行为也不能混进来。
+export function heldStateOf(x) {
+    const state = str(x?.不说时外显);
+    return isHeld(x) && HELD_STATES.includes(state) ? state : '';
+}
+
+// 一行：事（对谁）——眼下的处置和缘由；在等的机会；心事的状态和分量。
 export function heldLine(x) {
     const to = str(x.对谁) ? `（对${str(x.对谁)}）` : '';
     const why = str(x.为什么);
     const parts = [`眼下倾向${x.处置}${why ? `，因为${why}` : ''}`];
     const when = str(x.开口条件);
     if (when) parts.push(`在等的机会：${when}`);
+    const state = heldStateOf(x);
+    if (state) parts.push(state);
     const secret = secretKeepNote(x);
     return `· ${str(x.事)}${to}——${parts.join('；')}${secret ? `；${secret}` : ''}`;
 }

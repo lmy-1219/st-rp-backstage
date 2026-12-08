@@ -43,7 +43,7 @@ import { cameraShouldSpeak } from './camera-turn.mjs';
 import { promptOptionsFor, promptEnvironmentFor, allowedTiers, slotTable, setGlobalPromptPack, DEFAULT_PACK } from './prompt-slots.mjs';
 import { planSystem, withIntimate, intimatePair } from './planner.mjs';
 import { withTaste, tasteFor } from './taste.mjs';
-import { intimateSetup, paceFor, withdrawIntimateForTier, intimateProgressFor, supplyAtNow } from './slot.mjs';
+import { intimateSetup, paceFor, withdrawIntimateForTier, intimateProgressFor, supplyAtNow, pulsePanel } from './slot.mjs';
 import { paceCap } from './tempo.mjs';
 import { renderPronouns, playerContext } from './pronoun.mjs';
 import { setupKeyFor, setupKeyOfChat, metaSetupKey, progressKeyOfChat } from './setup-key.mjs';
@@ -932,6 +932,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
                 counts: { waiting: count('waiting'), pocket: count('pocket'), used: count('used'), sunk: count('sunk') + count('sunk_told'), void: count('void'), expired: count('expired') },
                 ...(b.reveal ? (ready => ({ goal: ready?.goal ?? null, node: ready?.node ? JSON.parse(ready.node) : null, menu: menu.map(m => ({ ...m, planNumber: store.planNumber(m.plan_id, chatKey), currentPlan: m.plan_id === ready?.id })) }))(store.lastReadyPlan(chatKey)) : {}),
                 ...(b.reveal ? { supply: supplyAtNow(store, records, chatKey, menu) } : {}),
+                ...(b.pulse === true && records ? { pulse: pulsePanel(store, records, chatKey) } : {}),
             };
         },
         // 交回菜单（本机工具用；转发插件也会转过来（要先过 ST 登录））。
