@@ -2594,14 +2594,26 @@ export function finishPlanningCheck(store, chatKey, request, result, planner = {
 }
 export function evaluatePlanning(store, records, chatKey, planner, options = {}) {
     const evaluation = planningEvaluation(store, records, chatKey, planner, options);
-    const { input, snapshot, scene, state, lastPlan, verdict, stable, fresh, outside, decision } = evaluation;
+    const { input, snapshot, scene, state, lastPlan, verdict, stable, decision } = evaluation;
     const dayDue = stable && scene.today > lastPlan?.story_day && store.getMeta?.(`node_checked:${lastPlan?.id}`) !== String(scene.today);
     const posDue = stable && stable.pos - Number(store.getMeta?.(`node_checked_pos:${lastPlan?.id}`) ?? lastPlan?.anchor_pos ?? 0) >= NODE_EVERY;
-    if (lastPlan?.status === 'ready' && planner.checkNode && stable && (dayDue || posDue) && !state.checking && decision.kind !== 'full' && !fresh.length && !outside.length) {
-        store.setMeta(`node_checked:${lastPlan.id}`, String(scene.today)); store.setMeta(`node_checked_pos:${lastPlan.id}`, String(stable.pos));
-        saveEvaluation(store, chatKey, { beatWait: decision.beatWait ?? null });
-        planner.checkNode({ chatKey, planId: lastPlan.id, at: stable })?.catch?.(() => {});
-        return { ...decision, kind: 'verify', why: '核对节点实际收束' };
+    if (lastPlan?.status === 'ready' && planner.checkNode && stable && (dayDue || posDue) && !state.checking && decision.kind !== 'full') {
+        const planId = lastPlan.id;
+        if (decision.kind === 'verify') {
+            // 分支可能共用一份规划，去重记在规划所属窗口。
+            const owner = lastPlan.chat_key;
+            const { nodeCheckYieldDays = {} } = owner === chatKey ? state : evaluationState(store, owner);
+            const days = nodeCheckYieldDays[planId] ?? [];
+            if (!days.includes(scene.today)) {
+                store.logEvent(chatKey, 'node_check_yield', { planId, reason: 'verify' });
+                saveEvaluation(store, owner, { nodeCheckYieldDays: { ...nodeCheckYieldDays, [planId]: [...days, scene.today] } });
+            }
+        } else {
+            store.setMeta(`node_checked:${planId}`, String(scene.today)); store.setMeta(`node_checked_pos:${planId}`, String(stable.pos));
+            saveEvaluation(store, chatKey, { beatWait: decision.beatWait ?? null });
+            planner.checkNode({ chatKey, planId, at: stable })?.catch?.(() => {});
+            return { ...decision, kind: 'verify', why: '核对节点实际收束' };
+        }
     }
     saveEvaluation(store, chatKey, { decision: decision.kind, basis: decision.basis, enforce: !!planner.checkTurn, retryMax: state.retryMax, beatWait: decision.beatWait ?? null });
     const at = stable;
