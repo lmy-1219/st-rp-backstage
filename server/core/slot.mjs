@@ -47,7 +47,7 @@ import { foldState, stateLines, herOwnOnly, stateCleared } from './state.mjs';
 import { timeline, clockNow, dateIn, dayNumber, weekdayIndex, PARTS, withNoteMarks, timeTag, historyTime, sceneHeading, noteTime } from './timeline.mjs';
 import { scaleOf, DAY } from './timescale.mjs';
 import { paceOf, paceNote } from './tempo.mjs';
-import { promiseOf, stageOf, promiseLines, relatedTo, retime, partyOf, LAPSED, settledTwins, settledByDoing, dueOf } from './promises.mjs';
+import { promiseOf, promiseProgress, timingStageOf, promiseLines, relatedTo, retime, partyOf, LAPSED, settledTwins, settledByDoing, dueOf } from './promises.mjs';
 import { offstageFacts, reachDeliveries, informCandidates, asksAway, replyLines } from './offstage.mjs';
 import { matchFacts, factLines, planFactLines } from './facts.mjs';
 import { driftItems, longGive, activeLong } from './drift.mjs';
@@ -419,17 +419,22 @@ function refusalParts(r, byId, roster, allows = () => true) {
     return parts;
 }
 
+function slotKnows(store, { chatKey, speaker, name, through }) {
+    const kind = memberReaderKind(speaker);
+    if (!['card', 'name'].includes(kind) || !store.recordKnowledgeFor) return undefined;
+    let decide;
+    return r => {
+        decide ??= store.recordKnowledgeFor({ chatKey, avatar: speaker, kind }, { speakerName: name, through, projected: true });
+        return decide(r).allow;
+    };
+}
+
 function materialFor(store, records, { chatKey, speaker, name, anchor = null, recent, recentUser, present, queryKeys = [], pool, sense = null, skipOpen = null, scale = 1, guard = null, boardAt = null }) {
     const chat = store.requireChat(chatKey);
     const messages = store.currentMessages(chatKey);
     const through = anchor === 'start' ? -1 : Number(/^(\d+):.+$/.exec(anchor ?? '')?.[1] ?? Infinity) - 1;
-    const kind = memberReaderKind(speaker);
-    let decide;
-    const knows = ['card', 'name'].includes(kind) && store.recordKnowledgeFor ? r => {
-        decide ??= store.recordKnowledgeFor({ chatKey, avatar: speaker, kind }, { speakerName: name, through, projected: true });
-        return decide(r).allow;
-    } : undefined;
-    const knowsRecord = kind === 'card' ? knows : undefined;
+    const knows = slotKnows(store, { chatKey, speaker, name, through });
+    const knowsRecord = memberReaderKind(speaker) === 'card' ? knows : undefined;
     // 她的伤病那几条按守门过（预跑别人那一格时也一样：组装好的会被留着直接用）
     const keep = (guard ?? bodyGuardFor(store, records, chatKey, { anchor, recentUser, knower: name, speaker })).keep;
     const visible = records.visible(chatKey).filter(keep);
@@ -663,7 +668,8 @@ async function prepareSlot(store, records, args, opts, valid, deliver, finishSlo
     let pendingLedger = null;
     try {
         const upto = args.anchor ? uptoAnchor(messages, args.anchor) : messages;
-        pendingLedger = pendingFor(store, records, chatKey, { anchor: args.anchor ?? null, present: eyes.present ?? [], recentUser: args.recentUser ?? '', timeline: timelineFor(store, records, chatKey, upto) });
+        const knowsRefusal = slotKnows(store, { chatKey, speaker, name: speakerName, through: upto.at(-1)?.pos ?? -1 }) ?? (() => false);
+        pendingLedger = pendingFor(store, records, chatKey, { anchor: args.anchor ?? null, present: eyes.present ?? [], recentUser: args.recentUser ?? '', timeline: timelineFor(store, records, chatKey, upto), knowsRefusal });
     } catch {}
     // 约定（N-268）：先算好——"今天说好的"那一块给了的，"惦记着"里不再重复
     let promised = null;
@@ -1816,7 +1822,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
             const at = messages.at(-1);
             // "就这么过去了"那一笔还记在这里（第 2 步事账会改成现算不落账）：先给这一格那一行，再记，下一格起它就关上了
             for (const { p, stage } of promised.stages) {
-                if (stage === 'lapse' && at && records.addDerived) records.addDerived({ storyId, fp: at.fp, type: '了结', ideaRef: p.id, outcome: LAPSED, holder: p.r.holder, holderName: p.r.holder_name,
+                if (stage === 'lapse' && at && records.addDerived && promiseProgress(p, { today, timeScale: ts }).day != null) records.addDerived({ storyId, fp: at.fp, type: '了结', ideaRef: p.id, outcome: LAPSED, holder: p.r.holder, holderName: p.r.holder_name,
                     audience: [...new Set([...p.doers, ...p.with])], known: [{ basis: { pos: at.pos, fp: at.fp, day: today } }], text: `说好的事${p.due?.soon ? '当时没办' : '到日子没办'}，也没人再提，就这么过去了：${String(p.r.text).slice(0, 120)}` });
                 // 记在哪条上提的（试玩 10/3：删回去重来以后，只记"提过了"不记在哪条，该重提的不提、该重新收尾的不收）
                 if (promised.once(p)(stage) && partyOf(p, name, promised.same)) { (told[p.id] ??= []).push({ tag: `${stage}@${at?.fp ?? ''}`, stage, fp: at?.fp ?? null, pos: at?.pos ?? null, basisDay: today }); told[p.id] = told[p.id].slice(-8); changed = true; }
@@ -3111,7 +3117,7 @@ export function timeStateFor(store, records, chatKey, messages = store.currentMe
 }
 // 规划简报里的【说好的事】（N-268）：还开着的走到哪一步；最近三天有了结果的，结果是什么（规划者按结果排后续）。
 // ts：这一局的时间尺度（"明天"在年尺度下是"明年"）
-const STAGE_WORDS = { eve: (ts = DAY) => ts.next, today: (ts = DAY) => ts.this, late: (ts = DAY) => `${ts.this}，过了说好的时候还没见办`, overdue: () => '到日子没办，还没个说法', open: (ts = DAY) => (ts.unit === '天' ? '没定准哪天，或者一段时间里哪天都行' : `没定准哪${ts.word === '个月' ? '个月' : ts.word}，或者一段时间里哪${ts.word === '个月' ? '个月' : ts.word}都行`), cond: () => '等条件', met: () => '条件到了', lapse: (ts = DAY) => (ts.unit === '天' ? '过了好几天没人再提' : `过了好几${ts.word}没人再提`) };
+const STAGE_WORDS = { eve: (ts = DAY) => ts.next, today: (ts = DAY) => ts.this, late: (ts = DAY) => `${ts.this}，过了说好的时候还没见办`, overdue: () => '到日子没办，还没个说法', open: (ts = DAY) => (ts.unit === '天' ? '没定准哪天，或者一段时间里哪天都行' : `没定准哪${ts.word === '个月' ? '个月' : ts.word}，或者一段时间里哪${ts.word === '个月' ? '个月' : ts.word}都行`), cond: () => '等条件', met: () => '条件到了' };
 function promiseAttendance(store, s) {
     const read = presenceReader(store, s.chat, s.messages);
     if (!read) return () => '';
@@ -3142,21 +3148,28 @@ export function promiseBrief(store, records, chatKey, s) {
         if (!p) continue;
         const who = [...new Set([...p.doers, ...p.with])].join('和');
         const end = closedBy.get(r.id);
-        if (end) {
-            if (s.today - s.dayOf(end.pos) <= 3) done.push(`· [约${r.id}] ${who}：${r.text}（约在：${p.when || '没说'}）→ ${end.outcome}（${relativeDay(s.today - s.dayOf(end.pos), s.ts)}）${end.outcome !== LAPSED ? `：${end.text}` : ''}${attendance(p, end)}`);
+        const { stage, outcome, cause, evidence, day } = promiseProgress(p, { today: s.today, part: tl.part, timeScale: s.ts }, end);
+        if (stage === 'report' || end) {
+            const pos = (evidence ?? end)?.pos;
+            const resultDay = pos == null ? day : s.dayOf(pos);
+            const age = s.today - resultDay;
+            if (age > 3) continue;
+            let result = outcome ?? end.outcome;
+            if (cause === 'undone') result += '（没办成）';
+            if (cause === 'expired') result += '（过期没办）';
+            if (cause === 'refused') {
+                byId ??= new Map(s.visible.map(row => [row.id, row]));
+                roster ??= activeRoster([...new Map([...(s.roster ?? []), ...memberList(store, chatKey)].map(m => [m.avatar, m])).values()]);
+                result += partsText(refusalParts(r, byId, roster)) || `（${evidence.holder_name ?? ''}推掉了）`;
+            }
+            const line = `· [约${r.id}] ${who}：${r.text}（约在：${p.when || '没说'}）→ ${result}（${relativeDay(age, s.ts)}）${end && cause !== 'expired' ? `：${end.text}` : ''}${end ? attendance(p, end) : ''}`;
+            done.push({ resultDay, pos: pos ?? r.pos, line });
             continue;
         }
-        const stage = stageOf(p, { today: s.today, part: tl.part, timeScale: s.ts });
         const word = stage === 'later' ? `${s.ts.span(p.due.day - s.today)}后${p.due.part ? `的${p.due.part}` : ''}` : STAGE_WORDS[stage](s.ts);
-        let text = r.text;
-        if (r.refused_by?.length) {
-            byId ??= new Map(s.visible.map(row => [row.id, row]));
-            roster ??= activeRoster([...new Map([...(s.roster ?? []), ...memberList(store, chatKey)].map(m => [m.avatar, m])).values()]);
-            text += partsText(refusalParts(r, byId, roster));
-        }
-        open.push(`· [约${r.id}] ${who}：${retime(text, p.saidDay, s.today, s.ts)}（约在：${p.when || '没说'}，${relativeDay(s.today - p.saidDay, s.ts)}说的；${p.kind}；眼下：${word}）`);
+        open.push(`· [约${r.id}] ${who}：${retime(r.text, p.saidDay, s.today, s.ts)}（约在：${p.when || '没说'}，${relativeDay(s.today - p.saidDay, s.ts)}说的；${p.kind}；眼下：${word}）`);
     }
-    return [...open, ...done.slice(-8)];
+    return [...open, ...done.sort((a, b) => a.resultDay - b.resultDay || a.pos - b.pos).slice(-8).map(row => row.line)];
 }
 
 // 开口的人这一轮的约定（composeSlot 先算一次）：shownIds＝"今天说好的"那一块会给他的，"惦记着"里就不重复。
@@ -3171,7 +3184,7 @@ function promisesFor(store, records, { chatKey, speaker, speakerName, present = 
     const now = promisesNow(store, records, chatKey, { visible, messages, dayOf, today: dayOf(lastPos + 0.5), present, rosterNames: (store.getCast?.(SK) ?? []).map(e => e.name),
         rel: rawRel ? normalizeRelations(rawRel) : null, setup: store.setupOf?.(SK)?.data ?? null });
     const seenTimeline = timelineFor(store, records, chatKey, messages, { seen: true });
-    const seenStages = now.allStages.map(({ p, stage }) => ({ p, stage: p.kind === '有条件' ? stage : stageOf(p, { today: seenTimeline.today, part: seenTimeline.part, timeScale: seenTimeline.scale }) }))
+    const seenStages = now.allStages.map(({ p, stage }) => ({ p, stage: p.kind === '有条件' ? stage : timingStageOf(p, { today: seenTimeline.today, part: seenTimeline.part, timeScale: seenTimeline.scale }) }))
         .filter(({ p, stage }) => !(now.once(p)(stage) && toldHere(now.told, p.id, stage, messages)));
     const name = speakerName || speaker;
     return { ...now, seenStages, shownIds: new Set(seenStages.filter(({ p, stage }) => !['later', 'open', 'cond'].includes(stage) && partyOf(p, name, now.same)).map(({ p }) => p.id)) };
@@ -3201,7 +3214,7 @@ export const givenHere = (given, messages, lastPos, same = (a, b) => a === b, ba
 // （试玩 10/6："从早上到午后"被算成过了一夜，那一拍把当天的五件约定都记成过去了，天数改回来以后它们还关着）。
 export function settledBy(visible, { dayOf = () => 0, partAt = () => null, weekdayOf = null, timeScale = DAY } = {}) {
     const promises = new Map(visible.filter(r => r.promise).map(r => [r.id, r]));
-    const lapsedThen = r => { const pr = promises.get(r.idea_ref); const p = pr ? promiseOf(pr, { dayOf, partAt, weekdayOf, timeScale }) : null; return !p || ['lapse', 'overdue'].includes(stageOf(p, { today: dayOf(r.pos + 0.5), part: partAt(r.pos), timeScale })); };   // 差一天也认（同样的话前后出现过，记在前一处）
+    const lapsedThen = r => { const pr = promises.get(r.idea_ref); const p = pr ? promiseOf(pr, { dayOf, partAt, weekdayOf, timeScale }) : null; return !p || ['lapse', 'overdue'].includes(timingStageOf(p, { today: dayOf(r.pos + 0.5), part: partAt(r.pos), timeScale })); };   // 差一天也认（同样的话前后出现过，记在前一处）
     const out = new Map();
     for (const r of visible) if (r.type === '了结' && r.idea_ref != null && !(out.get(r.idea_ref)?.pos <= r.pos) && (r.outcome !== LAPSED || lapsedThen(r))) out.set(r.idea_ref, r);
     return out;
@@ -3221,7 +3234,7 @@ export function promisesNow(store, records, chatKey, { visible, messages, dayOf,
     try { told = JSON.parse(store.getMeta?.(`promise_told:${chatKey}`) ?? '{}'); } catch {}
     const allStages = visible.filter(r => r.promise && !closed.has(r.id))
         .map(r => promiseOf(r, { dayOf, partAt: pos => rows.get(pos) ?? null, weekdayOf, timeScale: tl.scale })).filter(Boolean)
-        .map(p => ({ p, stage: stageOf(p, { today, part: tl.part, balance, timeScale: tl.scale }) }));
+        .map(p => ({ p, stage: timingStageOf(p, { today, part: tl.part, balance, timeScale: tl.scale }) }));
     const stages = allStages.filter(({ p, stage }) => !(ONCE(p)(stage) && toldHere(told, p.id, stage, messages, (pos, day) => store.basisLive?.(chatKey, pos, day) !== false)));
     // 约定里说到的人（别名也认）：后台排的事是不是由他牵头
     const { names } = nameFinder(rel, rosterNames);

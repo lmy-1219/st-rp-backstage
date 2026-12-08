@@ -32,7 +32,7 @@ import { sameText, messageIn } from '../extension/source-valid.mjs';
 export const PLAN_TASTE = [
     '【怎么排才好看】\n一、基调是和玩家的约定。这一局的基调和类别是玩家选的，玩家选了什么就给什么，别把一局排成一种颜色。怎么编排最好看，你吃过那么多好故事，比规则更懂：节奏、起伏、伏笔、收束，照这一局最合适的样子来，不用套固定的模子。想得到更好看的走法，就走更好看的。',
     '二、要戏，不要平安。转折、代价、意外、真正的险都可以排，坏结果也排，不替〔玩家〕先备好退路。意外要有来路——前面露过一角、某人的性子使然、局势里本来就有的动静——让人回头一想说得通，也写清它是为了什么。守的是前后一致、说得通，不是不出事。',
-    '三、节奏自己把握。紧的地方紧，重戏之后给一口气，别三条线同一格一起找上门；宁可少而厚，不要多而薄，别像赶场。铺下的事一两个拍子内见分晓：受的气能还回去，出的力有回报，憋出来的话有说出口的那天；悬念可以留，憋屈别过夜。一个麻烦有头有尾，原地踏步的收掉。日子要有聚焦：看病、吃药、复查、排队、赶路、办手续、修东西这类过程，写一回就收，或者直接当成已经办好，不排后续，不让人反复问进度。',
+    '三、节奏自己把握。紧的地方紧，重戏之后给一口气，别三条线同一格一起找上门；宁可少而厚，不要多而薄，别像赶场。悬着可以，原地踏步不行，一条线可以跨节点，每次露面都得往前走一步，局面有升级、有反转，或又多一个人知道。主角单方面受罪的不过夜。一个麻烦有头有尾，原地踏步的收掉。日子要有聚焦：看病、吃药、复查、排队、赶路、办手续、修东西这类过程，写一回就收，或者直接当成已经办好，不排后续，不让人反复问进度。',
     '四、落难是转折，不是禁令。受伤、生病、被困、缺钱、被追、一时没了本事，本身就是剧情点：它改变局面，让某些人欠了谁、得罪了谁、多了非办不可的理由，结束时〔玩家〕多得了点什么（一样本事、一个人情、一条门路）。不长过一个节点。要防的是之后的琐碎：不排治疗、换药、复查、叮嘱、问进度，别让人拦着〔玩家〕不让出门、不让管事、反复提醒、说〔玩家〕弱。〔玩家〕的身体归〔玩家〕自己写，别替〔玩家〕加码。苦头也可以落在别人身上：他们受伤、犯难、闯祸、示弱、使点小心思，由〔玩家〕去救、去帮、去心软、去拆穿。',
     '五、〔玩家〕是主角。事因〔玩家〕而变，让〔玩家〕赢、让〔玩家〕选；也敢让〔玩家〕碰真的险，结局不预先写好，有的难处超出〔玩家〕眼下够得着的，逼〔玩家〕换办法、找人、付代价。别让〔玩家〕一直挨打、一直行动不便、一直被人照顾。',
     "六、人是活的。各人有自己想要的，也会为此主动办事；动机从性格、处境和经历里长出来，写清谁在乎什么、缘由是什么。多数人的生活和心愿在自己与彼此之间，不都围着〔玩家〕转。自己人与对头各有来由，关系亲近也可以有分歧；事件给行动的机会，临场表现留给前台。",
@@ -131,7 +131,7 @@ export const EVENT_FIELDS = [
     '照牵头的人的性子排：他真不在乎的事（按名册里他的做派、聊天习惯），别写成他的难题——写成世界怎么对他，他怎么接由前台；他在乎的事，他会自己出手（找人、去办、开口、准备），写成他自己的事；',
     '写到开局单、世界书、账里已经有的事，时间、数目、谁、什么东西照原文写，别换说法、别改数（"将近半年里陆续……"别写成"半年前……"）：你写的会一字不差递给前台，换一个说法前台就跟着换，再被记成新的事实。',
     '知情——牵头的人凭自己的经历、收到的话和眼前所见，能知道哪一截，连着来路写。到了现场才会知道的，留到现场；来由——幕后为什么会有这件事，写给后续规划保持一致，不当作人物已经知道；母题——几个字，这件事是哪一类。',
-    '新编的大设定（某人的来历、某样东西的秘密）只在整份规划的“下次带上”里当提议；短拍不新编大设定，沿用材料里已确立的设定。别把提议直接写进来由和知情。',
+    '新编的隐情可以写进这一份的来由，先在同一份的「心里压着的事」或认知错位线里写清谁知道哪一版、什么在维持、什么会捅破，来由里沿用登记的人名和那件事的原话。账上已经发生的事照旧，不能抵触；没登记的隐情和其他新编的大设定只在整份规划的“下次带上”里当提议；短拍不新编大设定，沿用材料里已确立的设定。别把提议直接写进来由和知情。',
     '事情拿出来以后不会就这么完了：它会挂在知道的人心里，直到正文里有了着落（解决了、弄清了、放下了），或者过了一阵没人追，照"收尾"那句落地；有人问起、去查，就顺着来由往下。所以露面、应答只写这一拍，别替它收尾——它最多走到哪写在"收尾"里。',
     '一件事写一个拍子：露面、应答里别替场面收尾——谁什么时候走、一场戏什么时候散，看玩家和场面；别把离开、道别、"聊到后面"写进去。',
     '【说好的事】是角色和玩家自己定下的：排事以它们为骨架——到了那天会遇上什么、办的时候会撞见谁，排成跟着它的事（"跟着约定"写它的编号）；别排会把它挤掉的事。办不办、怎么办由前台和玩家；',
@@ -1280,8 +1280,38 @@ export function purposeOf(v) {
 // 知情、来由里"某人不知道……"那半句删掉（章程 H5：不知道的事一写出来，就把它交给了前台）：从那半句起头删到句号、分号、换行；
 // 前面剩下的逗号去掉，连着的句末留最后一个。整格只剩这类句子就成了空的
 const UNKNOWN_CLAUSE = /(?<=^|[，,。；;！!？?\n])[^，,。；;！!？?\n]*?(?:不知道|不知情|不晓得|蒙在鼓里)[^。；;\n]*/g;
-export const stripUnknown = text => String(text ?? '').replace(UNKNOWN_CLAUSE, '')
+export const stripUnknown = (text, registered = null) => String(text ?? '').replace(UNKNOWN_CLAUSE,
+    clause => registered ? clause.split(/[，,]/).filter(registered).join('，') : '')
     .replace(/[，,]+(?=[。；;\n]|$)/g, '').replace(/[。；;]+(?=[。；;])/g, '').replace(/^[，,。；;\s]+/, '').trim();
+
+const unknownClaim = /^(\S+?)(?:还|仍|并|却|也)?(?:不知道|不知情|不晓得|蒙在鼓里)[：:\s]*(.*)$/;
+const factText = text => text.trim().replace(/[。！!]$/, '').trim();
+
+// 只对来由放行。对不上具体的人和整件事，照旧删；同一个词或一截相似的文字都不算登记。
+function registeredOrigin(held, lines, samePerson, nonPlayer) {
+    const claims = held.filter(r => r.处置 !== '直说' && r.对谁 && nonPlayer(r.谁))
+        .map(r => ({ who: r.对谁, fact: factText(r.事) }));
+    for (const line of lines) {
+        const parts = line.走向.split(/[，,。；;\n]/).map(s => s.trim()).filter(Boolean);
+        const versions = parts.filter(s => !unknownClaim.test(s)).map(s => s.match(/^(\S+?)(?:已经|早就|才)?知道[：:\s]*(.+)$/))
+            .filter(m => m && nonPlayer(m[1]));
+        for (const part of parts) {
+            const unknown = part.match(unknownClaim);
+            if (!unknown) continue;
+            const [, who, text] = unknown;
+            const fact = factText(text);
+            if (versions.some(([, holder, version]) => !samePerson(holder, who) && factText(version) === fact)) claims.push({ who, fact });
+        }
+    }
+    if (!claims.length) return null;
+    return clause => {
+        const unknown = clause.trim().match(unknownClaim);
+        if (!unknown) return false;
+        const [, who, text] = unknown;
+        const fact = factText(text);
+        return fact.length >= 4 && claims.some(c => c.fact === fact && samePerson(c.who, who));
+    };
+}
 // 应答超过 120 字（章程 H5：提示词要至多 60 字，有的写到两倍）：截到 120 字以内最后一个句末；一个句末都没有就硬截
 export const RESPOND_MAX = 120;
 export function clipRespond(text) {
@@ -1460,6 +1490,20 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
         .slice(0, 12);
     const allowed = [...names, ...faces.map(f => f.name)];
     const events = Array.isArray(raw['事件']) ? raw['事件'] : Array.isArray(raw['菜单']) ? raw['菜单'] : [];
+    const n = raw['节点'] && typeof raw['节点'] === 'object' ? raw['节点'] : null;
+    const lines = (Array.isArray(raw['线']) ? raw['线'] : []).map(l => ({ 名: str(l?.['名'], 30), 走向: str(l?.['走向'], 400), ...(str(l?.['收在'], 200) ? { 收在: str(l['收在'], 200) } : {}) })).filter(l => l.名).slice(0, 12);
+    // 心事的处置是候选，只存在这份规划里；「不说时外显」仍然不收。
+    const held = (Array.isArray(raw['心里压着的事']) ? raw['心里压着的事'] : []).map(r => {
+        const { 不说时外显, ...hold } = holdOf(r, 160) ?? {};
+        return { 谁: str(r?.['谁'], 40), 事: atStop(str(r?.['事'], 600), 200), 对谁: str(r?.['对谁'], 40), ...hold, 为什么: str(r?.['为什么'], 300), ...(sourceIds?.minds?.has(r?.沿用) ? { 编号: r.沿用 } : {}) };
+    }).filter(r => r.谁 && r.事 && r.处置 && !player.includes(r.谁)).slice(0, 6);
+    const registeredPerson = name => resolvePerson(name) ?? (allowed.includes(name) || player.includes(name) ? name : null);
+    const samePerson = (a, b) => {
+        const person = registeredPerson(a);
+        return person != null && person === registeredPerson(b);
+    };
+    const nonPlayer = who => registeredPerson(who) != null && !player.some(p => samePerson(p, who));
+    const keepOrigin = (n || raw['局面']) && mode !== 'beat' ? registeredOrigin(held, lines, samePerson, nonPlayer) : null;
     const basisOf = (rawBasis, goer, title) => {
         if (rawBasis == null) return null;
         const keys = rawBasis && typeof rawBasis === 'object' && !Array.isArray(rawBasis) ? Object.keys(rawBasis) : [];
@@ -1548,7 +1592,7 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
         // 写进各格的"骰子"说明删掉（实测会写"一骰子长出来的——""（骰子：……）"，这一格前台看得见）
         const clean = v => str(v).replace(/[（(][^（()）]*骰子[^（()）]*[)）]/g, '').replace(/[一这]?骰子长出来的[——：:，,s]*/g, '').trim();
         const item = { who: str(m['谁'], 40), title: str(m['题'], 30), surface: clean(m['露面']), respond: clipRespond(clean(m['应答'])), sink: clean(m['沉底']), ...(cause ? { cause } : {}),
-            afterDays: Math.max(0, Math.min(afterCap, Math.round(Number(m['第几天后']) || 0))), fit: str(m['用在'], 120), weight: str(m['分量'], 40), know: stripUnknown(str(m['知情'], 300)), origin: stripUnknown(clean(m['来由']).slice(0, 300)),
+            afterDays: Math.max(0, Math.min(afterCap, Math.round(Number(m['第几天后']) || 0))), fit: str(m['用在'], 120), weight: str(m['分量'], 40), know: stripUnknown(str(m['知情'], 300)), origin: stripUnknown(clean(m['来由']).slice(0, 300), keepOrigin),
             line: str(m['线'], 30), after: str(m['在哪件之后'], 30), motif: str(m['母题'], 12),
             promiseRef: Number(String(m['跟着约定'] ?? '').replace(/^\D+/, '')) || null,
             offscreen: !near && (m['镜头外'] === true || m['进场'] === '镜头外' || OFFSCREEN_FIT.test(str(m['用在'], 120))),
@@ -1599,20 +1643,18 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
         if (guessed) dropped.push({ item, kept: true, reason: `「${item.title}」用意按字面归的：写的是“${guessed.slice(0, 20)}”，记成氛围` });
         items.push(item);
     }
-    const n = raw['节点'] && typeof raw['节点'] === 'object' ? raw['节点'] : null;
     // 焦点（这一段的戏眼）、线的收在（到什么时候、落成什么样）：章程 K1；写了才有这一格（老规划读出来和以前一样）
     const focus = str(n?.['焦点'], 200);
     const node = n || raw['局面'] ? {
         局面: str(raw['局面'], 2000), 目标: str(n?.['目标'], 300), 算成: str(n?.['算成'], 300), 落空: str(n?.['落空'], 300), 跨度: str(n?.['跨度'], 60),
         ...(focus ? { 焦点: focus } : {}),
-        线: (Array.isArray(raw['线']) ? raw['线'] : []).map(l => ({ 名: str(l?.['名'], 30), 走向: str(l?.['走向'], 400), ...(str(l?.['收在'], 200) ? { 收在: str(l['收在'], 200) } : {}) })).filter(l => l.名).slice(0, 12),
+        线: lines,
         往后: list(raw['往后'], 6, 300),
         // 现在：至多 REL_MAX 字，超了截在最后一个句读上（用户 10/14：160 字一刀切在"人却跟着去，离"，后半句的界线、走到哪一步全没了）
         关系: (Array.isArray(raw['关系现状']) ? raw['关系现状'] : []).map(r => ({ 谁: str(r?.['谁'], 40), 对谁: str(r?.['对谁'], 40), 现在: atStop(str(r?.['现在'], 2000), REL_MAX), ...(str(r?.['界线'], 2000) ? { 界线: atStop(str(r['界线'], 2000), REL_MAX) } : {}) })).filter(r => r.谁 && r.对谁 && r.现在 && !player.includes(r.谁)).slice(0, 24),
         // 这一段留下的（方案"场记的分量与连续性"第 4 步）：上一份到现在真走出的那一步，带分量；接进"这一路"，不随下一份换掉
         留下: (Array.isArray(raw['这一段留下的']) ? raw['这一段留下的'] : []).map(r => ({ 谁: str(r?.['谁'], 40), 对谁: str(r?.['对谁'], 40), 留下的: atStop(str(r?.['留下的'], 600), LEFT_MAX), 分量: [1, 2, 3].includes(Number(r?.['分量'])) ? Number(r['分量']) : 2 })).filter(r => r.谁 && r.对谁 && r.留下的 && !player.includes(r.谁)).slice(0, 16),
-        // 心里压着的事（held.mjs，用户 10/16）：处置是候选，不是事实——只存在这份规划里，不进记账；为什么也给本人场记
-        心事: (Array.isArray(raw['心里压着的事']) ? raw['心里压着的事'] : []).map(r => { const { 不说时外显, ...hold } = holdOf(r, 160) ?? {}; return { 谁: str(r?.['谁'], 40), 事: atStop(str(r?.['事'], 600), 200), 对谁: str(r?.['对谁'], 40), ...hold, 为什么: str(r?.['为什么'], 300), ...(sourceIds?.minds?.has(r?.沿用) ? { 编号: r.沿用 } : {}) }; }).filter(r => r.谁 && r.事 && r.处置 && !player.includes(r.谁)).slice(0, 6),
+        心事: held,
         ...(contract ? { 假设: (Array.isArray(raw.假设) ? raw.假设 : []).filter(x => objectOf(x) && nonemptyText(x.内容) && nonemptyText(x.依据)).map(x => ({ 内容: x.内容.trim(), 依据: x.依据.trim() })) } : {}),
     } : null;
     for (const item of items.slice(maxEvents)) dropped.push({ item, reason: `超过 ${maxEvents} 件` });

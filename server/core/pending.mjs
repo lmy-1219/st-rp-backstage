@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { assertKnockReader } from './store.mjs';
 import { validAwayPlan } from './arrival.mjs';
-import { promiseOf, stageOf, settledTwins, settledByDoing, relatedTo, sameOccasion, LAPSED } from './promises.mjs';
+import { promiseOf, promiseProgress, settledTwins, settledByDoing, relatedTo, sameOccasion } from './promises.mjs';
 import { expiredTodo, timedOut, askedOther, answeredTodo } from './recall.mjs';
 import { knowsByName } from './records.mjs';
 import { buildLedger, samePerson, sameParty, namedParties } from './money.mjs';
@@ -53,31 +53,45 @@ function promiseItems(records, timeline, same) {
     const weekdayOf = timeline?.weekdayOf ?? null;
     const timeScale = scaleOf(timeline?.scale);
     const settled = settledBy(records, { dayOf, partAt: part, weekdayOf, timeScale });
-    const closed = new Map([...settled].map(([id, r]) => [id, r]));
     const twinIds = new Map();
     const twins = settledTwins(visible, new Map([...settled].map(([id, r]) => [id, r.pos])), twinIds);
     // 办了没人记了结的（用户 10/8）：办的人名下有一条说的是同一件的"做"
-    const doing = settledByDoing(visible.filter(r => !closed.has(r.id) && !twins.has(r.id)), records, { dayOf, same });
-    const out = [];
+    const doing = settledByDoing(visible.filter(r => !settled.has(r.id) && !twins.has(r.id)), records, { dayOf, same });
+    const open = [], done = [];
     for (const r of visible) {
         const p = promiseOf(r, { dayOf, partAt: part, weekdayOf, timeScale });
         if (!p) continue;
-        const s = stageOf(p, { today: num(timeline?.today) ?? dayOf(records.at(-1)?.pos ?? r.pos), part: timeline?.part ?? part(records.at(-1)?.pos ?? r.pos), timeScale });
-        const stageStatus = { later: '排着', open: '排着', cond: '排着', eve: '排着', today: '到了', met: '到了', late: '过了时候', overdue: '过了时候', lapse: '过去了' }[s] ?? '排着';
         const today = num(timeline?.today) ?? dayOf(records.at(-1)?.pos ?? r.pos);
         const nowPart = timeline?.part ?? part(records.at(-1)?.pos ?? r.pos);
-        const parts = timeScale.parts;
-        const dayPart = p.due?.part && (s === 'today' || s === 'late');
-        const comparable = p.due?.part && parts.includes(p.due.part) && parts.includes(nowPart);
-        const waitingPart = dayPart && (!comparable || parts.indexOf(nowPart) < parts.indexOf(p.due.part));
-        let status = waitingPart ? '排着' : stageStatus, statusAt = s === 'lapse' ? (records.at(-1)?.pos ?? r.pos) : null, why = s === 'lapse' ? `按${timeScale.ordinal(today)}算的` : '';
-        const close = closed.get(r.id);
-        if (close) { status = close.outcome === '改了' ? '改了' : close.outcome === '没办成' ? '黄了' : close.outcome === '不做了' ? '黄了' : close.outcome === LAPSED ? '过去了' : '办了'; statusAt = close.pos; why = `${close.outcome ?? '办了'}（#${close.pos}）`; }
-        else if (twins.has(r.id)) { status = '办了'; why = '跟着同一件事了结'; }
-        else if (doing.has(r.id)) { status = '办了'; statusAt = doing.get(r.id).pos; why = `办了（#${doing.get(r.id).pos} 记着办的）`; }
-        out.push(base({ id: `promise:${r.id}`, kind: '约定', text: r.text, who: p.doers, with: p.with, owner: p.doers[0] ?? r.holder_name ?? r.holder, when: p.due, since: r.pos, source: { type: r.type, id: r.id }, status, statusAt, why, settledBy: close?.id ?? settled.get(twinIds.get(r.id))?.id ?? doing.get(r.id)?.id }));
+        const close = settled.get(r.id);
+        const progress = promiseProgress(p, { today, part: nowPart, timeScale }, close);
+        const { stage, cause, evidence, outcome } = progress;
+        const inferred = !close && cause !== 'refused' ? settled.get(twinIds.get(r.id)) ?? doing.get(r.id) : null;
+        let statusAt = evidence?.pos ?? close?.pos ?? null, why = '', status;
+        if (inferred) {
+            status = '办了';
+            if (twins.has(r.id)) why = '跟着同一件事了结';
+            else { statusAt = inferred.pos; why = `办了（#${inferred.pos} 记着办的）`; }
+        } else if (stage === 'report') {
+            status = { done: '办了', undone: '黄了', refused: '黄了', expired: '过去了' }[cause];
+            if (cause === 'refused') why = `${outcome}（${evidence.holder_name ?? ''}推掉了，#${evidence.pos}）`;
+            else if (cause === 'expired') {
+                statusAt ??= timeline?.rows?.find(row => row.day >= progress.day)?.pos ?? records.at(-1)?.pos ?? r.pos;
+                why = `${outcome}（过期没办，${evidence ? `#${evidence.pos}` : `按${timeScale.ordinal(progress.day)}算的`}）`;
+            } else why = `${outcome}（${evidence.outcome}，#${evidence.pos}）`;
+        } else if (close) {
+            status = close.outcome === '改了' ? '改了' : close.outcome === '不做了' ? '黄了' : '办了';
+            why = `${close.outcome ?? '办了'}（#${close.pos}）`;
+        } else {
+            const parts = timeScale.parts, duePart = p.due?.part;
+            const waitingPart = duePart && (stage === 'today' || stage === 'late')
+                && (!parts.includes(duePart) || !parts.includes(nowPart) || parts.indexOf(nowPart) < parts.indexOf(duePart));
+            status = waitingPart ? '排着' : { today: '到了', met: '到了', late: '过了时候', overdue: '过了时候' }[stage] ?? '排着';
+        }
+        const list = stage === 'report' || close || inferred ? done : open;
+        list.push(base({ id: `promise:${r.id}`, kind: '约定', text: r.text, who: p.doers, with: p.with, owner: p.doers[0] ?? r.holder_name ?? r.holder, when: p.due, since: r.pos, source: { type: r.type, id: r.id }, status, statusAt, why, settledBy: evidence?.id ?? close?.id ?? inferred?.id }));
     }
-    return out;
+    return [...open, ...done.sort((a, b) => (b.statusAt ?? b.since) - (a.statusAt ?? a.since))];
 }
 
 function todoItems(records, messages, board, timeline, userName, same, boardAt = null, rosterNames = []) {
@@ -237,7 +251,7 @@ function contactOwnerCardFirstThenRoster(cast, key, same) {
 }
 
 // 给前台的事账读口：所有输入从同一窗口的只读状态取，失败时由调用方退回旧逻辑。
-export function pendingFor(store, records, chatKey, { anchor = null, present = [], recentUser = '', timeline = null } = {}) {
+export function pendingFor(store, records, chatKey, { anchor = null, present = [], recentUser = '', timeline = null, knowsRefusal = null } = {}) {
     const chat = store.requireChat(chatKey);
     const all = store.currentMessages(chatKey);
     const menu = store.menuOf(chatKey);
@@ -245,7 +259,14 @@ export function pendingFor(store, records, chatKey, { anchor = null, present = [
         const m = /^(\d+):(.+)$/.exec(String(anchor));
         return m && messageIn(all, { pos: Number(m[1]) - 1, fp: m[2] }) ? all.slice(0, Number(m[1])) : all;
     })() : all;
-    const visible = records.visible(chatKey, { through: anchor ? messages.at(-1)?.pos ?? -1 : null });
+    let visible = records.visible(chatKey, { through: anchor ? messages.at(-1)?.pos ?? -1 : null });
+    if (knowsRefusal) {
+        const byId = new Map(visible.map(r => [r.id, r]));
+        visible = visible.map(r => {
+            if (!r.promise || !r.refused_by?.length) return r;
+            return { ...r, refused_by: r.refused_by.filter(link => byId.has(link.id) && knowsRefusal(byId.get(link.id))) };
+        });
+    }
     const meta = {
         // 记下的去向，加上开局单里开场不在场的人（opening.mjs）
         away: JSON.stringify(awayPlansOf(store, chatKey, { messages: all })),
@@ -260,7 +281,7 @@ export function pendingFor(store, records, chatKey, { anchor = null, present = [
     // 版本里带上口袋各件的状态（进口袋、用上了是菜单日志变的，条数不变）
     const seqHash = createHash('sha1').update(messages.map(m => `${m.pos}:${m.fp}:${m.boardMark ?? ''}`).join('|')).digest('hex').slice(0, 16);
     const rowsHash = createHash('sha1').update((timeline?.rows ?? []).map(r => `${r.pos}:${r.day}:${r.part ?? ''}`).join('|')).digest('hex').slice(0, 16);
-    const key = JSON.stringify({ chatKey, seqHash, time: [timeline?.timeView ?? 'firm', timeline?.today, timeline?.part, rowsHash], records: visible.map(r => `${r.id}:${r.closed_by?.id ?? ''}:${r.answered_by?.id ?? ''}:${r.superseded_by?.id ?? ''}`).join(','), menu: menu.map(m => `${m.id}:${m.status}:${m.held_by ?? ''}`).join(','), meta, anchor, present });
+    const key = JSON.stringify({ chatKey, seqHash, time: [timeline?.timeView ?? 'firm', timeline?.today, timeline?.part, rowsHash], records: visible.map(r => `${r.id}:${r.closed_by?.id ?? ''}:${r.answered_by?.id ?? ''}:${r.superseded_by?.id ?? ''}:${r.promise ? r.refused_by?.map(link => link.id).join('/') ?? '' : ''}`).join(','), menu: menu.map(m => `${m.id}:${m.status}:${m.held_by ?? ''}`).join(','), meta, anchor, present });
     if (pendingCache.has(key)) {
         const value = pendingCache.get(key); pendingCache.delete(key); pendingCache.set(key, value); return value;
     }

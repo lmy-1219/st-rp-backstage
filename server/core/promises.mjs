@@ -105,12 +105,12 @@ export function promiseOf(r, { dayOf = () => 0, partAt = () => null, weekdayOf =
     return { id: r.id, r, kind: p.kind, when: p.when ?? '', doers, with: with_, saidDay, saidPart: partAt(r.pos), due, cond: p.kind === '有条件' ? condOf(p.when) : null };
 }
 
-// 此刻这件约定走到哪一步：
+// 只按时间和条件看约定走到哪一步，场记沿用这些阶段给原有的提醒。
 //   later 还早；eve 就是明天（今天傍晚以后提一句）；open 一段时间里哪天都行（"下周""过几天"，还没到最后一天）——不置顶，聊到了再想起；
 //   today 今天到时候、还没过；late 今天说好的时段过了；overdue 说好的日子过了；lapse 过了两个剧情日还没说法——记一笔"就这么过去了"，收起来。
 //   眼前的：说的那个时段和下一个时段里算 today，再往后 late，跨了天就收（lapse，不另说）。
 //   有条件的：cond 还没到；met 到了（钱够了）；查不了的、畅想：open。
-export function stageOf(p, { today, part = null, balance = () => null, timeScale = DAY }) {
+export function timingStageOf(p, { today, part = null, balance = () => null, timeScale = DAY }) {
     const parts = scaleOf(timeScale).parts, rank_ = x => rank(x, parts);
     if (p.kind === '有条件' && p.cond?.money) {
         const have = p.doers.map(balance).find(v => v != null);
@@ -127,6 +127,26 @@ export function stageOf(p, { today, part = null, balance = () => null, timeScale
     if (today > d.end) return today - d.end >= scaleOf(timeScale).lapse ? 'lapse' : 'overdue';
     if (today < d.end) return 'open';
     return d.part && part && rank_(part) > rank_(d.part) ? 'late' : 'today';
+}
+
+// 回报只取当前窗的约定了结、推掉链接和时钟。明确做了的了结优先于某个当事人推掉。
+export function promiseProgress(p, time, end = null) {
+    if (end?.outcome === '做了') return { stage: 'report', outcome: '兑现了', cause: 'done', evidence: end };
+    if (end?.outcome === '没办成') return { stage: 'report', outcome: '落空了', cause: 'undone', evidence: end };
+    if (end?.outcome === LAPSED) return { stage: 'report', outcome: '落空了', cause: 'expired', evidence: end };
+    const refusal = p.r?.refused_by?.reduce((latest, link) => !latest || link.pos > latest.pos ? link : latest, null);
+    if (!end && refusal) return { stage: 'report', outcome: '落空了', cause: 'refused', evidence: refusal };
+
+    const stage = timingStageOf(p, time);
+    if (!end && stage === 'lapse') {
+        const day = p.due.end + (p.due.soon ? 1 : scaleOf(time.timeScale).lapse);
+        return { stage: 'report', outcome: '落空了', cause: 'expired', day };
+    }
+    return { stage };
+}
+
+export function stageOf(p, time, end = null) {
+    return promiseProgress(p, time, end).stage;
 }
 
 // 原文里的"明天""后天"按今天改说法（昨天说的"明天"＝今天）：给前台时省得它自己换算。

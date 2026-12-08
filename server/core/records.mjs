@@ -469,12 +469,12 @@ export function openRecords(db) {
             if (answered.has(r.id)) r.answered_by = answered.get(r.id);
             if (refused.has(r.id)) r.refused_by = refused.get(r.id);
             if (superseded.has(r.id)) r.superseded_by = superseded.get(r.id);
-            // 猜的（用户 10/7：防住猜测被当成真的）：读出来就带着这是谁猜的——没人证实过的要他拿不准先问；证实了标出来；被否定的跟改掉一样不再给
+            // 猜的：标明是谁猜的、有无证实；被否定的跟改掉一样不再给。
             if (r.guess) {
                 const sources = materialSources(r), confirmed = r.closed_by?.kind === '证实';
                 if (confirmed) proofs.push({ id: r.closed_by.id, sources });
                 r[TEXT_PARTS].push({ text: confirmed ? `（${r.holder_name ?? '他'}猜的，后来证实了）`
-                    : `（这是${r.holder_name ?? '他'}猜的，没人证实过——拿不准就先问一句，别当成真的）`, sources });
+                    : `（这是${r.holder_name ?? '他'}猜的，没人证实过）`, sources });
             }
             r.text = partsText(r[TEXT_PARTS]);
         }
