@@ -1,15 +1,17 @@
-// 第七问：顺逆和松紧都从当前窗口的读口现算。
+// 第七问：顺逆、松紧和题材卡都从当前窗口的读口现算。
 import { createHash } from 'node:crypto';
 import { sameLine, units, ifSunkOf } from './planner.mjs';
 import { paceOf } from './tempo.mjs';
 import { promiseProgress } from './promises.mjs';
 import { actualMenuRecord } from './menu-evidence.mjs';
 import { promptText, registerPromptDefaults } from './prompt-slots.mjs';
+import { themeDeclaration } from './setup.mjs';
 
 export const MID_CARD = paceOf().turnCells;
 const OUTCOMES = new Map([['做了', '+'], ['没办成', '-']]);
 const STAGES = new Map([['说定', '+'], ['在办', '+'], ['了了', '+'], ['违约', '-'], ['破裂', '-']]);
 export const TURN_MOTIF = '拐弯';
+const CLOCK_MOTIF = '代价钟';
 export const PULSE_HEADING = '【走势对账】';
 const PULSE_TASTE = {
     'plan.pulse-turn': '这一份给它排一件够分量的拐弯，从这条线自己的界线、压着的事、没了结的旧账、外头盯着的人里找来路，往哪边拐由你定，别和上一次同向。',
@@ -17,6 +19,12 @@ const PULSE_TASTE = {
     'plan.pulse-tight': '这一份只排轻的，重的往后放。',
 };
 registerPromptDefaults(PULSE_TASTE);
+const THEME_TASTE = {
+    'plan.theme-stage': '「{名称}」眼下是「{档位}」，依据：{依据}。',
+    'plan.theme-arrival': '这一档会来什么：{原话}',
+    'plan.theme-cost': '「{名称}」已满：{原话} 排一件把它带到眼前的事；台下的人因此躲不躲、帮不帮，照各人性子写。已经排过的接着用。',
+};
+registerPromptDefaults(THEME_TASTE);
 
 function cellCount(base, ...seed) {
     const roll = createHash('sha256').update(JSON.stringify(seed)).digest().readUInt32BE();
@@ -42,6 +50,7 @@ export function replayCard(steps, { size = MID_CARD, overflowMax = null } = {}) 
             forward++;
             reset();
             lastTurn = step;
+            if (step.themeTurn) turns.push(step.pos);
         } else if (overflowMax != null && step.avoided && beforeAttempt.length >= attemptSize) {
             // 上一份已经满过。重掷不抹掉有落账依据的让步。
             capacity = Math.min(capacity, attemptSize);
@@ -121,7 +130,11 @@ export function pulseWindow({ plans, records, items, names = [], canonical = nam
         const found = new Set(lines.filter(Boolean));
         if (!found.size) unmatched.push(step);
         for (const line of found) {
-            if (live && line.steps.some(other => other.id === step.id && other.source === step.source)) continue;
+            const prior = live && line.steps.find(other => other.id === step.id && other.source === step.source);
+            if (prior) {
+                if (extra?.themeTurn || extra?.clockReverse) Object.assign(prior, step);
+                continue;
+            }
             line.steps.push(step);
         }
     };
@@ -199,6 +212,12 @@ export function pulseWindow({ plans, records, items, names = [], canonical = nam
             }
         }
     }
+    const themeLine = { name: '整局', steps: [] };
+    const theme = live && themeCard(live, records, itemById, canonical, (r, target, sign) => {
+        const lines = [...new Set(eventsFor(target).filter(Boolean))];
+        attach(r, sign, lines.length === 1 ? lines : [themeLine],
+            sign === '+' ? { milestone: true, themeTurn: true } : { clockReverse: true });
+    });
     const card = line => {
         if (!live) return replayCard(line.steps);
         return replayCard(line.steps, { size: sizeOf(line, live.round), overflowMax: live.pace.turnOverflow });
@@ -207,9 +226,136 @@ export function pulseWindow({ plans, records, items, names = [], canonical = nam
         lines: [
             ...events.lines.map(l => ({ kind: '事', name: l.name, aliases: l.aliases, ...card(l) })),
             ...[...pairs.values()].map(l => ({ kind: '关系', name: l.name, ...(live ? { people: l.people } : {}), ...card(l) })),
+            ...(themeLine.steps.length ? [{ kind: '整局', name: themeLine.name, ...card(themeLine) }] : []),
         ],
         unmatched,
         ...(live ? { breathing: breathingCard(live, records, refused, menuById) } : {}),
+        ...(theme ? { theme } : {}),
+    };
+}
+
+const nonblank = value => typeof value === 'string' && !!value.trim();
+const positiveCells = value => Number.isSafeInteger(value) && value > 0;
+function themeSpec(setup) {
+    const declaration = themeDeclaration(setup);
+    if (!declaration) return null;
+    let spec;
+    try { spec = JSON.parse(declaration); } catch { return null; }
+    const clock = spec?.代价钟, stages = spec?.档;
+    if (spec?.挂法 !== '整局' || spec.上档 !== '数出来的' || !nonblank(spec.名)
+        || !Array.isArray(stages) || stages.length < 2
+        || !stages.every(s => nonblank(s?.名) && (s.会来什么 === undefined || nonblank(s.会来什么)))
+        || new Set(stages.map(s => s.名.trim())).size !== stages.length
+        || !nonblank(clock?.名) || !nonblank(clock.满了会来什么)
+        || (spec.升档格数 !== undefined && !positiveCells(spec.升档格数))
+        || (clock.格数 !== undefined && !positiveCells(clock.格数))
+        || (spec.上档带代价 !== undefined && typeof spec.上档带代价 !== 'boolean')) return null;
+    return spec;
+}
+
+// 真实了结指回有效的原事；菜单的明示分量和账本的「长」均可作依据。
+function themeActions(rows, byId, items, canonical) {
+    const actions = new Map(), outcomes = new Map(), stages = new Map();
+    for (const r of rows) {
+        if (r.type === '了结' && OUTCOMES.has(r.outcome)) {
+            const root = byId.get(r.idea_ref);
+            if (!root || root.pos > r.pos || root.matter?.kind || root.type === '了结') continue;
+            const item = items.get(root.matter?.menu);
+            if (!r.lasting && !root.lasting && !['半轮', '整轮', '一整轮'].includes(item?.weight)) continue;
+            const key = item ? `菜单${item.id}` : root.id;
+            if (outcomes.get(key) === r.outcome) continue;
+            outcomes.set(key, r.outcome);
+            actions.set(r.id, { sign: OUTCOMES.get(r.outcome), target: root, key });
+        } else if (r.type === '协议' && nonblank(r.faction?.title) && r.faction?.parties?.length === 2) {
+            const { title, stage } = r.faction;
+            const parties = r.faction.parties.map(canonical).sort();
+            if (!parties.every(nonblank) || parties[0] === parties[1]) continue;
+            const key = JSON.stringify([parties, title]);
+            if (stages.get(key) === stage) continue;
+            stages.set(key, stage);
+            if (stage === '了了' || stage === '违约' || stage === '破裂')
+                actions.set(r.id, { sign: stage === '了了' ? '+' : '-', target: r, key });
+        }
+    }
+    return actions;
+}
+
+function lastingTraces(rows, byId, world, actions) {
+    const traces = new Map();
+    for (const r of rows) {
+        if (r.type !== '改变' || !['几天', '几周', '直到被改变', '永久'].includes(r.duration) || r.rep) continue;
+        const source = byId.get(r.idea_ref);
+        const menu = r.matter?.menu ?? source?.matter?.menu;
+        traces.set(r.id, menu != null ? `菜单${menu}` : actions.get(source?.id)?.key ?? source?.id ?? `楼${r.pos}`);
+    }
+    // 只数已落账的传开和托付结果。同一个来源传到几个人也只算一件。
+    for (const result of [...(world?.outcomes ?? []), ...(world?.delivered ?? [])]) {
+        const source = byId.get(result.source), evidence = byId.get(result.record_id);
+        if (source && evidence && evidence.pos >= source.pos) traces.set(evidence.id, traces.get(source.id) ?? actions.get(source.id)?.key ?? source.id);
+    }
+    return traces;
+}
+
+function themeCard(live, records, items, canonical, link) {
+    const spec = themeSpec(live.setup);
+    if (!spec) return null;
+    const rows = records.filter(r => r.pos <= live.at && !r.superseded_by && actualMenuRecord(r))
+        .sort((a, b) => a.pos - b.pos || a.id - b.id);
+    const byId = new Map(rows.map(r => [r.id, r]));
+    const actions = themeActions(rows, byId, items, canonical);
+    const traces = lastingTraces(rows, byId, live.world?.(), actions);
+    const ladder = [], clock = [], seenTraces = new Set();
+    let rank = 0, basis = [], clockRound = 0, lastBusy = null, clockResult = null;
+    const ladderSize = () => spec.升档格数 ?? cellCount(live.pace.ladderCells, live.story, '梯子', rank);
+    const clockSize = () => spec.代价钟.格数 ?? cellCount(live.pace.clockCells, live.story, CLOCK_MOTIF, clockRound);
+    const week = live.time.timeScale?.perWeek;
+    const ageClock = day => {
+        if (!week || !Number.isFinite(day) || lastBusy == null || !clock.length) return;
+        const quietWeeks = Math.floor((day - lastBusy) / week);
+        if (quietWeeks <= 0) return;
+        clock.splice(0, quietWeeks);
+        lastBusy += quietWeeks * week;
+        clockResult = null;
+        if (!clock.length) clockRound++;
+    };
+    const fillClock = (r, day) => {
+        if (clock.length < clockSize()) clock.push(r);
+        if (Number.isFinite(day)) lastBusy = Math.max(lastBusy ?? day, day);
+    };
+    const top = spec.档.length - 1;
+    for (const r of rows) {
+        const day = live.firmDayOf?.(r.pos);
+        ageClock(day);
+        const item = items.get(r.matter?.menu);
+        const filledBy = clock.length === clockSize() ? clock.at(-1) : null;
+        if (!clockResult && filledBy && r.pos > filledBy.pos && r.type === '做' && !r.matter?.kind
+            && item?.motif === CLOCK_MOTIF && item.cause?.type === 'record' && item.cause.id === filledBy.id
+            && live.clockReached?.(item, r)) {
+            clockResult = r;
+            link(r, r, '-');
+        }
+        const action = actions.get(r.id);
+        if (action?.sign === '-') ladder.splice(Math.max(0, ladder.length - 2));
+        if (action?.sign === '+' && rank < top) {
+            ladder.push(r);
+            if (ladder.length >= ladderSize()) {
+                basis = ladder.splice(0);
+                rank++;
+                link(r, action.target, '+');
+                if (spec.上档带代价) fillClock(r, day);
+            }
+        }
+        const trace = traces.get(r.id);
+        if (trace != null && !seenTraces.has(trace)) {
+            seenTraces.add(trace);
+            fillClock(r, day);
+        }
+    }
+    ageClock(live.firmToday);
+    return {
+        name: spec.名, rank, totalRanks: spec.档.length, stage: spec.档[rank], basis,
+        ladder: { size: rank === top ? 0 : ladderSize(), stamps: ladder },
+        clock: { name: spec.代价钟.名, arrival: spec.代价钟.满了会来什么, size: clockSize(), stamps: clock, result: clockResult },
     };
 }
 
@@ -271,6 +417,21 @@ export function pulseLines(pulse, options) {
     if (breathing?.filled) lines.push(breathing.tight
         ? `· 连着紧了 ${breathing.count} 个时段，${promptText('plan.pulse-tight', options)}`
         : `· 已经松了 ${breathing.count} 个时段，${promptText('plan.pulse-loose', options)}`);
+    if (pulse?.theme) lines.push(...themeLines(pulse.theme, options));
+    return lines;
+}
+
+function themeLines(theme, options) {
+    const phrase = (slot, values) => promptText(slot, options).replace(/\{([^{}]+)\}/g,
+        (raw, key) => Object.hasOwn(values, key) ? values[key] : raw);
+    const { stage, basis, ladder, clock } = theme;
+    const refs = basis.length ? basis.map(refOf).join('、') : '开局起档';
+    const lines = [`· ${phrase('plan.theme-stage', { 名称: theme.name, 档位: stage.名, 依据: refs })}`];
+    if (stage.会来什么) lines.push(`· ${phrase('plan.theme-arrival', { 原话: stage.会来什么 })}`);
+    if (!clock.result && clock.stamps.length === clock.size) {
+        const source = clock.stamps.at(-1);
+        lines.push(`· ${phrase('plan.theme-cost', { 名称: clock.name, 原话: clock.arrival })} 起因用 ${refOf(source)}，「母题」写「${CLOCK_MOTIF}」。`);
+    }
     return lines;
 }
 
@@ -278,7 +439,7 @@ export function romancePulse(line, turn) {
     return turn ? line.replace('这一段接着往下挪一步', '这一段该拐一个弯') : line;
 }
 
-export function projectPulse({ lines, breathing }, records, knows) {
+export function projectPulse({ lines, breathing, theme }, records, knows) {
     const byId = new Map(records.map(r => [r.id, r]));
     const knownRecord = r => r && knows(r) ? { id: r.id, pos: r.pos, text: r.raw_text ?? r.text } : null;
     const stampOf = stamp => {
@@ -294,6 +455,11 @@ export function projectPulse({ lines, breathing }, records, knows) {
             stamps: breathing.stamps.map(p => ({ day: p.day, part: p.part,
                 evidence: [...p.records.map(id => knownRecord(byId.get(id)) ?? { hidden: true }),
                     ...p.menu.map(id => knownRecord(records.find(r => r.matter?.menu === id && !r.matter?.kind && knows(r))) ?? { hidden: true })] })) } : null,
+        ...(theme ? { theme: {
+            name: theme.name, stage: theme.stage.名, rank: theme.rank, totalRanks: theme.totalRanks, basis: theme.basis.map(stampOf),
+            ladder: { size: theme.ladder.size, stamps: theme.ladder.stamps.map(stampOf) },
+            clock: { name: theme.clock.name, size: theme.clock.size, stamps: theme.clock.stamps.map(stampOf) },
+        } } : {}),
     };
 }
 

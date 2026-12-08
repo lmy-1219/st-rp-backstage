@@ -3321,13 +3321,21 @@ export function pulseHtml(pulse) {
     const stamp = row => row.hidden ? '<span>● 有一格 </span>'
         : `<details><summary aria-label="展开一格的记录">●</summary><div>${evidence(row)}</div></details>`;
     const empties = (size, stamped) => '○'.repeat(Math.max(0, size - stamped));
-    const cards = pulse.lines.map(line => `<section class="rpe-card"><strong>${line.kind === '关系' ? '关系线' : '事线'} · ${escapeHtml(line.name)}</strong>
+    const cards = pulse.lines.map(line => `<section class="rpe-card"><strong>${line.kind === '整局' ? '整局走势' : `${line.kind === '关系' ? '关系线' : '事线'} · ${escapeHtml(line.name)}`}</strong>
         <div class="rpe-pulse-slots">${line.stamps.map(stamp).join('')}${empties(line.size, line.stamps.length)}</div>
         <small>${line.filled ? '已满；' : ''}上一次拐弯：${line.lastTurn ? evidence(line.lastTurn) : '还没拐过'}${line.overflow ? `；溢出 ${line.overflow} 格` : ''}</small>
         ${line.yielded.length ? `<details><summary>两次绕开</summary>${line.yielded.map(row => `<div>${evidence(row)}</div>`).join('')}</details>` : ''}</section>`);
     const b = pulse.breathing;
     if (b) cards.push(`<section class="rpe-card"><strong>松紧 · ${b.tight ? '紧' : '松'}了 ${b.count} 个时段</strong>
         <div class="rpe-pulse-slots">${b.stamps.map(p => `<details><summary aria-label="展开一个时段的记录">●</summary><div>${escapeHtml(p.part)}${p.evidence.map(row => `<div>${evidence(row)}</div>`).join('')}</div></details>`).join('')}${empties(b.size, b.stamps.length)}</div></section>`);
+    const theme = pulse.theme;
+    if (theme) cards.push(`<section class="rpe-card">
+        <strong>${escapeHtml(theme.name)} · ${escapeHtml(theme.stage)}（第 ${theme.rank + 1} 档，共 ${theme.totalRanks} 档）</strong>
+        ${theme.basis.length ? `<small>上档依据</small><div class="rpe-pulse-slots">${theme.basis.map(stamp).join('')}</div>` : ''}
+        ${theme.ladder.size ? `<small>升档 ${theme.ladder.stamps.length}／${theme.ladder.size} 格</small>
+        <div class="rpe-pulse-slots">${theme.ladder.stamps.map(stamp).join('')}</div>` : '<small>已到最高档</small>'}
+        <strong>${escapeHtml(theme.clock.name)} · ${theme.clock.stamps.length}／${theme.clock.size} 格</strong>
+        <div class="rpe-pulse-slots">${theme.clock.stamps.map(stamp).join('')}</div></section>`);
     return cards.join('');
 }
 export function panelShellHtml() {

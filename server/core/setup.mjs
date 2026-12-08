@@ -267,7 +267,7 @@ const HINT = {
 };
 const mark = x => (x.ok === false ? '⚠ ' : '');
 
-export function toText(data) {
+export function toText(data, { omitTheme = false } = {}) {
     const out = [];
     const block = (name, body) => out.push(`【${name}】${HINT[name] ? `（${HINT[name]}）` : ''}`, ...body, '');
     block('基调', [data.基调 ?? '']);
@@ -291,7 +291,7 @@ export function toText(data) {
     block('储备线', (data.储备线 ?? []).map(x => `- ${mark(x)}${[x.名, x.内容, x.可选 ? '可选' : '必用', x.条件 && `条件：${x.条件}`, x.露法 && `露法：${x.露法}`, x.门槛 && `门槛：${x.门槛}`, x.终局 && '终局专用', x.拉扯 && `拉扯：${x.拉扯}`].filter(Boolean).join(' ｜ ')}`));
     block('亲密线', intimateRows(data).map(x => `- ${mark(x)}${[x.谁.join('、'), `张力：${x.张力}`, `现在：${x.现在}`, `阶梯：${intimateListText(x.阶梯)}`, ...Object.entries(x.主动).map(([k, v]) => `主动·${k}：${v}`), `底线：${intimateListText(x.底线)}`, ...(x.可加入.length ? [`可加入：${intimateListText(x.可加入)}`] : []), `成年：${x.成年 ? '是' : '否'}`].join(' ｜ ')}`));
     block('意向', (data.意向 ?? []).map(x => `- ${mark(x)}${x.条}`));
-    block('其他', [data.其他 ?? '']);
+    block('其他', [omitTheme ? otherProse(data) : data.其他 ?? '']);
     return out.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n';
 }
 
@@ -562,6 +562,19 @@ export function crewOf(setupData, lastPlanNode, userName) {
     return user && !base.some(n => sameName(n, user, base)) ? [...base, user] : base;
 }
 
+// 「其他」里行首声明的题材卡由走势读；其余原文仍走原来的简报入口。
+const THEME_DECLARATION = /^\s*题材卡[：:]\s*(\{.*)$/u;
+const setupLines = source => String(source ?? '').split(/\r?\n/);
+export function themeDeclaration(data) {
+    const cards = setupLines(data?.其他).map(line => line.match(THEME_DECLARATION)).filter(Boolean);
+    return cards.length === 1 ? cards[0][1] : null;
+}
+function otherProse(data) {
+    const lines = setupLines(data?.其他);
+    if (!lines.some(line => THEME_DECLARATION.test(line))) return data?.其他 ?? '';
+    return lines.filter(line => !THEME_DECLARATION.test(line)).join('\n').trimEnd();
+}
+
 // 规划简报里的一段（幕后，全给）。
 // open(储备线) → 这条这回给不给全文（规划简报按此刻的账定，见 slot.planBrief；不给就全给，老样子）。
 export function briefSection(data, { open = null, skipShut = false } = {}) {
@@ -591,7 +604,8 @@ export function briefSection(data, { open = null, skipShut = false } = {}) {
     each(open && !skipShut && data.储备线.some(x => !open(x)) ? '储备线（条件对上才用；用不用由你。只写了名字和条件的，条件看着对上了，可以先起这条线——"线"里写它的名字，下一次给你全文）：' : hidden.length ? '储备线（条件对上才用；用不用由你。另外几条只在【各条线现状】里一行）：' : '储备线（条件对上才用；用不用由你）：', shown);
     each('亲密线：', activeIntimate(data).map(x => `${x.谁.join('和')}；张力：${x.张力}；现在：${x.现在}；阶梯：${x.阶梯.join(' → ')}；${Object.entries(x.主动).map(([n, v]) => `${n}主动：${v}`).join('；')}；底线：${x.底线.join('、') || '未填写'}；可加入：${x.可加入.join('、') || '无'}；${x.可加入.length ? '写到的人都已成年' : '双方已成年'}`));
     each('长期意向（只当方向）：', data.意向.map(x => x.条));
-    if (data.其他) out.push(`其他：${data.其他}`);
+    const other = otherProse(data);
+    if (other) out.push(`其他：${other}`);
     return out;
 }
 
@@ -775,6 +789,8 @@ export function createKeysMaker({ getConfig, records = null, clientFor }) {
 
 export function createSetupMaker({ getConfig, records = null, log = () => {}, clientFor }) {
     return async function makeSetup({ source, names = [], chatKey = '-' }) {
+        const cards = setupLines(source).filter(line => THEME_DECLARATION.test(line));
+        source = otherProse({ 其他: source });
         const config = getConfig();
         const e = { ...config.extractor, ...(config.stages?.setup ?? {}) };   // 开局单那一环节（D-106）；没另选就是记账那档
         if (!e?.baseUrl || !e.apiKey || !e.model) throw Object.assign(new Error('setup_no_model'), { status: 409 });
@@ -805,6 +821,8 @@ export function createSetupMaker({ getConfig, records = null, log = () => {}, cl
         await Promise.all(Array.from({ length: Math.min(3, parts.length) }, async () => {
             while (next < parts.length) { const k = next++; results[k] = await one(parts[k], k); }
         }));
-        return { ...mergeSetups(results), costUsd: results.reduce((s, r) => s + r.costUsd, 0) };
+        const merged = mergeSetups(results);
+        if (cards.length) merged.data.其他 = [otherProse(merged.data), ...cards].filter(Boolean).join('\n');
+        return { ...merged, costUsd: results.reduce((s, r) => s + r.costUsd, 0) };
     };
 }

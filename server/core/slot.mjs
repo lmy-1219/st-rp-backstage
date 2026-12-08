@@ -2410,12 +2410,17 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
     }
 }
 
-// 收期的钟（matters.closeDue）：这一局的收期格数（tempo.close），规划写了续的那几件从那份规划挂的那条重新起算（那条删了就不算）
-function planningWorld(store, chatKey, context) {
-    if (!store.db?.prepare("select 1 from sqlite_master where name = 'situation_ticks'").get()) return [];
+function planningSituation(store, chatKey, context) {
+    if (!store.db?.prepare("select 1 from sqlite_master where name = 'situation_ticks'").get()) return null;
     const { messages, visible, dayOf, chat } = context;
-    const now = situationNow(situationReader(store.db), { proofLive: proof => store.sourceLive(chatKey, { pos: proof.pos, fp: proof.fp, timeBasis: proof }), storyId: chat.story_id, messages, visibleIds: new Set(visible.map(r => r.id)), dayOf,
+    return situationNow(situationReader(store.db), { proofLive: proof => store.sourceLive(chatKey, { pos: proof.pos, fp: proof.fp, timeBasis: proof }), storyId: chat.story_id, messages, visibleIds: new Set(visible.map(r => r.id)), dayOf,
         live: moveLiveCtx(store, chatKey, { records: visible, principal: context.userName }) });
+}
+
+function planningWorld(store, chatKey, context) {
+    const now = planningSituation(store, chatKey, context);
+    if (!now) return [];
+    const { messages, visible } = context;
     const ticks = new Map(now.ticks.map(t => [t.id, t]));
     const rows = [...now.moves.map(m => ({ kind: '动向', row: m, ids: m.why, text: `${m.who}：${m.what}${m.seen ? `；外面看得到：${m.seen}` : ''}` })),
         ...[...now.pending, ...now.delivered].map(s => ({ kind: '传播', row: s, ids: [s.source], text: `${s.target}（${s.channel}，${s.due}到）：${s.heard}` }))];
@@ -2631,8 +2636,8 @@ export function beatBrief(store, records, chatKey, input = planningInput(store, 
     const intimate = promptOptionsFor(store, chatKey).tier !== 'SFW' && active.length;
     const signals = (evaluationState(store, chatKey).pending ?? []).filter(s => !s.at || !!messageIn(context.messages, s.at));
     const view = planningView(store, records, chatKey, snapshot.through);
-    const { breathing } = pulseFor(view.store, view.records, chatKey, { context });
-    const trajectory = pulseLines({ breathing }, promptOptionsFor(store, chatKey));
+    const { breathing, theme } = pulseFor(view.store, view.records, chatKey, { context });
+    const trajectory = pulseLines({ breathing, theme }, promptOptionsFor(store, chatKey));
     return ['【正在演的这一场和刚发生的结果】', JSON.stringify({ 在哪: scene.place, 谁在场: scene.here, 现在: scene.part, 剧情日: scene.today }),
         ...(trajectory.length ? [PULSE_HEADING, ...trajectory] : []),
         ...context.messages.slice(-6).map(m => JSON.stringify({ 位置: m.pos, 指纹: m.fp, 谁: m.name, 原文: m.text })),
@@ -3669,7 +3674,8 @@ export function pulseFor(store, records, chatKey, { context = null, ready = null
     const s = context ?? storyContext(store, records, chatKey);
     const planned = ready ?? store.readyPlans?.(chatKey) ?? [];
     const plans = planned.map(plan => ({ plan, node: effectivePlanNode(store, chatKey, plan, { messages: s.messages }) })).filter(p => p.node);
-    const rel = normalizeRelations(store.relationsOf?.(setupKeyOfChat(store, s.chat)) ?? {});
+    const setupKey = setupKeyOfChat(store, s.chat);
+    const rel = normalizeRelations(store.relationsOf?.(setupKey) ?? {});
     const roster = activeRoster(s.roster);
     const names = [...new Set([...roster.map(r => r.name), ...(rel?.人 ?? []).map(r => r.名), s.userName].filter(Boolean))];
     const canonical = name => personOf(rel, name, names)?.名 ?? resolveIdentity(roster, name).person?.name ?? name;
@@ -3682,6 +3688,9 @@ export function pulseFor(store, records, chatKey, { context = null, ready = null
         .filter(r => r.pos <= s.lastPos).sort((a, b) => b.pos - a.pos).map(r => [r.id, r.pos]));
     const live = {
         pace: paceFor(store, chatKey), story: s.chat.story_id, round: planned.length, at: s.lastPos,
+        setup: store.setupOf?.(setupKey)?.data, firmDayOf: s.firm.dayOf, firmToday: s.firm.today,
+        world: () => planningSituation(store, chatKey, s),
+        clockReached: (m, r) => r.pos >= reached.get(m.id),
         planRounds: new Map(planned.map((p, i) => [p.id, { round: i, pos: p.anchor_pos }])),
         periodAt, messages: s.messages, dayOf: s.dayOf, menu: items, used,
         promises: s.visible.filter(r => r.promise).map(r => promiseOf(r, dates)).filter(Boolean),
@@ -3827,8 +3836,8 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
     const currentSetup = replaced.size ? store.setupOf?.(setupKeyOfChat(store, s.chat)) : null;
     if (replacing && currentSetup?.created_at > replacing.created_at) {
         const old = store.setupAt?.(setupKeyOfChat(store, s.chat), replacing.created_at);
-        const before = new Set((old?.data ? setupText(old.data) : '').replaceAll('\r\n', '\n').split('\n'));
-        setupChanges = setupText(currentSetup.data).replaceAll('\r\n', '\n').split('\n').filter(line => line.trim() && !before.has(line));
+        const before = new Set((old?.data ? setupText(old.data, { omitTheme: true }) : '').replaceAll('\r\n', '\n').split('\n'));
+        setupChanges = setupText(currentSetup.data, { omitTheme: true }).replaceAll('\r\n', '\n').split('\n').filter(line => line.trim() && !before.has(line));
     }
     // 这一局到现在：账本要事按剧情日排（取代原先"最近两天的改变"＋"一直有效的改变"两段——一个窗口只跨两三天时，那样切会丢掉大半前情）。
     const digest = storyDigest(s.visible, { dayOf: s.dayOf, today: s.today, when: d => relativeDay(d, s.ts) });
@@ -4049,7 +4058,7 @@ export function prepMaterial(store, records, chatKey, { library = [], through = 
     return {
         userName: s.userName ?? '玩家', cards, library, impulses,
         relations: rel ? relationsText(normalizeRelations(rel)) : '',
-        setup: setup ? setupText(setup) : '',
+        setup: setup ? setupText(setup, { omitTheme: true }) : '',
         story: [...s.visible].reverse().map(r => `· ${s.when(r)} ${r.holder_name ?? r.holder}〔${r.type}〕：${r.text}`),
         scene: s.messages.slice(-40).map(m => `[${m.name ?? m.speaker}] ${String(m.text).replace(/<#[0-9.]+#>/g, '').trim().slice(0, 800)}`),
     };

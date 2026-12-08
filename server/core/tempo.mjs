@@ -34,9 +34,9 @@ export const paceCell = v => { const p = paceName(v); return p && p !== MID ? p 
 //   close   收期（用户 10/12，N-362：口袋没有结束点、琐事没完没了）：一件事拿出来、记成"碰上的事"以后，过几格正文里没了结、玩家也没追，
 //           程序就替它收（matters.closeDue）。天尺度下慢 3、中 2、快 1 天；别的尺度按"几格没人碰沉底"那一列的比例换算，至少 1 格
 const TABLE = {
-    慢: { perUnit: [1, 1], nodeSpan: [3, 5], pocket: 2, pocketMax: 2, backoff: 1, sink: 5, slow: 10, maxEvents: 8, mix: { 氛围: 2, 意外: 1, 亲密: 1 }, stack: 1, recent: 5, close: 3, turnCells: 6, turnOverflow: 2, loosePeriods: 4, tightPeriods: 2 },
-    中: { perUnit: [2, 3], nodeSpan: [1, 3], pocket: 3, pocketMax: 5, backoff: 2, sink: 2, slow: 5, maxEvents: 12, mix: { 氛围: 1, 意外: 1, 亲密: 1 }, stack: 2, recent: 3, close: 2, turnCells: 5, turnOverflow: 2, loosePeriods: 3, tightPeriods: 2 },
-    快: { perUnit: [4, 5], nodeSpan: [1, 1], pocket: 4, pocketMax: 5, backoff: 3, sink: 1, slow: 3, maxEvents: 12, mix: { 氛围: 1, 意外: 2, 亲密: 1 }, stack: 3, recent: 2, close: 1, turnCells: 4, turnOverflow: 2, loosePeriods: 2, tightPeriods: 3 },
+    慢: { perUnit: [1, 1], nodeSpan: [3, 5], pocket: 2, pocketMax: 2, backoff: 1, sink: 5, slow: 10, maxEvents: 8, mix: { 氛围: 2, 意外: 1, 亲密: 1 }, stack: 1, recent: 5, close: 3, turnCells: 6, turnOverflow: 2, loosePeriods: 4, tightPeriods: 2, ladderCells: 4, clockCells: 4 },
+    中: { perUnit: [2, 3], nodeSpan: [1, 3], pocket: 3, pocketMax: 5, backoff: 2, sink: 2, slow: 5, maxEvents: 12, mix: { 氛围: 1, 意外: 1, 亲密: 1 }, stack: 2, recent: 3, close: 2, turnCells: 5, turnOverflow: 2, loosePeriods: 3, tightPeriods: 2, ladderCells: 3, clockCells: 4 },
+    快: { perUnit: [4, 5], nodeSpan: [1, 1], pocket: 4, pocketMax: 5, backoff: 3, sink: 1, slow: 3, maxEvents: 12, mix: { 氛围: 1, 意外: 2, 亲密: 1 }, stack: 3, recent: 2, close: 1, turnCells: 4, turnOverflow: 2, loosePeriods: 2, tightPeriods: 3, ladderCells: 3, clockCells: 3 },
 };
 // 中档两个时段，慢沉的沿用 100:40 的比例；时间主件答不出时段时才用旧条数。
 const SINK_PARTS = 2, SLOW_PARTS = 5;

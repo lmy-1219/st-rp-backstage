@@ -11,6 +11,7 @@ const descriptors = [
     ['plan.dare', '规划·敢'], ['plan.shape', '规划·怎么排才好看'], ['plan.alive', '规划·角色是活的'],
     ['plan.turn-dice', '规划·拐弯骰面'], ['plan.pulse-turn', '规划·顺逆'],
     ['plan.pulse-loose', '规划·松满'], ['plan.pulse-tight', '规划·紧满'],
+    ['plan.theme-stage', '规划·题材卡档位'], ['plan.theme-arrival', '规划·题材卡机会'], ['plan.theme-cost', '规划·题材卡代价'],
     ['plan.intimate', '规划·亲密线', adult], ['pocket.intimate', '前台·亲密口袋', adult],
     ['intimate.consent', '亲密线·固定边界', adult, false], ['extract.intro', '记账·故事导语'],
     ...['claude', 'gemini', 'deepseek', 'doubao'].map(f => [`taste.plan.${f}`, `规划·${f}`]),
