@@ -183,6 +183,9 @@ export function buildSequence(chat, fallbackAvatar = null, generating = null, ro
         }
         // w：正在用的是第几版左滑（后台据此分清"改了这一条"和"左滑换了一版"，N-271）
         const v = visibilityTag(message.extra?.rp_vis);
+        const audiences = (Array.isArray(message.extra?.rp_call_audience) ? message.extra.rp_call_audience : [])
+            .filter(a => sameText(a?.fp, f) && typeof a.avatar === 'string' && CALL_AUDIENCES.includes(a.mode));
+        if (audiences.length) b = { ...b, callAudience: audiences };
         // i：这一楼的编号（T168；重号由后台主件查重，这里原样带）
         const i = typeof message.extra?.rpeSourceId === 'string' && message.extra.rpeSourceId.trim() ? message.extra.rpeSourceId : null;
         seq.push({
@@ -384,11 +387,23 @@ export function visibilityTag(value) {
 
 export const isSelfLabel = (name, userName) => ['user','玩家','旁白','narrator'].includes(name) || name === userName;
 
-// 谁看得见（和后台 core/visibility.mjs 一个判法）：发消息、打电话来的那条（extra.rp_vis.way 消息／电话）只有本人、玩家、旁白、发给的那人看得见；
-// 上门的、没带记号的谁都看得见。viewer：要看的人的名字（旁白传 '旁白'）；userName：玩家的名字
-export function visibleTo(message, viewer, userName = null, roster = []) {
+export const CALL_AUDIENCES = ['外放', '只听这头', '私密'];
+
+export function callAudienceOf(message, context = message?.callContext) {
     const v = visibilityTag(message?.extra?.rp_vis);
-    if (v === null || v.way === '上门') return true;
+    if (!context || v === false || (v && v.way !== '电话')) return null;
+    if (message.is_user) return context.calls.find(call => call.mode === '私密') ?? null;
+    if (v?.way !== '电话') return null;
+    const sender = message.original_avatar ?? message.speaker;
+    const avatar = (sender && !sender.startsWith('name:') ? sender : null) ?? v.fromAvatar;
+    return context.calls.find(call => avatar ? call.avatar === avatar : call.name === v.from) ?? null;
+}
+
+// 电话的听法由当前楼的通话区间派生；其余私标仍按原来的收发身份判。
+export function visibleTo(message, viewer, userName = null, roster = [], context = message?.callContext) {
+    const v = visibilityTag(message?.extra?.rp_vis);
+    const call = callAudienceOf(message, context);
+    if (!call && (v === null || v.way === '上门')) return true;
     if (!viewer) return true;
     const name = typeof viewer === 'object' ? viewer.name : viewer;
     const explicit = typeof viewer === 'object' ? viewer.avatar : null;
@@ -399,16 +414,18 @@ export function visibleTo(message, viewer, userName = null, roster = []) {
         return found.length === 1 ? found[0].avatar : null;
     };
     const viewerAvatar = explicit ?? (roster.some(p => p.avatar === viewer) ? viewer : unique(name));
+    if (call && (context.room === null || context.room.includes(viewerAvatar) || !viewerAvatar && call.mode === '私密')) return call.mode === '外放';
+    if (v === null) return true;
     if (!viewerAvatar) return false;
     const sender = !message.is_user ? (message.original_avatar ?? message.speaker) : null;
     const from = (sender && !sender.startsWith('name:') ? sender : null) ?? v.fromAvatar ?? unique(v.from);
     return viewerAvatar === from || viewerAvatar === (v.toAvatar ?? unique(v.to));
 }
 // 发出去的那份聊天按开口的人筛（就地改数组：ST 拿的就是这个数组）；返回拿掉了几条
-export function filterVisible(chat, viewer, userName = null, roster = [], onUnmatched = null) {
+export function filterVisible(chat, viewer, userName = null, roster = [], onUnmatched = null, contextOf = null) {
     if (!Array.isArray(chat) || !viewer) return 0;
     let n = 0, warned = false;
-    for (let i = chat.length - 1; i >= 0; i--) if (!visibleTo(chat[i], viewer, userName, roster)) {
+    for (let i = chat.length - 1; i >= 0; i--) if (!visibleTo(chat[i], viewer, userName, roster, contextOf?.(chat[i]))) {
         const message = chat[i], v = message?.extra?.rp_vis;
         const ambiguous = name => name && roster.filter(p => p.name === name).length > 1;
         if (!warned && onUnmatched && (ambiguous(typeof viewer === 'string' ? viewer : null)

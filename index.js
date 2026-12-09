@@ -4,7 +4,7 @@
 // ③ 设置面板里的开关与状态。后台连不上时什么都不做，ST 照常。
 import { visibleTo, filterVisible, knockHtml, autoDoorHtml, guideHtml, guideStaleOn, guideClosed, freshDoorNotices, soloDoorToast, createArrivalBatcher, sealArrival, sealedHolds, unsealArrival, sortArrivals, arrivalToastLines, unmutedMembers, autoTurnEnabled, playerTyping, automodeHintDue, applyLeaveEvent, classify, openSegment, closeSegment, residentFromStart, ensureCameraPresence, repairResidentSegment, restoreSegment, runLeaveAttempt, leaveRetryView } from './sync.mjs';   // 自动进离场与调度（1c）：谁看得见、候着那一行
 import { removedMembers, speakerOf, fingerprintMessage, buildSequence, batches, keepRecentRounds, olderReplies, filterLore, planPlacement, SLOT_MACROS, CAMERA_FLAG, cameraPromptPlan, cameraBookPlan, cardNamedInGroup, isCamera, setCamera, loreHash, narratorSaysI, namedIn, doorMark, captureDoorHandoff, doorHandoffs, doorHtml, cameraJoinPoint, addedMembers, arriveOpts, personaPayload, createPersonaWatch } from './sync.mjs';
-import { observeManualLeaveCommand, visibilityTag, inUse, activeRoster } from './sync.mjs';
+import { observeManualLeaveCommand, visibilityTag, inUse, activeRoster, CALL_AUDIENCES } from './sync.mjs';
 import { cutByPresence, storyTimeAt, windowAnchors, registerBoardOverlay, registerPreparationOverlay, ledgerFrozen, cutFuture, claimBranch, unclaimedBranch, presentAt, openingSpeakers } from './presence.mjs';
 import { importLegacyPresence } from './presence-import.mjs';
 import { confirmedSync, presentAvatars, historyAnchors as pickHistoryAnchors, writeManual, verifyManual, muteAlignment, groupMuteAlignment, confirmedFloor, confirmFloorCheck, previewRows, confirmPanelModel, confirmLineHtml, writeConfirm, captureConfirm, verifyConfirm, revertConfirm } from './presence-confirm.mjs';
@@ -2220,7 +2220,7 @@ function permissionView(c, select = value => value) {
     const fallback = fallbackAvatar(c), meta = c.chatMetadata;
     const rows = c.chat.map(m => [speakerOf(m, fallback), !!m.is_user, m.name, String(m.mes ?? ''), m.send_date?.toString(),
         !!m.is_system, !!m.hidden, m.swipe_id ?? 0, m.swipes, visibilityTag(m.extra?.rp_vis), m.extra?.rp_board,
-        m.extra?.rp_day, m.extra?.rp_door, m.extra?.rpeArrival]);
+        m.extra?.rp_day, m.extra?.rp_door, m.extra?.rpeArrival, m.extra?.rp_call_audience]);
     const cast = c.chat.some(m => m.extra?.rp_door) ? (state.boardCast ?? []).map(({ avatar, name, role }) => [avatar, name, role]) : null;
     return JSON.stringify(select([rows, members(c), cast, anchorMap(c), meta?.rpeBoardApplied]), (_, v) =>
         v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v);
@@ -2418,6 +2418,7 @@ async function syncOnce(force = false, light = false) {
             if (state.pendingSyncEpoch === epoch) state.pendingSyncEpoch = null;
             // 记下后台这次认得的序列：生成前用它判断锚点那条是不是已经同步过（anchorCovered）
             state.synced = { chatKey, epoch, seq, hasAnchorProjection: result.hasAnchorProjection };
+            state.callAudience = { chat: c.chat, rows: new Map(result.callAudience ?? []), current: now => samePermission(now, candidate) };
             // 首次接入或截断后用已提交的场面对齐群静音。
             if (result.added || result.removed || result.edited || result.repaired) changed = true;
             if (claimed) { force = false; continue; }
@@ -2635,7 +2636,7 @@ async function onChatChanged() {
     clearTimeout(state.relationsTimer);
     state.relationsDraft = null;
     clearPrompts();
-    Object.assign(state, { chatKey: null, storyId: null, sysMuteTrack: false, status: null, plan: null, collapsed: null, note: '', door: { items: [], lit: null }, remote: null });
+    Object.assign(state, { chatKey: null, storyId: null, sysMuteTrack: false, status: null, plan: null, collapsed: null, note: '', door: { items: [], lit: null }, remote: null, callAudience: null });
     Object.assign(auto, { blocked:null,executionStatus:null,hideSavedStatus:false,on: null, unavailable: false, turnEnabled: null, buttons: true, jobs: new Map(), driving: new Set(), waiting: null, lastTurn: null, noRepeat: null, pending: new Map(), closed: new Set(), remote: new Map(), automodeTold: null });
     state.memberBase = memberSnapshot();
     watchMembers(undefined, true);   // 群名单沿用上一个窗；本窗有归属的手动静音在同步时恢复
@@ -2903,6 +2904,25 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
         const key = rowKey(row), matches = originals.get(key), exact = matches?.filter(m => m === row || row.extra && m.extra === row.extra);
         history.set(row, { sources: exact?.length === 1 ? exact : matches, key });
     }
+    const callReader = now => {
+        if (!settings().enabled || !state.chatKey) return () => undefined;
+        const saved = state.callAudience;
+        const exact = saved?.chat === chat && saved.current(now);
+        // 尚未收到本轮的投影时，旧外放不继续授权。未核实的私密标记先遮住之后的玩家正文。
+        const privateAt = exact ? -1 : chat.findIndex(m => {
+            const marks = m.extra?.rp_call_audience;
+            return Array.isArray(marks) && marks.some(a => a?.mode === '私密');
+        });
+        if ((!exact || !saved.rows.size) && privateAt < 0) return () => undefined;
+        const positions = new Map(chat.map((row, pos) => [row, pos]));
+        return row => {
+            const sources = history.get(row)?.sources;
+            const pos = positions.get(row) ?? origins.get(row) ?? (sources?.length === 1 ? positions.get(sources[0]) : null);
+            if (exact) return saved.rows.get(pos);
+            if (row.is_user && (pos == null || pos >= privateAt)) return { room: null, calls: [{ mode: '私密' }] };
+            return undefined;
+        };
+    };
     const windowChanged = () => epoch !== state.epoch || chatKey !== state.chatKey || loadedWindow !== state.loadedWindow || ctx().chat !== chat;
     const reader = () => ctx().characters?.[ctx().characterId];
     const readAnchors = () => { const h = typeof historyAnchors === 'function' ? historyAnchors(ctx()) : { anchors: ctx().chatMetadata?.contextIsolation?.anchors, floor: null }; return JSON.stringify(h.floor == null ? ctx().chatMetadata?.contextIsolation : [ctx().chatMetadata?.contextIsolation, h.anchors]); };
@@ -2915,7 +2935,8 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
         if (restrict && (who.avatar !== avatar || anchors !== readAnchors()))
             cutByPresence(current, (typeof historyAnchors === 'function' ? historyAnchors(now).anchors : now.chatMetadata?.contextIsolation?.anchors)?.[who?.avatar], { full: chat,
                 avatar: who?.avatar, presence: presenceOptions(now) });
-        return new Set(current.filter(m => !m.hidden && visibleTo(m, viewer, now.name1, now.characters)));
+        const contextOf = callReader(now);
+        return new Set(current.filter(m => !m.hidden && visibleTo(m, viewer, now.name1, now.characters, contextOf(m))));
     };
     const lost = ({ sources, key }, visible) => sources?.some(m => !visible.has(m) || rowKey(m) !== key);
     const recut = () => {
@@ -2941,11 +2962,14 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
             avatar: character.avatar, presence: presenceOptions(c) });
     }
     if (decision) {
-        const protectedCut = (rows, ceiling) => cutByPresence(rows, decision, { full: c.chat, protectedView: {
-            ceiling, through: through(), origins, thirdParty: !!other,
-            visible: row => visibleTo(row, character, c.name1, c.characters),
-            privateTo: row => !visibleTo(row, {}, c.name1, c.characters),
-        } });
+        const protectedCut = (rows, ceiling) => {
+            const contextOf = callReader(ctx());
+            return cutByPresence(rows, decision, { full: c.chat, protectedView: {
+                ceiling, through: through(), origins, thirdParty: !!other,
+                visible: row => visibleTo(row, character, c.name1, c.characters, contextOf(row)),
+                privateTo: row => !visibleTo(row, {}, c.name1, c.characters, contextOf(row)),
+            } });
+        };
         if (other) {
             const late = other.rpeFinal ?? new WeakMap();
             if (!other.rpeFinal) {
@@ -2983,9 +3007,8 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     recut();
     if (!character) return;
     cameraOf(c);
-    // 发消息、打电话来的那几条（extra.rp_vis）同屋别的有卡的人看不见：发出去的这份按开口的人筛（方案 自动进离场与调度，N-377）
     filterVisible(_chat, viewer, c.name1, c.characters,
-        () => globalThis.toastr?.warning('有旧私信的身份未能唯一确认，已暂时隔离。请按卡文件核对发送者或收件人。'));
+        () => globalThis.toastr?.warning('有旧私信的身份未能唯一确认，已暂时隔离。请按卡文件核对发送者或收件人。'), callReader(c));
     if (camera) {
         setCamera(character.avatar);
         isolateCameraPrompts(character);
@@ -3003,6 +3026,8 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     const visibleEnd = decision ? Math.max(-1, ..._chat.map(row => source(row)?.mes === row.mes ? origins.get(row) : -1)) : rows.length - 1;
     const before = rows[visibleEnd];
     const anchor = before ? `${visibleEnd + 1}:${fingerprintMessage(before, speakerOf(before, fallbackAvatar(c)))}` : 'start';
+    const tip = rows.at(-1);
+    const callAnchor = decision && tip && tip !== before ? `${rows.length}:${fingerprintMessage(tip, speakerOf(tip, fallbackAvatar(c)))}` : undefined;
     if (!stillHere()) return;
     if (!anchorSynced(rows, c)) await syncNow(false, true).catch(() => {});
     const tSlot = performance.now();
@@ -3027,7 +3052,7 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     // 这一次能发多长（ST 给的：上下文减回复长度）、上一次实际发了多长（N-288）：后台照这个放宽或收窄"想起的"
     const room = { tokens: Number(_contextSize) || null, ...(state.lastPrompt ?? {}) };
     // 要不到就隔一秒半再要一次（试玩 10/11：左滑正撞上导入规划，后台那一下没答上，这一条什么料都没拿到，只能照聊天记录往下写）
-    const ask = () => api('slot', { chatKey, speaker, speakerName: camera ? '旁白' : character.name, anchor, recent, recentUser, present, room, soft: softFlag(), frontModel: stPrompts?.getChatCompletionModel?.() ?? null }, 60000);
+    const ask = () => api('slot', { chatKey, speaker, speakerName: camera ? '旁白' : character.name, anchor, ...(callAnchor && { callAnchor }), recent, recentUser, present, room, soft: softFlag(), frontModel: stPrompts?.getChatCompletionModel?.() ?? null }, 60000);
     try { slot = await ask(); }
     catch (error) {
         if (stop() || error?.name === 'TimeoutError' || error.code === 'window-mismatch' || epoch !== state.epoch) return;
@@ -3035,8 +3060,8 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
         if (stop() || !stillHere()) return;
         try { slot = await ask(); } catch { if (!stop()) globalThis.toastr?.warning('这一条没拿到后台的料，角色只看聊天记录写。', 'RP：幕后', { timeOut: 6000 }); return; }
     } finally { usable = stillHere(); if (!usable) recut(); }
-    if (stop() || !slot || !usable || (decision && visibleEnd < 0)) return;
-    if (decision && other) slot = { rule: slot.rule };
+    if (stop() || !slot || !usable || (decision && visibleEnd < 0 && !slot.callGap)) return;
+    if (decision && (other || visibleEnd < 0)) slot = { rule: slot.rule, text: slot.callGap };
     // 当前预设里有条目的几块交给宏（位置由预设定）；没有的按面板设的位置放：0＝跟在主提示词后面，1＝插进聊天里、倒数第几条之前。
     // 调度排的第二个人起（noRepeat）：这一格末尾带一句，前一条已经答了的不重复、只接自己的那一截
     if (auto.noRepeat && auto.noRepeat === character.avatar && !camera) {
@@ -3244,12 +3269,47 @@ export function sceneCardHtml(board, roster = [], date = null, stale = false) {
         const live = activeRoster(roster);
         const entry = p.avatar ? live.find(e => e.avatar === p.avatar) : live.filter(e=>e.name===p.name).length===1 ? live.find(e=>e.name===p.name) : null;
         const tag = entry?.群体 ? '（一群人）' : String(entry?.avatar ?? '').startsWith('face:') ? '（没卡）' : '';
-        return `<span class="rpe-person rpe-${p.status}">${escapeHtml(p.name)}${tag}${p.status === 'remote' ? ' · 远程' : ''}</span>`;
+        const call = p.status === 'remote' && p.way === '电话' ? p.call : null;
+        const controls = call && !stale ? `<span role="group" aria-label="通话听法">${CALL_AUDIENCES.map(mode => {
+            const selected = mode === call.mode;
+            const action = 'call-audience-' + (selected ? 'current-' : '') + mode;
+            return `<button type="button" class="menu_button" data-action="call-audience-${mode}" data-avatar="${escapeHtml(p.avatar)}" data-mode="${mode}" aria-pressed="${selected}" title="${panelHelp(action)}"${selected ? ' disabled' : ''}>${mode}</button>`;
+        }).join('')}</span>` : '';
+        const callNote = call?.source === 'text' ? (call.mode === '私密' ? '（正文里出去接了）' : '（正文里开了免提）') : '';
+        const channel = call ? ` · 电话 · ${escapeHtml(call.mode)}${callNote}` : p.status === 'remote' ? ' · 远程' : '';
+        return `<span class="rpe-person rpe-${p.status}">${escapeHtml(p.name)}${tag}${channel}${controls || ''}</span>`;
     }).join('');
     // T166 前端破例（主窗批准）：后台场面表带 pending（正在进场／在门口／正在离开，区间还没写进去）时只显示一句说明；只读、只显示，不参与任何在场判断
     const PENDING_NOTE = { enter: '正在进场', door: '在门口等着', leave: '正在离开' };
     const notes = (board.people ?? []).filter(p => PENDING_NOTE[p.pending?.kind]).map(p => `${escapeHtml(p.name)}${PENDING_NOTE[p.pending.kind]}`).join('；');
     return `${stale ? '<small>可能不是最新：场面读取失败，保留上次快照。</small>' : ''}<div class="rpe-scene-head"><b>镜头：${escapeHtml(board.place ?? '？')}</b><small>${escapeHtml(time)}</small></div><div class="rpe-people">${people || '<small>没有在场的人</small>'}</div>${notes ? `<small class="rpe-pending">${notes}（还没落定）</small>` : ''}`;
+}
+async function chooseCallAudience(avatar, mode) {
+    if (!CALL_AUDIENCES.includes(mode)) return;
+    const c = ctx(), origin = editOrigin();
+    const findCall = saved => saved.rows.get(c.chat.length - 1)?.calls.find(call => call.avatar === avatar);
+    const saved = state.callAudience;
+    const current = saved?.current(c);
+    let call = current ? findCall(saved) : null;
+    if (call?.mode === mode) return;
+    if (!localEdit(origin) || activeGeneration({ readOnly: true })) throw Error('等当前回复结束再切换听法。');
+    if (!current) {
+        await syncNow(false, true);
+        if (!localEdit(origin) || activeGeneration({ readOnly: true })) return;
+        const refreshed = state.callAudience;
+        call = refreshed?.current(c) ? findCall(refreshed) : null;
+        if (call?.mode === mode) return;
+    }
+    const m = c.chat.at(-1);
+    if (!call || !m || m.is_system || m.hidden) throw Error('没找到还接通的电话，请刷新场面再试。');
+    const previous = m.extra;
+    const marks = Array.isArray(previous?.rp_call_audience) ? previous.rp_call_audience : [];
+    const fp = fingerprintMessage(m, speakerOf(m, fallbackAvatar(c)));
+    const extra = m.extra = { ...previous, rp_call_audience: [...marks.filter(mark => mark?.avatar !== avatar), { avatar, mode, fp }] };
+    try { await c.saveChat(); }
+    catch (error) { if (m.extra === extra) m.extra = previous; throw error; }
+    if (!localEdit(origin)) return;
+    await syncNow(false, false);
 }
 export function boardLabelText(board, marked = false) {
     const present = (board.people ?? []).filter(p => p.status === 'present').map(p => p.name);
@@ -3273,6 +3333,15 @@ export function handoffLabel(h) {
     return h.kind === 'extract' ? '每条总结（从一小段对话里记下事实）' : h.title;
 }
 export function panelHelp(key) {
+    const callHelp = {
+        'call-audience-外放': '开外放，让同场的人听见整段通话。',
+        'call-audience-只听这头': '让同场的人只听见你这边。',
+        'call-audience-私密': '让同场的人听不见这段通话。',
+        'call-audience-current-外放': '当前就是外放',
+        'call-audience-current-只听这头': '当前就是只听这头',
+        'call-audience-current-私密': '当前就是私密',
+    };
+    if (Object.hasOwn(callHelp, key)) return callHelp[key];
     return ({playMode:'选择全局默认玩法，每局可以单独改。',"fresh-settings":"分两档去重复，建议先用免费第一档。","drift-clear":"清除变化预览，建议核对后再用。","extract-retry":"重试失败总结，建议先检查错误。","extract-retry-skipped":"补回跳过消息，建议核对后用。","handoff-cancel":"收起未交回答，建议暂不交时用。","handoff-copy":"复制完整题目，建议交给其他AI。","handoff-paste":"粘贴AI回答，建议核对后交回。","handoff-retry":"重调原模型，建议先检查连接。","handoff-submit":"提交并核对回答，建议保留完整内容。","pending-tab":"打开待办详情，建议按需查看。",'board-edit':'改正谁在哪，识别有误时用。','camera-now':'让旁白接一段，建议需要时用。','plan-reroll':'重排未用候选，建议失败或跑偏时用。','plan-reveal':'查看已排事件，介意剧透别打开。',setup:'填写本局设定，建议开局先核对。',cast:'管理本局人物，建议开局核对。',relations:'管理初始关系，建议开局核对。',presets:'保存或套用局设定，建议新局用。','opening-pack':'整套导入并建新群，建议先预览。',lore:'修改世界书知情，建议判错时用。',records:'看每条总结的来源，建议疑错时查。',ledger:'查看钱与家当，建议涉及交易时查。',pending:'查看约定的进展，建议按需查。',episodes:'按场回看经过，建议回顾时用。',talk:'问事或提改动，点记才写入。',stages:'选择钥匙和型号，建议先配好。',advanced:'打开更多选项，建议需要时再改。','advanced-back':'回到常用设置，建议平时用。','prompt-pack':'调整口味文字，建议先导出备份。','prompt-preview':'查看规划题目，建议先核对。',camera:'配置旁白载体，建议群聊需要时用。','plan-request':'请求下一份规划，建议确有需要再用。',places:'调整场记位置，建议先用默认。',tuning:'调整开关和参数，建议先用默认。',extract:'控制每条总结，建议保持开启。',backfill:'补总结接入前消息，建议先看估算。',sync:'同步当前采用稿，建议状态落后时用。',update:'检查代码版本，建议提示更新时用。',preview:'查看角色拿到的场记，建议排错时用。',timings:'查看本轮耗时，建议卡顿时用。','plan-attempts':'查看规划尝试，建议失败时查。',rejected:'查看被拦的内容，建议排错时查。',confirm:'确认大量删稿，建议核对后再点。',absencePaused:'暂停离开计时，建议离线不推进时开。',windowConnected:'让本窗口使用系统，建议按局开。',dailyBudget:'设置后台预算，建议先设上限。',pack:'选择本局素材，建议没有就留空。',awayMode:'选择离开怎么算，建议按玩法选。',speakFirst:'回来让角色先说，建议按需开。',cameraJoin:'让旁白接没卡人物，建议群聊开。',historyRounds:'限制送出的历史，建议先用默认。',digestOld:'把旧回复换成大意，建议按需开。',digestKeep:'保留近期原文，建议先用默认。',loreFilter:'按人物筛世界书，建议需要隔离时开。',newChats:'设置新窗口接入方式，建议先问。',testSlot:'检查注入接线，建议平时关闭。',enabled:'控制系统供料，建议按需启用。'})[key] ?? '';
 }
 export function contactTroubleText(trouble) {
@@ -3661,6 +3730,7 @@ function mountPanel() {
         if (action === 'presence-confirm') { await pickConfirm().catch(error => globalThis.toastr?.warning(error.message, '按新记法')); return; }
         if (action === 'presence-revert') { await revertNow().catch(error => globalThis.toastr?.warning(error.message, '按新记法')); return; }
         if (action === 'board-edit') { await pickBoard((ctx().chat?.length ?? 0) - 1).catch(() => {}); return; }
+        if (action.startsWith('call-audience-')) { await chooseCallAudience(target.dataset.avatar, target.dataset.mode).catch(error => globalThis.toastr?.warning(error.message, '通话听法')); return; }
         if (action === 'camera-now') { await ctx().executeSlashCommandsWithOptions('/旁白'); return; }
         if (action === 'handoffs-open') { const d = $('[data-role="handoff-details"]'); d.open = true; d.scrollIntoView({ block: 'nearest' }); return; }
         try {

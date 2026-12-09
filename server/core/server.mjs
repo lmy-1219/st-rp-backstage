@@ -289,6 +289,10 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             // 自动进离场（方案 自动进离场与调度 1b）：候着的那条写出来了没有、每次叩门走到哪一步、谁走了
             if (result.committed) settings().auto?.run?.({ chatKey: b.chatKey })?.catch?.(() => {});
             if (result.committed) timeChanged(b.chatKey);
+            if (result.committed) {
+                const audience = store.currentMessages(chatKey).flatMap(m => m.callContext ? [[m.pos, m.callContext]] : []);
+                if (audience.length) result.callAudience = audience;
+            }
             return result;
         },
         'POST /v1/extract-plan': b => needWorker().plan({ chatKey: str(b.chatKey, 'chatKey') }),
@@ -361,6 +365,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             const result = await buildSlot(store, {
             chatKey: str(b.chatKey, 'chatKey'), speaker: str(b.speaker, 'speaker'),
             speakerName: str(b.speakerName, 'speakerName', { optional: true }), anchor: str(b.anchor, 'anchor', { max: 64 }),
+            callAnchor: str(b.callAnchor, 'callAnchor', { optional: true, max: 64 }),
             recent: strings(b.recent, 5, 4000), recentUser: typeof b.recentUser === 'string' ? b.recentUser.slice(-4000) : '', present: strings(b.present, 30, 200),
             room: roomOf(b.room), soft: b.soft === false ? false : undefined,   // 严格 false 才关；无标记时兼容开
             }, records, { assembler, keyMaker, ...withPack(b.chatKey) });
@@ -740,7 +745,10 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             return { boards: all.slice(from, to).map(message => {
                 const board = boardFor(store, records, chatKey, { anchor: `${message.pos + 1}:${message.fp}`, timeline: tl });
                 return { pos: message.pos, fp: message.fp, place: board.camera.place, from: board.camera.from, home: board.camera.home,
-                    people: board.people.map(person => ({ name: person.name, avatar: person.avatar, status: person.status, way: person.way })),
+                    people: board.people.map(person => {
+                        const call = message.callContext?.calls.find(c => c.avatar === person.avatar);
+                        return { name: person.name, avatar: person.avatar, status: person.status, way: person.way, ...(call && { call }) };
+                    }),
                     identityWarnings: board.identityWarnings,
                     sourceVersion: board.sourceVersion,
                     time: { day: board.time.day, part: board.time.part } };

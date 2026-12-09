@@ -7,14 +7,15 @@ import { liveEpisodes } from './episodes.mjs';
 import { arrivalBasis, sourceProjection, sourceRows, liveAnchors, cutBranchAnchors, setSourceContext, presenceOpts, presentIn } from './landing.mjs';
 import { identifyNode, createMenuVerifier } from './held.mjs';
 import { currentMenuRecords, menuRecordVersion, shownMenuProofLive } from './menu-evidence.mjs';
-import { decideRecordKnowledge, recordAudienceFor, legacyMenuCopies, knowsByName } from './records.mjs';
+import { decideRecordKnowledge, recordAudienceFor, legacyMenuCopies, knowsByName, setRecordCallContexts } from './records.mjs';
+import { callContexts } from './arrival.mjs';
 import { visibilityTag, visOf, visibleTo, wayOf } from './visibility.mjs';
 import { measure } from './request-timing.mjs';
 import { weekOf } from './drift.mjs';
 import { messageBasis } from './source-basis.mjs';
 import { freshChain, freshAncestorIn, legacySame, sourceView, sameText, sameSource, sameFloor } from '../extension/source-valid.mjs';
 import { sameIdentity, cardMeta } from './cast.mjs';
-import { activeRoster } from '../extension/sync.mjs';
+import { activeRoster, callAudienceOf } from '../extension/sync.mjs';
 import { META } from './state-registry.mjs';
 import { evaluationState, isVerifyVeto } from './planner.mjs';
 
@@ -1031,11 +1032,36 @@ export function openStore(file) {
     }
 
     // 窗口当前可见的消息（按位置）。后续的抽取、选料都从这里取。
+    const readingCalls = new Set();
+    function callContextsFor(chatKey) {
+        if (readingCalls.has(chatKey)) return new Map();
+        return memo('call_contexts', chatKey, () => {
+            const chat = getChat.get(chatKey);
+            if (!chat) return new Map();
+            const anchors = fromJson(chat.anchors), members = fromJson(chat.members) ?? [];
+            if (!anchors || !members.length) return new Map();
+            const arrivals = fromJson(getMeta(`arrivals:${chatKey}`)) ?? [];
+            const floor = getMeta(`confirm_floor:${chatKey}`);
+            if (floor == null && !Object.values(arrivals).some(e => /电话|来电/.test(e?.how ?? ''))) return new Map();
+            const rows = memo('messages', chatKey, () => readMessages(chatKey)).rows;
+            readingCalls.add(chatKey);
+            try {
+                return callContexts(rows, { arrivals, anchors, members, confirmFloor: floor == null ? null : Number(floor),
+                    presence: presenceOpts(rows, { arrivals, group: !!chat.group_id, members }),
+                    notes: stateNotesOf(chatKey), knockLive: knockLiveFor(chatKey) });
+            } finally { readingCalls.delete(chatKey); }
+        });
+    }
     function currentMessages(chatKey, { revision, refresh } = {}) {
         externalVersion();
         const cache = memoStore.get('messages')?.map;
-        if (refresh || (revision !== undefined && cache?.get(chatKey)?.revision !== revision)) cache?.delete(chatKey);
-        return copyArr(memo('messages', chatKey, () => readMessages(chatKey)).rows);
+        if (refresh || (revision !== undefined && cache?.get(chatKey)?.revision !== revision)) {
+            cache?.delete(chatKey);
+            memoStore.get('call_contexts')?.map.delete(chatKey);
+        }
+        const rows = memo('messages', chatKey, () => readMessages(chatKey)).rows;
+        const calls = callContextsFor(chatKey);
+        return calls.size ? rows.map(message => calls.has(message.pos) ? { ...message, callContext: calls.get(message.pos) } : message) : copyArr(rows);
     }
     function readMessages(chatKey) {
         const meta = q('select (select value from meta where key = ?) drafts, (select value from meta where key = ?) revision').get(`door_handoffs:${chatKey}`, `sync_rev:${chatKey}`);
@@ -1060,7 +1086,7 @@ export function openStore(file) {
             ('authorization_rev:' || c.key, 'authorization_rev:story:' || c.story_id)), 0) n
             from chats c left join card_groups g on g.story_id = case when (select value from meta where key = 'setup_split:' || c.key) is not null then c.key else c.story_id end where c.key = ?`).get(chatKey)?.n ?? 0);
     function authorizationVersion(chatKey, { reader = null, anchor = null, through = null, mode = 'current' } = {}, external = externalVersion()) {
-        const messages = memo('messages', chatKey, () => readMessages(chatKey)).rows;
+        const messages = currentMessages(chatKey);
         const match = /^(\d+):(.+)$/.exec(anchor ?? '');
         const pos = match ? Number(match[1]) - 1 : null, last = messages.length - 1;
         through ??= match && isFp(match[2]) ? (sameText(messages[pos]?.fp, match[2]) ? pos : last) : match && requireChat(chatKey).test_slot ? -1 : pos == null ? last : Math.min(last, pos);
@@ -1100,8 +1126,10 @@ export function openStore(file) {
                 const viewer = { avatar: reader, name };
                 const rows = instances.filter(({ m }) => !anchor || match || anchors || m.vis || m.hidden || m.boardMark || m.doorRevision).map(({ m, tag, instance }) => {
                     const tuple = instance.slice();
-                    const privateWay = tag?.way === '电话' || tag?.way === '消息';
-                    if (privateWay) tuple[5] = !name ? tag : visibleTo({ message: m, viewer, roster }) && tag.way;
+                    const call = callAudienceOf(m);
+                    const privateWay = tag?.way === '电话' || tag?.way === '消息' || call != null;
+                    if (privateWay) tuple[5] = !name ? call ? [tag, call.mode, m.callContext.room] : tag
+                        : visibleTo({ message: m, viewer, roster }) && (tag?.way ?? '电话');
                     else tuple[5] = tag === false ? false : tag?.way ?? null;
                     return tuple;
                 });
@@ -2340,6 +2368,7 @@ export function openStore(file) {
 
     const sourceContext = chatKey => ({ limits: historyOf(chatKey).limits, dependencies: (basis, options) => memo('arrival_dependencies', JSON.stringify([chatKey, basis, options.rawBasis ?? false, options.through ?? null]), () => arrivalDependencies(chatKey, basis, options)) });
     setSourceContext(db, sourceContext);
+    setRecordCallContexts(db, callContextsFor);
     return { authorizationVersion, authorizationEpoch, externalVersion, changeVersion: () => changesQ.get().n, commitSlot: tx, prepareSlotRollback, declarationsOf: readDeclarations, cachedDeclarations, putDeclarations, awayTailCutRevision,
         memberNameIndex, recordKnowledgeFor, menuAppearances,
         deriveReader, arrivalBasis: (chatKey, input) => arrivalBasis({ currentMessages }, chatKey, input), menuEvidenceRecords, recordEvidenceLive, setConfirmedDayOf, confirmedDayAt: (chatKey, pos) => confirmedDayOf?.(chatKey, pos) ?? null, basisLive, sourceLive, sourceReader, knockLive, knockLiveFor, sourceStateFor, getRawMeta, setupKeyOf, setupIdMap, progressKeyOf, setAbsenceMode, planAttemptTimings, planNumber, setPlanSource, abandonPlan, savePlanPartial, planAttemptText, planRepairCandidate, intimateProgressOf, putIntimateProgress, logIntimateStop, intimateStopsOf, beginPlanAttempt, activePlanAttempt, ownsPlanAttempt, updatePlanAttempt, finishPlanAttempt, planAttempts, planningState, moveMenu, putSnapshot, snapshotOf, logEvent: log, menuLogMax, settledSince, putGiven, seeLore, loreOf, setLore, db, markFreshened, sameMessage, historyOf, inheritedMeta, playerNames, putEpisodes, episodesOf, editEpisode, putStateNotes, stateNotesOf, join, open, autoExtract, setEnabled, setOptions, putMessages, sync, syncRevision, alignCastToGroup: (storyId, members, chatKey = null) => tx(() => alignCastToGroup(storyId, members, chatKey)), currentMessages, getSlot, getSlotParts, putSlot, recentSlotIds, putCarry, carryBefore, contactOffers, putContactOffer, getCast, putCast, profileOf, putProfile, putCardText, setInterests, absences, putAbsence, markAbsenceSeen, setAbsenceStory, setAbsenceDays, getMeta, setMeta, lastPlan, lastReadyPlan, readyPlans, planById, setPlanBrief, pendingPlans, requestPlan, failPlan, submitPlan, appendMenu, menuOf, menuHandovers, planItems, updateMenu, addHandoff, handoffById, pendingHandoff, pendingHandoffs, closeHandoff, relationsOf, putRelations, setupOf, setupAt, setupDraft, startSetup, finishSetup, markSetupHandoff, failSetup, saveSetupDraft, confirmSetup, updateSetupData, discardSetupDraft, addNote, clearNotes, notesOf, status, requireChat, close: () => db.close() };

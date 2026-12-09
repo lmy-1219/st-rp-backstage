@@ -8,9 +8,9 @@ import { arrivalState, emptySegment } from './landing.mjs';
 import { assertKnockReader } from './store.mjs';
 import { scaleOf, DAY } from './timescale.mjs';
 import { resolveIdentity } from './cast.mjs';
-import { isCard, activeRoster } from '../extension/sync.mjs';
-import { presenceAt } from '../extension/presence.mjs';
-import { messageIn } from '../extension/source-valid.mjs';
+import { isCard, activeRoster, CALL_AUDIENCES } from '../extension/sync.mjs';
+import { presenceAt, presenceSegments } from '../extension/presence.mjs';
+import { messageIn, sameText } from '../extension/source-valid.mjs';
 
 // 名册里有卡的人（头像是图片文件；"face:"开头的是没卡的新面孔；镜头那张卡不算）
 // 转出主件的读口（同一个函数，不是第二份）：tools/door-replay.mjs 把 main.mjs 的函数拆出来运行，依赖表由各模块的导出拼成，认得到这几个名字
@@ -214,9 +214,12 @@ export function metInPerson(messages, { who, names = [], userName = null, notes 
 // 返回名字集合；要分电话还是消息用 remoteWayAt
 export function remoteAt(pos, opts = {}) { return new Set(remoteWayAt(pos, opts).keys()); }
 // 同上，返回 Map：名字 → '电话' | '消息'（隔着电话的，话筒收得到那头所有说出口的话；隔着消息的只收得到玩家对他说的、他自己说的）
-export function remoteWayAt(pos, { arrivals = [], anchors = null, members = [], messages = null, userName = null, notes = [], knockLive = null, confirmFloor = null } = {}) {
+export function remoteWayAt(pos, opts = {}) {
+    return new Map(readRemoteAt(opts)(pos).map(({ name, way }) => [name, way]));
+}
+
+function readRemoteAt({ arrivals = [], anchors = null, members = [], messages = null, userName = null, notes = [], knockLive = null, confirmFloor = null } = {}) {
     assertKnockReader(knockLive, remoteWayAt);
-    const out = new Map();
     const entries = (Array.isArray(arrivals) ? arrivals : Object.values(arrivals ?? {})).filter(e => e && Number.isFinite(Number(e.at)));
     const list = messages ? [...messages].sort((a, b) => (a.pos ?? 0) - (b.pos ?? 0)) : null;
     // T150f：确认楼起的进场记录不再有资格说"他在场"（faced 照旧用带确认楼的核），但"他是隔着电话、消息来的"只记在它上面，开区间的那条（openers）要照常核，否则远程方式丢了
@@ -224,13 +227,21 @@ export function remoteWayAt(pos, { arrivals = [], anchors = null, members = [], 
         ? (arrivalState(e, list ?? [], entries, anchors, knockLive, 'prepare', floor) === 'live')
         : !list || !!messageIn(list, { pos: Number(e.at) - 1, fp: e.fp });
     const user = userName ?? (list ? [...list].reverse().find(m => m.is_user && m.name)?.name ?? null : null);
-    const marks = (list ?? []).filter(m => m.pos <= pos && m.boardMark).map(m => {
-        try { const v = typeof m.boardMark === 'string' ? JSON.parse(m.boardMark) : m.boardMark; return v?.people ? { pos: Number.isFinite(Number(v.pos)) ? Number(v.pos) : m.pos, people: v.people } : null; } catch { return null; }
+    const marks = (list ?? []).filter(m => m.boardMark).map(m => {
+        try { const v = typeof m.boardMark === 'string' ? JSON.parse(m.boardMark) : m.boardMark; return v?.people ? { row: m.pos, pos: Number.isFinite(Number(v.pos)) ? Number(v.pos) : m.pos, people: v.people } : null; } catch { return null; }
     }).filter(Boolean);
-    const near = list ? notes.filter(n => (n?.pos ?? Infinity) <= pos && list.some(m => m.pos === n.pos)) : [];
     const dates = list?.some(m => m.sent_at != null) ? list.reduce((o, m) => { o[m.pos] = m.sent_at == null ? null : String(m.sent_at); return o; }, []) : null;
-    for (const member of members) {
-        if (!member?.name) continue;
+    const positions = new Set(list?.map(m => m.pos));
+    const liveNotes = list ? notes.filter(n => positions.has(n?.pos)) : [];
+    const approval = new Map();
+    const approved = (entry, floor) => {
+        if (!approval.has(entry)) approval.set(entry, new Map());
+        const results = approval.get(entry);
+        if (!results.has(floor)) results.set(floor, fpOk(entry, floor));
+        return results.get(floor);
+    };
+    return pos => members.flatMap(member => {
+        if (!member?.name) return [];
         // T166 第 3 组：盖住 pos 的那段问主件（presenceAt 的 segment，口径 B）：空段、坏段不算，区间日期按当前楼号对上
         const seg = presenceAt(anchors, member.avatar, pos, { dates }).segment;
         let remote = false, since = null, way = '消息';
@@ -238,13 +249,13 @@ export function remoteWayAt(pos, { arrivals = [], anchors = null, members = [], 
             since = Number(seg.from);
             const mine = entries.filter(e => e.avatar && member.avatar ? e.avatar === member.avatar : e.who === member.name);
             const sealed = confirmFloor != null && since >= Number(confirmFloor);
-            const openers = mine.filter(e => Number(e.at) === since && isRemote(e.how) && fpOk(e, sealed ? null : confirmFloor));
+            const openers = mine.filter(e => Number(e.at) === since && isRemote(e.how) && approved(e, sealed ? null : confirmFloor));
             // 新区间自己带了方式的（segment.way）以新区间为准，没带才看进场记录
             const segWay = sealed && ['远程', '电话', '消息', '当面'].includes(seg.way) ? seg.way : null;
             const opened = segWay ? segWay !== '当面' : openers.length > 0;
             way = segWay === '电话' ? '电话' : segWay === '消息' ? '消息' : openers.some(e => /电话|来电/.test(e.how ?? '')) ? '电话' : '消息';
-            const faced = mine.some(e => Number(e.at) > since && Number(e.at) <= pos && !isRemote(e.how) && fpOk(e));
-            const met = opened && !faced && !!list && metInPerson(list.filter(m => m.pos >= since && m.pos <= pos), { who: member.name, userName: user, since, notes: near });
+            const faced = mine.some(e => Number(e.at) > since && Number(e.at) <= pos && !isRemote(e.how) && approved(e, confirmFloor));
+            const met = opened && !faced && !!list && metInPerson(list.filter(m => m.pos >= since && m.pos <= pos), { who: member.name, userName: user, since, notes: liveNotes.filter(n => n.pos <= pos) });
             remote = opened && !faced && !met;
         }
         const markValue = ({ people }) => {
@@ -253,14 +264,116 @@ export function remoteWayAt(pos, { arrivals = [], anchors = null, members = [], 
             const person = resolveIdentity(activeRoster(members), member.name).person;
             return person && person.avatar === member.avatar ? people[member.name] : null;
         };
-        const mark = marks.findLast(k => markValue(k) != null);
+        const mark = marks.findLast(k => k.row <= pos && markValue(k) != null);
         if (mark && (since == null || mark.pos >= since)) {
             const value = markValue(mark), status = typeof value === 'object' ? value.status : value;
             if (['在场', '远程', '外头', '不在'].includes(status)) remote = status === '远程';
         }
-        if (remote) out.set(member.name, way);
+        return remote ? [{ name: member.name, avatar: member.avatar, way, since }] : [];
+    });
+}
+
+const SPEAKERPHONE = {
+    action: /(?:开(?:了|启了?)?|打开了?|按(?:下|了)?|点(?:了|开)?|切(?:换)?[到成至]|调[到成]|改[成为])(?:电话的?)?(?:免提|外放|扬声器)|把(?:电话的?)?(?:免提(?:和|、|与)?外放|免提|外放|扬声器)(?:模式)?(?:打?开|开启)(?:了)?/,
+    uncertain: /没|未|别|不要|不开|不想|不必|不打算|不用|没有|关掉|关了|关闭|取消|如果|要是|假如|能不能|能否|要不要|会不会|打算|准备|想要|想开|想按|试着|可以|应该|似乎|差点|吗|么|[?？]/,
+    lead: /^[\s（(]*(?:自己|也|就|直接|随即|顺手|伸手|抬手|轻轻|立刻|先|又|再|然后|于是|接着)*$/,
+};
+
+const PRIVATE_CALL = {
+    action: /(?:走?出去|走?出门|走开(?:去)?|(?:去|走?到)(?:外面|一边|旁边|走廊)|回(?:到)?房间)(?:了|去)?接(?:听)?(?:(?:了)?(?:一个|个|这通|一下)?电话(?![的时])|(?:了|一下)?(?=\s*[）)]*\s*$))/,
+    uncertain: /不(?:出|走|去|到|回|接|会|能)|就在这|的话|吧|[“”‘’「」『』"]/,
+    unordered: /同时|一边[^，,]+一边|一面[^，,]+一面|或者|[、\/／]/,
+};
+const CALL_ACTION_LINK = /^(?:然后|接着|随后|之后|再|又|后)\s*/;
+
+function playerCallAction(clause, name, pattern, allowImplicit = true) {
+    const action = pattern.exec(clause);
+    if (!action) return null;
+    let lead = clause.slice(0, action.index).trim().replace(/^[（(]\s*/, '')
+        .replace(CALL_ACTION_LINK, '');
+    if (lead.startsWith('我')) lead = lead.slice(1);
+    else if (name && lead.startsWith(name)) lead = lead.slice(name.length);
+    else if (!allowImplicit) return null;
+    return SPEAKERPHONE.lead.test(lead) ? action : null;
+}
+
+function textCallAudience({ text, name }) {
+    let mode = null;
+    for (const sentence of String(text ?? '').split(/[。；;！!\n]/)) {
+        if (SPEAKERPHONE.uncertain.test(sentence)) continue;
+        const allowPrivate = !PRIVATE_CALL.uncertain.test(sentence);
+        if (PRIVATE_CALL.unordered.test(sentence)
+            && SPEAKERPHONE.action.test(sentence) && PRIVATE_CALL.action.test(sentence)) return null;
+        let ownAction = true;
+        for (let clause of sentence.split(/[，,]/)) {
+            // 逗号后省略主语时，只有前一分句已认作玩家动作才沿用主语。
+            let allowImplicit = ownAction;
+            ownAction = false;
+            while (clause.trim()) {
+                const speaker = playerCallAction(clause, name, SPEAKERPHONE.action);
+                const privateCall = allowPrivate && playerCallAction(clause, name, PRIVATE_CALL.action, allowImplicit);
+                const action = speaker ?? privateCall;
+                if (!action) break;
+                ownAction = true;
+                allowImplicit = true;
+                mode = speaker ? '外放' : '私密';
+                const tail = clause.slice(action.index + action[0].length).trimStart();
+                const next = CALL_ACTION_LINK.exec(tail);
+                clause = next ? tail.slice(next[0].length) : '';
+            }
+        }
     }
-    return out;
+    return mode;
+}
+
+// 只在现有电话区间里沿楼读模式。走到原有收口，手动和自动状态一起收口。
+export function callContexts(messages, { presence = {}, ...opts } = {}) {
+    const rows = new Map(), active = new Map();
+    if (!opts.members?.length) return rows;
+    const arrivals = Object.values(opts.arrivals ?? {});
+    const dates = messages.some(m => m.sent_at != null)
+        ? messages.reduce((out, m) => { out[m.pos] = m.sent_at == null ? null : String(m.sent_at); return out; }, []) : null;
+    const phoneStarts = new Set(arrivals.filter(a => /电话|来电/.test(a?.how ?? '')).map(a => Number(a.at)));
+    const ranges = opts.members.flatMap(({ avatar }) => {
+        const { segments } = presenceSegments(opts.anchors?.[avatar], avatar, { dates });
+        return segments.filter(s => s.way === '电话' || phoneStarts.has(s.from));
+    });
+    if (!ranges.length) return rows;
+    const remoteAt = readRemoteAt({ ...opts, messages });
+    const cards = opts.members.filter(isCard);
+    for (const m of messages) {
+        if (!ranges.some(s => s.from <= m.pos && (s.to == null || m.pos < s.to))) { active.clear(); continue; }
+        const remote = remoteAt(m.pos), remoteAvatars = new Set(remote.map(p => p.avatar));
+        const phones = remote.filter(p => p.way === '电话' && p.avatar);
+        const next = new Map();
+        let marks = null;
+        if (m.boardMark) try { marks = (typeof m.boardMark === 'string' ? JSON.parse(m.boardMark) : m.boardMark)?.callAudience; } catch {}
+        for (const { name, avatar, since } of phones) {
+            const old = active.get(avatar);
+            const mark = Array.isArray(marks) ? marks.find(x => x?.avatar === avatar && sameText(x.fp, m.fp)) : null;
+            let mode = old?.since === since ? old.mode : '只听这头';
+            let source = old?.since === since ? old.source : null;
+            if (!m.hidden && CALL_AUDIENCES.includes(mark?.mode)) {
+                mode = mark.mode;
+                source = 'manual';
+            } else if (!m.hidden && phones.length === 1 && source !== 'manual' && mode !== '私密' && m.is_user) {
+                const inferred = textCallAudience(m);
+                if (inferred) {
+                    mode = inferred;
+                    source = 'text';
+                }
+            }
+            next.set(avatar, { name, avatar, since, mode, source });
+        }
+        active.clear();
+        for (const [avatar, call] of next) active.set(avatar, call);
+        if (active.size) {
+            const room = cards.filter(p => !remoteAvatars.has(p.avatar)
+                && presenceAt(opts.anchors, p.avatar, m.pos, { ...presence, dates }).status === 'present').map(p => p.avatar);
+            rows.set(m.pos, { calls: [...active.values()], room });
+        }
+    }
+    return rows;
 }
 
 // 宽筛只提供目标和通道线索，不判断意向、否定、现实性或实际施事。

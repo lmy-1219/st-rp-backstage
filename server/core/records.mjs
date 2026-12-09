@@ -1,6 +1,6 @@
 import { freshChain } from './store.mjs';
 import { sameText } from '../extension/source-valid.mjs';
-import { isPrivate, visibilityTag, visOf, visibleTo } from './visibility.mjs';
+import { callAudienceOf, isPrivate, visibilityTag, visOf, visibleTo } from './visibility.mjs';
 import { isSelfLabel } from '../extension/sync.mjs';
 import { parseOutput } from './extract.mjs';
 import { sourceRows, presenceOpts, presentIn } from './landing.mjs';
@@ -137,6 +137,9 @@ function canAuthorizeListener(channel, proof, name, legacyReaders) {
 }
 
 // 证据投影与普通记账共用现有身份/在场口径，不另认一套受众。
+const callContextsByDb = new WeakMap();
+export function setRecordCallContexts(db, read) { callContextsByDb.set(db, read); }
+
 // setupKeyOf：store.setupKeyOf 由调用方传进来（不自己查 setup_split）；没给时经 setup-key.mjs 那一处回退。
 export function recordAudienceFor(db, chatKey, setupKeyOf = null) {
     const q = sql => db.prepare(sql);
@@ -155,8 +158,9 @@ export function recordAudienceFor(db, chatKey, setupKeyOf = null) {
     const named = new Map();
     for (const m of members) if (m?.name) named.set(m.name, [...(named.get(m.name) ?? []), m.avatar]);
     const presentThen = (name, pos) => !named.has(name) || anchors == null || named.get(name).some(avatar => presentIn(anchors, avatar, pos, opts));
-    const privateAt = new Map(messages.filter(row => row.vis)
-        .map(row => [row.pos, { ...row, extra: { rp_vis: row.vis } }])
+    const calls = callContextsByDb.get(db)?.(chatKey);
+    const privateAt = new Map(messages.filter(row => row.vis || calls?.has(row.pos))
+        .map(row => [row.pos, { ...row, extra: { rp_vis: row.vis }, callContext: calls?.get(row.pos) }])
         .filter(([, message]) => isPrivate(message)));
     const setupKey = setupKeyOfChat({ setupKeyOf }, { key: chatKey, story_id: chat.story_id });
     const cast = privateAt.size ? q('select avatar, name from cast where story_id = ?').all(setupKey) : [];
@@ -181,6 +185,18 @@ export function recordAudienceFor(db, chatKey, setupKeyOf = null) {
         const known = typeof r.known === 'string' ? JSON.parse(r.known) : r.known;
         const proof = known?.find(entry => Array.isArray(entry?.bystanders));
         const channel = visOf(message);
+        const call = callAudienceOf(message);
+        if (call) {
+            const room = roster.filter(p => message.callContext.room.includes(p.avatar));
+            const byName = Map.groupBy(room, p => p.name);
+            const visible = viewer => visibleTo({ message, viewer, userName, roster });
+            const retained = audience.filter(name => {
+                const cards = byName.get(name);
+                return name === r.holder_name || (cards ? cards.some(visible) : visible(name));
+            });
+            if (r.type === '说') for (const p of room) if (visible(p)) retained.push(p.name);
+            return [...new Set(retained)];
+        }
         const readers = !proof && channel?.way === '电话' && (!r.source_instance || JSON.parse(r.source_instance)?.legacy) ? legacyListeners(r) : [];
         const listens = name => canAuthorizeListener(channel, proof, name, readers);
         if (channel?.way === '电话') Object.defineProperty(r, LISTENS, { value: listens, configurable: true });
@@ -231,7 +247,7 @@ export function decideRecordKnowledge(record, reader, { speakerName, names, sour
     const stable = unique.filter(({ label }) => stableNameAt?.(record, label));
     if (!stable.length) return { allow: false, reason: 'identity-pending' };
     if (privateSource && !visibleTo({ message: source, viewer, roster: [viewer] })
-        && (channel.way !== '电话' || stable.every(({ label }) => isSelfLabel(label, userName) && !record[LISTENS]?.(label))))
+        && (callAudienceOf(source) || channel?.way !== '电话' || stable.every(({ label }) => isSelfLabel(label, userName) && !record[LISTENS]?.(label))))
         return { allow: false, reason: 'denied' };
     return { allow: true, reason: 'legacy-name' };
 }

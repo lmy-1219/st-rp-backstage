@@ -9,7 +9,7 @@ import { registerPromptDefaults, promptText, promptOptionsFor, DEFAULT_TIER, DEF
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { selectMaterial, renderPlain, finish, dayIndex, relativeDay, timeSkipIn, expiredTodo, placeRecall, faceRecall } from './recall.mjs';
-import { isPrivate, visibleTo } from './visibility.mjs';
+import { callAudienceOf, isPrivate, visibleTo } from './visibility.mjs';
 import { declarationGroupsOf, memberReaderKind, TRACE_ONLY } from './store.mjs';
 import { renderNarrative, narrativeState } from './assemble.mjs';
 import { matchPrices, priceLines, talksMoney, talksJobs, tiersNamed, tierPrice, standingLines, scopeOf, planPriceLines, matchHousing, housingLines } from './pricing.mjs';
@@ -645,6 +645,38 @@ function slotComposer(prepare, finish) {
         return result?.access.valid() ? result.out : staleSlot();
     };
 }
+const CALL_GAP_TEXT = {
+    private: '（刚才〔玩家〕走开去和人通话，说了什么你没听见。）',
+    oneSide: '（那一头刚回了话，具体说了什么你没听清。）',
+};
+
+function callGapLine(messages, avatar, userName) {
+    const viewer = { avatar };
+    const lastReply = messages.findLastIndex(m => !m.hidden && !m.is_user && m.speaker === avatar);
+    const after = messages.slice(lastReply + 1);
+    const unseen = m => !m.hidden && m.callContext?.room.includes(avatar) && !visibleTo({ message: m, viewer, userName });
+    const closedPrivate = after.some((m, i) => {
+        const before = (i ? after[i - 1] : messages[lastReply])?.callContext;
+        return before?.room.includes(avatar) && before.calls.some(call => call.mode === '私密'
+            && !m.callContext?.calls.some(next => next.avatar === call.avatar && next.since === call.since));
+    });
+    if (closedPrivate || after.some(m => callAudienceOf(m)?.mode === '私密' && unseen(m)))
+        return renderPronouns(CALL_GAP_TEXT.private, { name: userName });
+    const latestReply = after.findLast(m => !m.is_user && !m.hidden && callAudienceOf(m));
+    if (latestReply && callAudienceOf(latestReply).mode === '只听这头' && unseen(latestReply))
+        return renderPronouns(CALL_GAP_TEXT.oneSide);
+    return '';
+}
+
+function slotCallGap(messages, { anchor, callAnchor }, scene, userName) {
+    if (!scene.person?.avatar || scene.row?.status !== 'present' || !messages.some(m => m.callContext)) return '';
+    const match = /^(\d+):(.+)$/.exec(callAnchor ?? '');
+    const tip = match && messages[Number(match[1]) - 1];
+    const scope = tip && sameText(tip.fp, match[2]) ? messages.slice(0, tip.pos + 1)
+        : anchor === 'start' ? [] : uptoAnchor(messages, anchor);
+    return callGapLine(scope, scene.person.avatar, userName);
+}
+
 export const composeSlot = slotComposer(
 async function prepareSlot(store, records, args, opts, valid, deliver, finishSlot) {
     const settle = finish => {
@@ -799,6 +831,7 @@ function finishSlot(store, records, args, opts, { chat, messages, camera, eyes, 
     // 群聊里别人括号里写的心里话也在上文里，前台会当成听见了（实测：别人心里算的账，刚进门的人张口就说了）。
     // 他不知道的别让前台自己补上、猜中（试玩 9/30）
     if (out.text) say(renderPronouns("（别人括号里写的心里话，你听不见也看不见；你只知道他们说出口的话和看得见的动作。场记和聊天里都没有的别人的内情、底细、秘密，〔当事人〕不知道，别替〔当事人〕补全，也别让〔当事人〕猜中。）", { person: name }));
+    if (!camera) say(slotCallGap(messages, args, scene, userName));
     const cameraDef = camera ? cameraRule(userName ?? '玩家', scene.people.filter(p => p.status === 'present' && p.name !== userName).map(p => p.name), { remote: scene.people.filter(p => p.status === 'remote'), cards: cameraCards(store, records, { chatKey, storyId: chat.story_id, anchor: args.anchor, present: args.present ?? [], recentUser: args.recentUser ?? '', contacts: opts.contacts, planner: opts.planner }) }) : '';
     if (camera && split) say(cameraNudge(userName ?? '玩家'));
     // 给前台的那一句口味：这一轮对用户这句话怎么接，由前台当场定。
@@ -4382,7 +4415,7 @@ function storeId(store) {
     return storeIds.get(store);
 }
 
-export async function buildSlot(store, { chatKey, speaker, speakerName, anchor, recent = [], recentUser = '', present = [], room = null, soft = true }, records = null, { assembler = null, keyMaker = null, economy = null, contacts = null, absence = null, planner = null, world = null, mood = null, fresh = null, slot = null, vectors = null, pace = null, factions = null, situation = null, drift = null } = {}) {
+export async function buildSlot(store, { chatKey, speaker, speakerName, anchor, callAnchor, recent = [], recentUser = '', present = [], room = null, soft = true }, records = null, { assembler = null, keyMaker = null, economy = null, contacts = null, absence = null, planner = null, world = null, mood = null, fresh = null, slot = null, vectors = null, pace = null, factions = null, situation = null, drift = null } = {}) {
     const chat = store.requireChat(chatKey);
     if (!chat.enabled) return { text: '', rule: '' };
     // 先折一次（世界往前走的那些写），再组格（只读）；预览（slot-preview）走 composeSlot，不经这里，什么都不写
@@ -4393,6 +4426,7 @@ export async function buildSlot(store, { chatKey, speaker, speakerName, anchor, 
     const split = slot?.split !== false;
     const depths = { mid: slot?.midDepth ?? 4, recall: slot?.recallDepth ?? -1, now: slot?.nowDepth ?? 4 };
     const shape = (text, parts) => ({ text: text ? wrap(text) : '', rule: !text ? '' : split && parts ? SPLIT_RULE : READING_RULE, ...(text && split && parts ? { parts, depths } : {}) });
+    let callGap = '';
     const versionNow = () => {
         const leaks = activeLeaks(store, records, chatKey);
         let tracked = false;
@@ -4416,15 +4450,16 @@ export async function buildSlot(store, { chatKey, speaker, speakerName, anchor, 
         const correction = correctionRev(store, chatKey);
         const plan = store.lastReadyPlan?.(chatKey);
         const mindVersion = plan ? ':mind:' + createHash('sha1').update(nodeProjection(effectivePlanNode(store, chatKey, plan))).digest('hex').slice(0, 16) : '';
-        const instance = uptoAnchor(store.currentMessages(chatKey), anchor).at(-1)?.sent_at;
+        const messages = store.currentMessages(chatKey), instance = uptoAnchor(messages, anchor).at(-1)?.sent_at;
         // 版本只读参与投影；时段仍由已有 timeState 版本覆盖，不再为缓存核验重复折时间线。
         const scene = slotScene(store, records, { chatKey, speaker, speakerName, present, anchor, recentUser, timeline: {} });
-        const sceneVersion = ':scene-v2:' + createHash('sha1').update(JSON.stringify([scene.person, scene.people.map(p => [p.avatar, p.status, p.way, p.since]), scene.arr])).digest('hex').slice(0, 16);
+        callGap = speaker === CAMERA ? '' : slotCallGap(messages, { anchor, callAnchor }, scene, messages.findLast(m => m.is_user)?.name);
+        const sceneVersion = ':scene-v2:' + createHash('sha1').update(JSON.stringify([scene.person, scene.people.map(p => [p.avatar, p.status, p.way, p.since]), scene.arr, ...(callGap ? [callGap] : [])])).digest('hex').slice(0, 16);
         return sceneVersion + (instance ? ':instance:' + createHash('sha1').update(String(instance)).digest('hex').slice(0, 16) : '') + intimateSlotVersion(store, chatKey, (v => v ? ':time:' + v : '')(timeStateFor(store, records, chatKey, uptoAnchor(store.currentMessages(chatKey), anchor)).version)) + (playModeOf(store, chatKey) === 'memory' ? ':memory' : '') + (leaks.length ? ':secrets:' + leaks.map(x => `${x.proof}:${x.事}:${x.谁知道了}`).join('|') : '') + arrivalsVersion + causalVersion + mindVersion + conditionVersion + checkVersion + (repair ? `:swipe:${repair}` : '') + (correction ? `:fix:${correction}` : '');
     };
     const stale = { ...shape('', null), pinned: false, mode: 'stale' };
     const retry = () => access.valid()
-        ? buildSlot(store, { chatKey, speaker, speakerName, anchor, recent, recentUser, present, room, soft }, records, { assembler, keyMaker, economy, contacts, absence, planner, world, mood, fresh, slot, vectors, pace, factions, situation, drift })
+        ? buildSlot(store, { chatKey, speaker, speakerName, anchor, callAnchor, recent, recentUser, present, room, soft }, records, { assembler, keyMaker, economy, contacts, absence, planner, world, mood, fresh, slot, vectors, pace, factions, situation, drift })
         : stale;
     if (!access.valid()) return stale;
     const version = versionNow();
@@ -4435,13 +4470,13 @@ export async function buildSlot(store, { chatKey, speaker, speakerName, anchor, 
             && (!validReplayRanges(pinned, replay?.text) || (parts?.now && !validReplayRanges(parts.now, replay?.now)))
             && store.cachedDeclarations && declaredCard(declarationGroupsOf(store, setupKeyOfChat(store, chat)), speaker);
         const again = rebuild ? null : chat.test_slot ? { text: pinned, parts } : refreshPinned(store, records, { chatKey, speaker, speakerName, present, anchor }, pinned, parts, { fresh, pace, replay });
-        if (again && versionNow() === version && access.valid()) return { ...shape(again.text, again.parts), pinned: true };
+        if (again && versionNow() === version && access.valid()) return { ...shape(again.text, again.parts), pinned: true, ...(callGap && { callGap }) };
         if (again) return retry();
     }
     const key = JSON.stringify([storeId(store), chatKey, speaker, anchor, version, access.stamp, access.epoch, access.external]);
     if (!inflight.has(key)) {
         const recallCache = {};
-        inflight.set(key, measure('compose', () => composeSlot(store, records, { chatKey, speaker, speakerName, anchor, recent, recentUser, present, room, soft }, { assembler, keyMaker, economy, contacts, absence, planner, world, mood, fresh, slot, vectors, pace, factions, situation, drift, recallCache, recordReplay: true, canDeliver: () => versionNow() === version }, access.valid, result => {
+        inflight.set(key, measure('compose', () => composeSlot(store, records, { chatKey, speaker, speakerName, anchor, callAnchor, recent, recentUser, present, room, soft }, { assembler, keyMaker, economy, contacts, absence, planner, world, mood, fresh, slot, vectors, pace, factions, situation, drift, recallCache, recordReplay: true, canDeliver: () => versionNow() === version }, access.valid, result => {
                 if (result.final) store.putSlot({ chatKey, speaker, anchor, text: result.text, ids: [...new Set(result.ids ?? [])], parts: result.replay ? { parts: result.parts ?? null, replay: result.replay } : result.parts ?? null, ver: version, authorization: access.stamp });
                 // 没钉住的（组装超时先给了纯程序那一格）也记下给了什么，标成 given：不当钉住的用（getSlot 认版本），
                 // 回头查得到、去复读核对时拿得到"想起的"那块（质量窗 10/5：从 10/4 早上起常常没钉住，后台查不到那几轮给了什么）
@@ -4455,5 +4490,5 @@ export async function buildSlot(store, { chatKey, speaker, speakerName, anchor, 
     // 正在等组装时喊停：旧版本不返回给前台，重新取暂停后的那一格。
     if (!delivered?.access.valid() || (delivered.changes !== store.changeVersion?.() && versionNow() !== version)) return retry();
     const { text, mode, contact = null, parts = null } = delivered.result;
-    return { ...shape(text, parts), pinned: false, mode, contact };
+    return { ...shape(text, parts), pinned: false, mode, contact, ...(callGap && { callGap }) };
 }

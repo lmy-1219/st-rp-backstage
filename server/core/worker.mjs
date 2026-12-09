@@ -46,12 +46,14 @@ export function createWorker({ store, records, getConfig, clientFactory = create
         try { members = chat.members ? JSON.parse(chat.members) : []; } catch {}
         if (!anchors) return () => [];
         const hasArrivals = (Array.isArray(arrivals) ? arrivals : Object.values(arrivals)).length > 0;
-        if (!hasArrivals && !current.some(m => m.boardMark)) return () => [];
+        const floor = store.getMeta?.(`confirm_floor:${chat.key}`);
+        const confirmFloor = floor == null ? null : Number(floor);
+        if (!hasArrivals && confirmFloor == null && !current.some(m => m.boardMark)) return () => [];
         const messages = store.currentMessages(chat.key);
         // 位置札记只用来判定一次远程进场后是否当面碰上。
         const notes = hasArrivals ? store.stateNotesOf?.(chat.key) ?? [] : [];
         const memo = new Map();
-        return pos => { if (!memo.has(pos)) memo.set(pos, remoteWayAt(pos, { arrivals, anchors, members, messages, notes, knockLive: store.knockLiveFor?.(chat.key) })); return memo.get(pos); };
+        return pos => { if (!memo.has(pos)) memo.set(pos, remoteWayAt(pos, { arrivals, anchors, members, messages, notes, confirmFloor, knockLive: store.knockLiveFor?.(chat.key) })); return memo.get(pos); };
     };
     // 主件参数（T166 第 3 组，口径 B）：开场开过口的、单聊那位——和场面表同一口径（landing.presenceOpts）
     const presenceFor = (chat, messages) => {

@@ -5,8 +5,8 @@
 
 
 // 方式归成三种：电话、消息、上门；认不出的照原样留着
-import { visibleTo as readerCanSee, visibilityTag, visibilityWay as wayOf } from '../extension/sync.mjs';
-export { visibilityTag, wayOf };
+import { visibleTo as readerCanSee, visibilityTag, visibilityWay as wayOf, callAudienceOf } from '../extension/sync.mjs';
+export { visibilityTag, wayOf, callAudienceOf };
 // 只有这两种是私密的
 const PRIVATE = new Set(['消息', '电话']);
 
@@ -20,7 +20,7 @@ export function visOf(message) {
     return visibilityTag(message?.extra?.rp_vis);
 }
 
-export const isPrivate = message => { const v = visOf(message); return v === false || PRIVATE.has(v?.way); };
+export const isPrivate = message => { const v = visOf(message); return v === false || PRIVATE.has(v?.way) || callAudienceOf(message)?.mode === '私密'; };
 
 /**
  * 这条消息 viewer 看不看得见。

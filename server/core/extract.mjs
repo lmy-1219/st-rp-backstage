@@ -9,7 +9,7 @@ import { KINDS as PROMISE_KINDS, OUTCOMES } from './promises.mjs';
 import { LINK_KINDS, similar } from './records.mjs';
 import { rankByOverlap } from './recall.mjs';
 import { LIFE_KINDS } from './life.mjs';
-import { isPrivate, visOf } from './visibility.mjs';
+import { callAudienceOf, isPrivate, visOf, visibleTo } from './visibility.mjs';
 import { sourceMessage } from './source-basis.mjs';
 import { presentIn } from './landing.mjs';
 import { MENU_EVIDENCE_PROTOCOL, menuEvidenceVersion, menuSource, actualMenuRecord, quotedMenuRecord } from './menu-evidence.mjs';
@@ -111,14 +111,16 @@ export function remoteWays(remote) {
     if (remote instanceof Map) return remote;
     return new Map([...(remote ?? [])].map(n => [n, '消息']));
 }
-export function presentAt(pos, { members = [], anchors = null, presence = {}, userName = null, speakerName = null, remote = null, type = null, holderName = null }) {
+export function presentAt(pos, { members = [], anchors = null, presence = {}, userName = null, speakerName = null, remote = null, type = null, holderName = null, message = null }) {
     const names = new Set();
     const far = remoteWays(remote);
+    const call = callAudienceOf(message);
     if (userName) names.add(userName);
     for (const m of members) {
         const inside = anchors == null ? !m.disabled : presentIn(anchors, m.avatar, pos, presence);
         const hears = !far.has(m.name) || (type === '说' && (far.get(m.name) === '电话' || (!!holderName && (holderName === m.name || holderName === userName))));
-        if (inside && m.name && hears) names.add(m.name);
+        if (inside && m.name && hears && (!call || visibleTo({ message, viewer: m, userName, roster: members }))
+            && (!call || message.is_user || type == null || type === '说' || !message.callContext.room.includes(m.avatar))) names.add(m.name);
     }
     if (speakerName) names.add(speakerName);
     return [...names];
@@ -388,7 +390,8 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
         // 局势就不知道消息能从修门的人那儿传出去）。当时在场的没卡的人（"旁听"）也算听见了。
         if (m.speaker === 'narrator') record.audience = record.audience.filter(n => n !== m.displayName);
         const channel = visOf(m);
-        const bystanders = (Array.isArray(item?.旁听) && (channel?.way === '电话' || !isPrivate(m)) ? item.旁听 : [])
+        const call = callAudienceOf(m);
+        const bystanders = (Array.isArray(item?.旁听) && !call && (channel?.way === '电话' || !isPrivate(m)) ? item.旁听 : [])
             .filter(x => typeof x === 'string' && x.trim()).map(x => x.trim().slice(0, 20)).slice(0, 8);
         record.audience = [...new Set([...record.audience, ...(m.speaker === 'narrator' && record.holderName && record.holderName !== m.displayName ? [record.holderName] : []), ...bystanders])];
         if (bystanders.length && channel?.way === '电话') record.known.push({ channel, bystanders });
@@ -652,7 +655,7 @@ export function openItemsFor({ records, chatKey, window, clean, people = null, s
 function windowPresence(chat, names, remoteOf, presence = {}) {
     const members = chat.members ? JSON.parse(chat.members) : [];
     const anchors = chat.anchors ? JSON.parse(chat.anchors) : null;
-    return (m, rec = null) => presentAt(m.pos, { members, anchors, presence, userName: names.user, speakerName: m.displayName, remote: remoteOf(m.pos), type: rec?.type ?? null, holderName: rec?.holderName ?? null });
+    return (m, rec = null) => presentAt(m.pos, { members, anchors, presence, userName: names.user, speakerName: m.displayName, remote: remoteOf(m.pos), type: rec?.type ?? null, holderName: rec?.holderName ?? null, message: m });
 }
 
 export function prepareWindow({ records, config, chat, window, context, names, onlyTypes = null, pocket = [], known = [], remoteOf = () => [], facePresentOf = () => [], presence = {} }) {
