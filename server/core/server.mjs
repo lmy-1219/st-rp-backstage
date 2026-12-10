@@ -591,14 +591,15 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             if (!records) bad('records unavailable');
             const chatKey = str(b.chatKey, 'chatKey');
             store.requireChat(chatKey);
-            const userName = [...store.currentMessages(chatKey)].reverse().find(m => m.is_user)?.name ?? null;
+            const messages = store.currentMessages(chatKey);
+            const userName = messages.findLast(m => m.is_user)?.name ?? null;
             const storyId = setupKeyFor(store, chatKey);
             const cast = store.getCast?.(storyId) ?? [];
-            const identity = { roster: cast.map(e => e.name), relation: normalizeRelations(store.relationsOf?.(storyId)) };
-            const ledger = buildLedger(records.visible(chatKey), { named: namedParties(cast, userName), ...identity });
+            const identity = { roster: cast.map(e => e.name), cast, relation: normalizeRelations(store.relationsOf?.(storyId)), history: store.historyOf?.(chatKey) };
+            const ledger = buildLedger(records.visible(chatKey), { named: namedParties(cast, userName), messages, ...identity });
             const row = r => ({ pos: r.pos, text: r.text, ...r.money, left: r.left ?? null });
             const currency = withPack(chatKey).economy.table?.currency ?? '';
-            const left = balances(records.visible(chatKey), { start: store.setupOf?.(setupKeyFor(store, chatKey))?.data?.钱 ?? [], people: [userName], ...identity }).map(x => balanceText(x, currency)).filter(Boolean);
+            const left = balances(records.visible(chatKey), { start: store.setupOf?.(setupKeyFor(store, chatKey))?.data?.钱 ?? [], people: [userName], messages, ...identity }).map(x => balanceText(x, currency)).filter(Boolean);
             return { currency, left, debts: ledger.debts.map(row), deals: ledger.deals.map(row), quotes: ledger.quotes.map(row), moves: ledger.moves.map(row) };
         },
         'POST /v1/presence-check': b => {
@@ -821,10 +822,10 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             }
             const table = withPack(chatKey).economy.table;
             if (!q.trim() || talksMoney(q, table)) {
-                const identity = { roster: s.roster.map(e => e.name), relation: normalizeRelations(store.relationsOf?.(setupKeyOfChat(store, s.chat))) };
-                const left = balances(s.visible, { start: store.setupOf?.(setupKeyOfChat(store, s.chat))?.data?.钱 ?? [], people: [s.userName], ...identity }).map(x => balanceText(x, table?.currency ?? '')).filter(Boolean);
+                const identity = { roster: s.roster.map(e => e.name), cast: s.roster, relation: normalizeRelations(store.relationsOf?.(setupKeyOfChat(store, s.chat))), history: store.historyOf?.(chatKey) };
+                const left = balances(s.visible, { start: store.setupOf?.(setupKeyOfChat(store, s.chat))?.data?.钱 ?? [], people: [s.userName], messages: s.messages, ...identity }).map(x => balanceText(x, table?.currency ?? '')).filter(Boolean);
                 if (left.length) lines.push('手上的钱（按记下的进出算）：', ...left.map(l => `· ${l}`));
-                lines.push(...moneyLines(buildLedger(s.visible, { named: namedParties(store.getCast?.(setupKeyOfChat(store, s.chat)) ?? [], s.userName), ...identity }), { name: '账上', when: s.when, currency: table?.currency ?? '', max: 10, ...identity }));
+                lines.push(...moneyLines(buildLedger(s.visible, { named: namedParties(s.roster, s.userName), messages: s.messages, ...identity }), { name: '账上', when: s.when, currency: table?.currency ?? '', max: 10, ...identity }));
             }
             return { lines };
         },

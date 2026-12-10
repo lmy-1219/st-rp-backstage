@@ -3,10 +3,10 @@
 import { createHash } from 'node:crypto';
 import { assertKnockReader } from './store.mjs';
 import { validAwayPlan } from './arrival.mjs';
-import { promiseOf, promiseProgress, settledTwins, settledByDoing, relatedTo, sameOccasion } from './promises.mjs';
+import { promiseOf, promiseProgress, settledTwins, settledByDoing, relatedTo } from './promises.mjs';
 import { expiredTodo, timedOut, askedOther, answeredTodo } from './recall.mjs';
 import { knowsByName } from './records.mjs';
-import { buildLedger, samePerson, sameParty, namedParties } from './money.mjs';
+import { buildLedger, namedParties } from './money.mjs';
 import { entryOf, ifTakenOf, ifSunkOf } from './planner.mjs';
 import { settledMatter } from './matters.mjs';
 import { settledBy, paceFor, timelineFor } from './slot.mjs';
@@ -152,33 +152,14 @@ function ruleItems(records, timeline) {
     return out;
 }
 
-function moneyItems(records, named = [], roster = named, relation = null) {
-    const identity = { roster, relation };
-    const rows = records.filter(r => r.type === '钱' && r.money).sort((a, b) => a.pos - b.pos);
-    const ledger = buildLedger(rows, { named, ...identity });
-    const out = [];
-    for (const r of rows) {
-        const m = r.money;
-        // 报价：账本里还挂着才算排着；同两方后面定了、付了、赊了就谈完了（吓回原价的三百关掉一千八的开价）
-        if (m.stage === '报价') { const open = ledger.quotes.some(x => x.id === r.id); out.push(base({ id: `money:${r.id}`, kind: '钱', text: r.text, who: [m.from], with: [m.to], owner: m.from, since: r.pos, source: { type: r.type, id: r.id }, status: open ? '排着' : '办了', why: open ? '报价' : '后来定了' })); }
-        else if (m.stage === '说定') {
-            // 付了就关说定：同两方、数目一样当然关；说定没写数目、或者两条说的是同一件事（去掉人名后有两字以上实词重合）也关
-            // （试玩 10/6 的门："寻思等会儿把修门的钱划给维修工"没数目，下面"付了三百给修门的师傅"，账本按数目一样才关，永远关不上）
-            const sameParties = x => sameParty(x.money.from, m.from, named, identity) && sameParty(x.money.to, m.to, named, identity);
-            const sameMatter = x => sameOccasion(x.text, r.text, [m.from, m.to, x.money.from, x.money.to]);
-            // 数目一样就关；数目对不上（或说定没写数目）要说的是同一件事才关——同两方之间别的一笔付款不算（买鞋的钱不因为付了外卖钱就关）
-            const paid = ledger.moves.find(x => ['付了', '花了'].includes(x.money?.stage) && x.pos > r.pos
-                && ((sameParties(x) && (x.money.amount === m.amount || sameMatter(x))) || (m.amount == null && samePerson(x.money.from, m.from, identity) && sameMatter(x))));
-            out.push(base({ id: `money:${r.id}`, kind: '钱', text: r.text, who: [m.from], with: [m.to], owner: m.from, since: r.pos, source: { type: r.type, id: r.id }, status: paid ? '办了' : '等着', statusAt: paid?.pos ?? null, why: paid ? `付了 ${paid.money.amount}（#${paid.pos}）` : '说定了', settledBy: paid?.id }));
-        } else if (m.stage === '欠着') {
-            const debt = ledger.debts.find(x => x.id === r.id);
-            // 没写数目的欠账账本算不出还剩多少：之后同两方之间有"还了"才算还清，不然一直欠着（试玩 10/7："先赊着"被当成了还清）
-            const repaid = m.amount == null ? ledger.moves.find(x => x.money?.stage === '还了' && x.pos > r.pos && sameParty(x.money.from, m.from, named, identity) && sameParty(x.money.to, m.to, named, identity)) : null;
-            const open = debt || (m.amount == null && !repaid);
-            out.push(base({ id: `money:${r.id}`, kind: '钱', text: r.text, who: [m.from], with: [m.to], owner: m.from, since: r.pos, source: { type: r.type, id: r.id }, status: open ? '等着' : '办了', statusAt: repaid?.pos ?? null, why: debt ? `欠着 ${debt.left}` : open ? '欠着（数目不明）' : '还清', settledBy: repaid?.id }));
-        }
-    }
-    return out;
+function moneyItems(ledger) {
+    return [...ledger.states.values()].filter(item => item.kind !== 'history').map(({ row, kind, left, why, settledBy }) => {
+        const { from, to } = row.money;
+        const openWhy = { quote: '报价', deal: '说定了', debt: `欠着 ${left ?? '（数目不明）'}`, advance: '垫付待追偿，不是已欠', review: '待核，不计进出或冲销' };
+        return base({ id: `money:${row.id}`, kind: '钱', text: row.text, who: [from], with: [to], owner: from,
+            since: row.pos, source: { type: row.type, id: row.id }, status: kind === 'closed' ? '办了' : kind === 'quote' ? '排着' : '等着',
+            statusAt: settledBy?.pos ?? null, why: kind === 'closed' ? why : openWhy[kind], settledBy: settledBy?.id });
+    });
 }
 
 function menuItems(menu) {
@@ -226,7 +207,8 @@ export function foldPending(input = {}) {
     assertKnockReader(input.knockLive, foldPending);
     const same = input.same ?? ((a, b) => a === b);
     const records = [...(input.records ?? [])].sort((a, b) => (a.pos ?? 0) - (b.pos ?? 0));
-    const items = [...promiseItems(records, input.timeline ?? {}, same), ...todoItems(records, input.messages ?? [], input.board ?? {}, input.timeline ?? {}, input.userName, same, input.boardAt ?? null, input.rosterNames ?? []), ...ruleItems(records, input.timeline ?? {}), ...moneyItems(records, input.named ?? [], input.rosterNames ?? input.named ?? [], input.relation ?? null), ...menuItems(input.menu), ...errandItems(input.awayPlans, input.board), ...contactItems(input.contacts, input.messages ?? [], { anchors: input.anchors ?? null, arrivals: input.arrivals ?? [], knockLive: input.knockLive, confirmFloor: input.confirmFloor ?? null }), ...matterItems(records)];
+    const moneyLedger = buildLedger(records, { named: input.named, roster: input.rosterNames, cast: input.cast, relation: input.relation, messages: input.messages, history: input.history });
+    const items = [...promiseItems(records, input.timeline ?? {}, same), ...todoItems(records, input.messages ?? [], input.board ?? {}, input.timeline ?? {}, input.userName, same, input.boardAt ?? null, input.rosterNames ?? []), ...ruleItems(records, input.timeline ?? {}), ...moneyItems(moneyLedger), ...menuItems(input.menu), ...errandItems(input.awayPlans, input.board), ...contactItems(input.contacts, input.messages ?? [], { anchors: input.anchors ?? null, arrivals: input.arrivals ?? [], knockLive: input.knockLive, confirmFloor: input.confirmFloor ?? null }), ...matterItems(records)];
     const byId = new Map(items.map(item => [item.id, item]));
     // 同一件几处来源：口袋和约定对得上（规划者写明了跟着哪件，或题目、露面、用在和约定说的是一回事），两边互相记着对方的编号
     for (const p of items.filter(x => x.kind === '约定')) for (const row of arr(input.menu)) {
@@ -292,7 +274,8 @@ export function pendingFor(store, records, chatKey, { anchor = null, present = [
     let awayPlans = {};
     try { awayPlans = JSON.parse(meta.away) ?? {}; } catch {}
     const userName = [...messages].reverse().find(m => m.is_user)?.name ?? null;
-    const rosterNames = (store.getCast?.(setupKeyOfChat(store, chat)) ?? []).map(e => e.name).filter(Boolean);
+    const cast = store.getCast?.(setupKeyOfChat(store, chat)) ?? [];
+    const rosterNames = cast.map(e => e.name).filter(Boolean);
     const rel = store.relationsOf?.(setupKeyOfChat(store, chat));
     const relation = rel ? normalizeRelations(rel) : null;
     const same = (a, b) => sameName(a, b, rosterNames) || (!!relation && !!personOf(relation, a, rosterNames) && personOf(relation, a, rosterNames) === personOf(relation, b, rosterNames));
@@ -300,7 +283,6 @@ export function pendingFor(store, records, chatKey, { anchor = null, present = [
     // 结算写下的"要来联系"：按名册认人——以前有用别名记下的（试玩 10/12：等着没人接那条路写成了短名，名册里是全名，
     // 认不出"他后来自己进了场""这条用掉了"，一条早该作废的消息每轮都挂着）；同一个人有几笔，留最新那笔
     const contacts = [];
-    const cast = store.getCast?.(setupKeyOfChat(store, chat)) ?? [];
     const keyed = new Map();
     const prefix = `settled_contact:${chatKey}:`;
     let rows = [];
@@ -318,7 +300,7 @@ export function pendingFor(store, records, chatKey, { anchor = null, present = [
     let anchors = null, arrivals = [];
     try { anchors = meta.anchors ? JSON.parse(meta.anchors) : null; } catch {}
     try { arrivals = JSON.parse(meta.arrivals || '[]') ?? []; } catch {}
-    const value = foldPending({ records: visible, menu, awayPlans, contacts, anchors, arrivals, knockLive: store.knockLiveFor?.(chatKey), confirmFloor: confirmFloorOf(store, chatKey), board, boardAt, timeline: timeline ?? {}, messages, userName, rosterNames, relation, named: namedParties(store.getCast?.(setupKeyOfChat(store, chat)) ?? [], userName), same, homes: lifeSheet(visible).homes });
+    const value = foldPending({ records: visible, menu, awayPlans, contacts, anchors, arrivals, knockLive: store.knockLiveFor?.(chatKey), confirmFloor: confirmFloorOf(store, chatKey), board, boardAt, timeline: timeline ?? {}, messages, userName, rosterNames, cast, relation, named: namedParties(cast, userName), history: store.historyOf?.(chatKey), same, homes: lifeSheet(visible).homes });
     pendingCache.set(key, value);
     while (pendingCache.size > 32) pendingCache.delete(pendingCache.keys().next().value);
     return value;

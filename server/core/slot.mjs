@@ -1458,10 +1458,13 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
         const goods = [...prices.items.map(e => ({ ...e, scope: scopeOf(e) })), ...prices.gear.map(e => ({ ...e, scope: scopeOf(e, 'gear') })), ...shady];
         add(0, standingLines(table, who, { jobs: giving && talksJobs(talk), items: goods }), 'recall', 'person');
       }
-        const closedMoney = new Set((pendingLedger?.items ?? []).filter(x => x.kind === '钱' && x.status === '办了').map(x => x.source?.id).filter(x => x != null));
-        add(0, moneyLines(buildLedger(visible, { knower: name, named: namedParties(roster, [...store.currentMessages(chatKey)].reverse().find(m => m.is_user)?.name), roster: rosterNames, relation: rel }), { name, when: material.when, currency: table?.currency ?? '', involves: present, closed: closedMoney, roster: rosterNames, relation: rel }), 'recall', 'person');
+        const messages = store.currentMessages(chatKey);
+        const asOf = visible.at(-1)?.pos ?? -1;
+        const identity = { roster: rosterNames, cast: active, relation: rel, history: store.historyOf?.(chatKey) };
+        const ledger = buildLedger(visible, { knower: name, named: namedParties(roster, messages.findLast(m => m.is_user && m.pos <= asOf)?.name), messages, ...identity });
+        add(0, moneyLines(ledger, { name, when: material.when, currency: table?.currency ?? '', involves: present, ...identity }), 'recall', 'person');
         // 手上还剩多少（N-266）：他自己的；开局单写了他知道谁开场有多少的，那个人的（按他知道的进出算）
-        const left = balanceLines(visible, { name, start: store.setupOf?.(setupKeyFor(store, chatKey))?.data?.钱 ?? [], currency: table?.currency ?? '', roster: rosterNames, relation: rel });
+        const left = balanceLines(visible, { name, start: store.setupOf?.(setupKeyFor(store, chatKey))?.data?.钱 ?? [], currency: table?.currency ?? '', messages, ...identity });
         if (left.length) add(0, ['手上的钱（按记下的进出算的大概数）：', ...left], 'recall', 'person');
     }
 
@@ -1483,7 +1486,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
     const openIdeaIds = new Set(records.openIdeas(chatKey).map(r => r.id));
     const closenessOf = (person, entry = roleOf(roster, person)) => closeness({ name: person, userName, entry, records: visible, dayOf, lastPos, openIdeaIds });
     const boardPresent = board?.people?.filter(p => p.status === 'present' || p.status === 'remote').map(p => p.name) ?? null;
-    const people = () => absentPeople({ records: visible, messages, present: boardPresent ?? present, userName, roster, openIdeaIds, closenessOf, dayOf, timeScale: ts });
+    const people = () => absentPeople({ records: visible, messages, present: boardPresent ?? present, userName, roster, openIdeaIds, closenessOf, dayOf, timeScale: ts, history: store.historyOf?.(chatKey) });
 
     // 用户用 /写 /玩 说的这阵子想要的（原话）：同一个剧情日、30 条以内有效，换了一天或过了就退场。
     const seenToday = seenDayOf(lastPos + 0.5);   // 离开记在最后那条之后半格：回来由角色先开口时，今天已经是离开之后
@@ -3311,7 +3314,8 @@ export function promisesNow(store, records, chatKey, { visible, messages, dayOf,
     // 办了没人记了结的（用户 10/8）：办的人名下有一条说的是同一件的"做"，也算关上
     const closed = new Set([...closedAt.keys(), ...twins, ...settledByDoing(visible.filter(r => r.promise && !closedAt.has(r.id) && !twins.has(r.id)), visible, { dayOf, same }).keys()]);
     const start = setup?.钱 ?? [];
-    const balance = who => balances(visible, { start, people: [who], roster: rosterNames, relation: rel }).find(x => same(x.name, who))?.now ?? null;
+    const cast = store.getCast?.(setupKeyFor(store, chatKey)) ?? [], history = store.historyOf?.(chatKey);
+    const balance = who => balances(visible, { start, people: [who], roster: rosterNames, cast, relation: rel, messages, history }).find(x => same(x.name, who))?.now ?? null;
     let told = {};
     try { told = JSON.parse(store.getMeta?.(`promise_told:${chatKey}`) ?? '{}'); } catch {}
     const allStages = visible.filter(r => r.promise && !closed.has(r.id))
@@ -3773,7 +3777,7 @@ export function storyContext(store, records, chatKey, { present = null, through 
     // 规划者看的材料也用场记那一种说"哪天"的写法（timeline.timeTag）
     const when = r => timeTag(dayOf(r.pos), { start: time.start, today, timeScale: ts, withOrdinal });
     return { chat, visible, messages, lastPos, dayOf, today, timeline: time, firm: { today: time.firmToday, dayOf: time.firmDayOf }, ts, userName, present: here, roster, openIdeaIds, closenessOf, when,
-        people: () => absentPeople({ records: visible, messages, present: here, userName, roster, openIdeaIds, closenessOf, dayOf, timeScale: ts }) };
+        people: () => absentPeople({ records: visible, messages, present: here, userName, roster, openIdeaIds, closenessOf, dayOf, timeScale: ts, history: store.historyOf?.(chatKey) }) };
 }
 
 // 顺逆、松紧所需的现有读口。计划的历史写法由回放工具和产品共用。
@@ -4015,7 +4019,7 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
         loose: looseEnds(s.visible, { present: s.present, lastPos: s.lastPos, window: 300 }).map(l => ({ ...l, when: s.when({ pos: l.pos }) })),
         // 碰上了、还没下文的事（matters.mjs）：规划给它排后续，来由照它
         matters: matterBrief(s.visible, { when: s.when }),
-        money: moneyLines(buildLedger(s.visible, { roster: castNames, relation: rel }), { name: '全局', when: s.when, max: 8, roster: castNames, relation: rel }).slice(1),
+        money: moneyLines(buildLedger(s.visible, { named: namedParties(s.roster, s.userName), roster: s.roster.map(entry => entry.name).filter(Boolean), cast: s.roster, relation: rel, messages: s.messages, history: store.historyOf?.(chatKey) }), { name: '全局', when: s.when, max: 8, roster: castNames, relation: rel }).slice(1),
         absent: s.people().map(p => ({ ...p, level: s.closenessOf(p.person).level, lastSeen: p.lastPos < 0 ? '（还没出场，never）' : relativeDay(s.today - s.dayOf(p.lastPos), s.ts),
             status: [personState(p.person)?.status ?? (p.lastPos < 0 ? 'never' : '外头'), personState(p.person)?.way, personState(p.person)?.place ? `确知在${personState(p.person).place}` : null].filter(Boolean).join('，') })),
         menu, handovers, bringNext: last?.bring_next ? JSON.parse(last.bring_next) : [],
@@ -4272,7 +4276,7 @@ export function driveMaterial(store, records, chatKey, { seeds = [], prices = nu
         add('人', `mind:${plan?.id}:${p.谁}`, [p.谁], [p.想干, p.下一步, mind].filter(Boolean).join('；'), { kind: '候选', pos: plan?.anchor_pos });
     }
     const recentRelations = new Set([...currentRelations(null, { records: live, roster: names }).dir.values()].map(r => r.id));
-    const moneyMoves = new Set(buildLedger(live, { roster: names, relation: normalizeRelations(store.relationsOf?.(setupKeyOfChat(store, s.chat))) }).moves.map(r => r.id));
+    const moneyMoves = new Set(buildLedger(live, { roster: names, cast: s.roster, relation: normalizeRelations(store.relationsOf?.(setupKeyOfChat(store, s.chat))), messages: s.messages, history: store.historyOf?.(chatKey) }).moves.map(r => r.id));
     for (const r of live) {
         const who = owner(r);
         if (r.type === '余波' && afterLines([r], { name: who[0], dayOf: s.dayOf, today: s.today, lastPos: s.lastPos + 1, recent: 0, timeScale: s.ts }).length)

@@ -17,7 +17,7 @@ const QUIET = new Set(['路过', '不用']);
 // 每个不在场、会来找人的人：上次露面在哪、他那边还挂着哪些和在场的人有关的事。
 // closenessOf(person, entry) → { score }：亲疏分（cast.closeness），给了就用它排先后，没给按档位。
 // timeScale：这一局的时间尺度（章程 G2），交代过期按它（天尺度两周）
-export function absentPeople({ records, messages, present, userName = null, openIdeaIds = new Set(), roster = [], closenessOf = null, maxThreads = 3, dayOf = null, timeScale = undefined }) {
+export function absentPeople({ records, messages, present, userName = null, openIdeaIds = new Set(), roster = [], closenessOf = null, maxThreads = 3, dayOf = null, timeScale = undefined, history = null }) {
     const here = new Set([...present, userName].filter(Boolean));
     const lastSpoke = new Map();
     for (const m of messages) if (!m.is_user && m.name) lastSpoke.set(m.name, m.pos);
@@ -31,7 +31,7 @@ export function absentPeople({ records, messages, present, userName = null, open
         const entry = roleOf(roster, person);
         if (entry && QUIET.has(entry.role)) continue;
         const seen = records.filter(r => knowsByName(r, person));
-        const ledger = buildLedger(records, { knower: person, named: namedParties(roster, userName), roster: roster.map(e => e.name) });
+        const ledger = buildLedger(records, { knower: person, named: namedParties(roster, userName), roster: roster.map(e => e.name), cast: roster, messages, history });
         const openMoney = new Set([...ledger.debts, ...ledger.deals, ...ledger.quotes].map(r => r.id));
         // 碰上了、还没下文的事，他和在场的人（玩家）都知道的，也算他那边挂着的事（章程 #2：来联系得有这样的由头）
         const sharedOpen = r => isOpenMatter(r) && r.matter.kind !== LEAD && r.matter.kind !== INTENT && [...here].some(n => knownIn(r.audience, n));

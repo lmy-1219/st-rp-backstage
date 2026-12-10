@@ -3,7 +3,7 @@
 // 一条只装一件事；被拦下的也留痕不丢。
 import { doorMark } from './door.mjs';
 import { DEFAULT_STRIP } from './config.mjs';
-import { parseAmount, amountsIn, STAGES } from './money.mjs';
+import { parseAmount, amountsIn, STAGES, moneyEvidence } from './money.mjs';
 import { factionLedger } from './factions.mjs';
 import { KINDS as PROMISE_KINDS, OUTCOMES } from './promises.mjs';
 import { LINK_KINDS, similar } from './records.mjs';
@@ -13,7 +13,7 @@ import { callAudienceOf, isPrivate, visOf, visibleTo } from './visibility.mjs';
 import { sourceMessage } from './source-basis.mjs';
 import { presentIn } from './landing.mjs';
 import { MENU_EVIDENCE_PROTOCOL, menuEvidenceVersion, menuSource, actualMenuRecord, quotedMenuRecord } from './menu-evidence.mjs';
-import { messageIn } from '../extension/source-valid.mjs';
+import { messageIn, sameSource } from '../extension/source-valid.mjs';
 
 import { registerPromptDefaults, promptText } from './prompt-slots.mjs';
 export const TYPES = ['说', '心里', '做', '想法', '改变', '时间', '了结', '钱', '关系', '协议', '归属', '立场', '余波'];
@@ -74,7 +74,7 @@ export const SYSTEM_PROMPT = `你在给一部长篇角色扮演做"记账"。这
 - 型为"余波"时加"对谁"（这股劲冲着谁；没有就不填）、"多重"（照起因算，不照他这条演得多凶算：1＝小，过一会儿就散；2＝明显；3＝重：翻脸、被拒、挑明、认错、生死关头）和"等到"（这股劲要等到什么才过去，一句：对方宽慰他、道歉、说开了；看见对方高兴起来；那件事有了着落）。
 - 型为"归属"时加"谁"、"明面"（他对外是哪一方的人）、"实际"（他实际替哪一方做事）；明面、实际都只写那一方的名字（人名或势力名），不写一句话。
 - 型为"立场"时加"甲""乙"（两个势力的名字）、"公开"（外人看到的甲对乙的关系，一句）、"实际"（甲对乙实际的关系，一句；和公开一样就照抄）。
-- 型为"钱"时加："付款人"、"收款人"（人名，对外付给商家、诊所等就写那个地方或"外人"，看不出来写"不明"）；"金额"（照原文的写法抄，比如"两百万""1,500""三十"，原文带着币种就带上）；"阶段"："报价"（开价、谈价，还没定）/"说定"（答应了，钱还没动）/"付了"（钱已经从付款人到了收款人手上）/"欠着"（借的、垫的、赊的）/"还了"（还欠款）/"花了"（买东西、付给外人）/"得了"（抢来、捡来、赢来的，赏金、卖东西得的——没有付款人也记，"付款人"写"外人"或"不明"）；按月、按年反复付的加"每期"（照原文写，如"每月"）。收款人、付款人是没卡的人时写原文里的叫法（"维修工""摊主"），别一条写叫法、一条写"外人"。
+- 型为"钱"时加："付款人"、"收款人"（人名或原文里的叫法，对外付款可写商家或"外人"，看不出来写"不明"）；"金额"照原文抄，带币种就保留；"阶段"用"报价"／"说定"／"付了"／"欠着"／"还了"／"花了"／"得了"，按期付的加"每期"。角色甲开价，角色乙还没答应，那是报价；两边答应才是说定。实付记谁出的、给了谁，钱袋换手只是转交或保管，记成做过的事，不再付一次。先垫上，日后满足条件才追偿，不是眼下欠着；免了或抵了哪一笔，用"了结"对应原项，写清免了多少、还有没有余款，别另起一笔待付。有原文指回同一笔，才用"对应"接旧账，原话写进"引"。
 
 关系有了实质变化要记成"关系"型，"内容"写成一句平实的事实，比如"某某和某某有了亲密关系""两人第一次一起过夜"；不写"性关系""做爱"这类直白的词（记下的话会交给前台模型，直白的词会让它整条拒收），具体过程不写，引文挑不露骨的那句。亲密场面里的调情、情话、身体描写不记，除非说出了以后还会被提起的事（过去的经历、承诺、身体上真实的变化）。
 
@@ -316,7 +316,11 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
     // 实测"某某说她没钱了"和"某某说她身上装着个零件"被拉丁字母的人名撑成了"几乎一样"。
     const SAME = 0.7;
     const gist = (t, names) => { let s = String(t ?? ''); for (const n of names) if (n) s = s.split(n).join(''); return s.replace(/^(说|称|答|问|提出|提议)/, '').replace(/[\s\p{P}]/gu, ''); };
-    const twice = r => {
+    const twice = (r, message) => {
+        if (r.type === '钱') return [...recent, ...accepted].find(old => old.type === '钱' && !old.source_unknown
+            && sameSource(Number.isInteger(old.pos) ? old : old.sourceInstance, message)
+            && old.money?.stage === r.money.stage && old.money.from === r.money.from && old.money.to === r.money.to
+            && old.money.amount === r.money.amount && old.quotes?.some(quote => r.quotes.includes(quote)));
         const names = [r.holderName, r.holder, ...r.audience].filter(Boolean);
         const mine = gist(r.text, names);
         return mine.length >= 8 && [...recent, ...accepted].find(o => o !== r && (o.holder === r.holder || o.holder_name === r.holderName) && gist(o.text, names).length >= 8 && similar(gist(o.text, names), mine) >= SAME);
@@ -413,7 +417,7 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
         if (record.type === '改变' && record.duration === '当场') { reject('当场就完的不算改变（事本身记"做"）'); continue; }
         // 对账：和旧账是同一件的不再记一条（模型说的，或者字面几乎一样的）
         const dup = record.links.find(l => l.kind === '同一件');
-        if (dup) { reject(`和 #${dup.to} 是同一件`); continue; }
+        if (dup && record.type !== '钱') { reject(`和 #${dup.to} 是同一件`); continue; }
         record.links = record.links.filter(l => LINK_KINDS.includes(l.kind));
         // 接猜测的（证实、否定，或者回答、改掉了一条猜测）：猜的那个人得在这条里——他不在场，真相照记，他的猜测不动
         record.links = record.links.filter(l => {
@@ -510,6 +514,16 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
             reject(why); continue;
         }
         record.quotes = good;
+        if (record.type === '钱') {
+            const quote = good.join('；');
+            const role = moneyEvidence(record, { quote, source: body });
+            if (role === 'offer') record.money.stage = '报价';
+            else if (role) {
+                reject('不是新的付款或欠款：经手和待追偿记事实，免除或已抵扣接原项了结');
+                continue;
+            }
+            if (record.ideaRef != null && !linkIds.has(record.ideaRef)) record.ideaRef = null;
+        }
         // 说出口的才记"说"：引文全在括号里的是动作或心里话（用户 10/2：括号里也有砸椅子这种事实，所以只拦"说"，让模型改记成"做"或"心里"）
         if (record.type === '说' && good.every(q => inBrackets(flat, squash(q)))) { reject('引文都在括号里，不是说出口的：动作记"做"，没说出口的记"心里"'); continue; }
         // 猜的：内容得写成"某某猜……"；引文是猜测（听这动静、八成、看样子）而内容写成了别人的事的，看得出是猜的就标上，看不出就不记
@@ -521,7 +535,7 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
         const named = [...presenceOf(m), ...remoteWays(remoteOf(m.pos)).keys()];
         record.keys = cleanKeys(item?.['检索词'], named);
         record.wide = cleanKeys(item?.['宽'], named).filter(k => !record.keys.includes(k)).slice(0, 4);
-        const same = twice(record);
+        const same = twice(record, m);
         if (same) {
             // 这一段里的另一条已经收了：它接上的旧账并到那条上，别跟着丢（实测：两条几乎一样的，只有被拦的那条写了"改掉"）
             if (!same.id && record.links.length) same.links = [...same.links, ...record.links.filter(l => !same.links.some(x => x.to === l.to && x.kind === l.kind))];

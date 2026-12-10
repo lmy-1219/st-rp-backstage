@@ -212,6 +212,12 @@ export const knowsByName = (r, name, same = eq) => !!r && !!name && (same(r.hold
 // 开局单那一行（玩家写的话，名字只用来找人，总规则集第 2 条）：他是那人、「谁知道」里有他、或写着所有人
 export const knowsSetupRow = (x, name, same = eq) => !!name && (same(x?.谁, name) || (x?.谁知道 ?? []).includes('所有人') || knownIn(x?.谁知道, name, same));
 
+// 调用方已按来源主件取到原字，逐字核对这一楼的引文。
+export function verifiedQuotes(record, message) {
+    if (record.source_unknown || typeof message?.text !== 'string') return [];
+    return (record.quotes ?? []).filter(quote => typeof quote === 'string' && quote.trim() && message.text.includes(quote));
+}
+
 // record 须是已过现有来源检查的普通账，audience 须是当前投影后的数组。
 // presentAt(avatar, pos)：在场主件的读口，由 store.recordKnowledgeFor 传进来；同名多卡时那一楼在场的才算听到（批 5，第 5 条）。没给（系统不管的窗）照旧拿不准。
 export function decideRecordKnowledge(record, reader, { speakerName, names, sourceOf, same, userName, projected, stableNameAt = () => projected, presentAt = null }) {
@@ -470,6 +476,7 @@ export function openRecords(db) {
         for (const r of out) Object.defineProperty(r, TEXT_PARTS, { value: recordParts(r) });
         for (const r of out) {
             Object.defineProperty(r, 'raw_text', { value: r.text });
+            if (outgoing.has(r.id)) Object.defineProperty(r, 'record_links', { value: outgoing.get(r.id) });
             // 只说了"这条规矩他认""那件事她答应了"的（用户 10/8：前台看不出认的是哪条，规矩的内容和这句分开给，会误会）：
             // 它接上的那条（回答、改掉……）就是"这条"，读出来带上那条说的是什么
             const ref = DANGLING.test(r.text) ? (outgoing.get(r.id) ?? []).map(l => targetOf(l.to)).find(Boolean) : null;
@@ -522,7 +529,7 @@ export function openRecords(db) {
         const live = rows.flatMap(r => {
             const links = q('select to_id, kind from record_links where from_id = ?').all(r.id);
             return (links.length ? links : r.type === '了结' ? [{ to_id: r.idea_ref, kind: null }] : []).flatMap(link => {
-                const target = byId.get(r.idea_ref ?? link.to_id);
+                const target = byId.get(link.to_id);
                 if (!target) return [];
                 return [{ ...r, ...link, target_kind: target.todo_kind, target_promise: target.promise, target_matter: target.matter }];
             });
