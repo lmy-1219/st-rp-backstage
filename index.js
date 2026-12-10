@@ -534,11 +534,56 @@ export function planSupplyHtml(rows, esc) {
         让路: '先等别的事过去', 可用: '等合适的时候带进戏里', 待应答: '已经露面，在等回应', 退出: '这件事已经排不上了' };
     return (rows ?? []).map(row => `<li>${esc(row.title)} · ${esc(row.reason ?? wording[row.kind])}</li>`).join('');
 }
-export function planRevealHtml(p, esc) {
+export function planRevealHtml(p, esc, start = null) {
     const ended = new Set(['void','expired','sunk','sunk_told','used']);
     const current = (p.menu ?? []).filter(m => !ended.has(m.status)), old = (p.menu ?? []).filter(m => ended.has(m.status));
     const statuses = { waiting: '还没放出来', pocket: '在口袋里', shown: '拿出来了', kept: '留下了', used: '用上了', sunk: '沉底了', sunk_told: '沉底了', void: '不成立了，撤了', expired: '没赶上，过期了' };
-    const row = m => `<div style="margin:.5em 0"><b>${esc(m.who)}「${esc(m.title)}」</b> <small>（第 ${esc(String(m.planNumber ?? '？'))} 份${m.currentPlan ? '，当前生效' : ''}；${esc(statuses[m.status] ?? m.status)}，第 ${m.ready_day + 1} 天起${m.after_title ? `，在「${esc(m.after_title)}」之后` : ''}）</small><br>露面：${esc(m.surface)}<br>应答：${esc(m.respond)}<br>沉底：${esc(m.sink ?? '')}${m.know ? `<br><small>知情：${esc(m.know)}</small>` : ''}</div>`;
+    const opening = /^(\d{1,5})-(\d{1,2})-(\d{1,2})$/.exec(start?.日期?.trim());
+    const unit = start?.尺度?.单位;
+    const dateAt = offset => {
+        if (!opening || !Number.isInteger(offset)) return '';
+        const [, y, month, d] = opening.map(Number);
+        if (month < 1 || month > 12 || d < 1 || d > 31) return '';
+        if (unit === '年') return `${y + offset}年`;
+        if (unit === '月') {
+            const monthIndex = y * 12 + month - 1 + offset;
+            return `${Math.floor(monthIndex / 12)}年${((monthIndex % 12) + 12) % 12 + 1}月`;
+        }
+        const days = unit === '小时' ? Math.floor(offset / 24) : offset;
+        if (start.纪年?.length) {
+            const serial = (y * 12 + month - 1) * 30 + Math.min(d, 30) - 1 + days;
+            return `${Math.floor(serial / 360)}年${((Math.floor(serial / 30) % 12) + 12) % 12 + 1}月${((serial % 30) + 30) % 30 + 1}日`;
+        }
+        const date = new Date(0);
+        date.setUTCFullYear(y, month - 1, d);
+        if (date.getUTCMonth() !== month - 1) return '';
+        date.setUTCDate(d + days);
+        return `${date.getUTCFullYear()}年${date.getUTCMonth() + 1}月${date.getUTCDate()}日`;
+    };
+    const ordinal = raw => {
+        const value = raw.normalize('NFKC').replaceAll('〇', '零').replaceAll('两', '二');
+        if (/^\d+$/.test(value)) return Number(value);
+        const digits = '零一二三四五六七八九';
+        const units = { 十: 10, 百: 100, 千: 1000 };
+        let total = 0, section = 0, digit = 0;
+        for (const c of value) {
+            if (digits.includes(c)) digit = digits.indexOf(c);
+            else if (c === '万') { total += (section + digit || 1) * 10000; section = 0; digit = 0; }
+            else { section += (digit || 1) * units[c]; digit = 0; }
+        }
+        return total + section + digit;
+    };
+    const when = m => {
+        const date = dateAt(m.ready_day);
+        if (!date) return `第 ${m.ready_day + 1} 天起`;
+        const base = Number.isInteger(start.第几天) && start.第几天 > 0 ? start.第几天 : 1;
+        const trigger = String(m.trigger?.time ?? '').replace(/第\s*([\d０-９]+|[零〇一二两三四五六七八九十百千万]+)\s*天(?![后以之])/g, (_, n) => dateAt(ordinal(n) - base));
+        if (!trigger) return `${date}起`;
+        const sameDay = trigger.startsWith(date) ? trigger.slice(date.length).trim() : trigger;
+        if (!sameDay || /^(?:早上|上午|中午|下午|傍晚|晚上|深夜|凌晨)$/.test(sameDay)) return `${date}${sameDay}起`;
+        return `${date}起，触发时间 ${trigger}`;
+    };
+    const row = m => `<div style="margin:.5em 0"><b>${esc(m.who)}「${esc(m.title)}」</b> <small>（第 ${esc(String(m.planNumber ?? '？'))} 份${m.currentPlan ? '，当前生效' : ''}；${esc(statuses[m.status] ?? m.status)}，${esc(when(m))}${m.after_title ? `，在「${esc(m.after_title)}」之后` : ''}）</small><br>露面：${esc(m.surface)}<br>应答：${esc(m.respond)}<br>沉底：${esc(m.sink ?? '')}${m.know ? `<br><small>知情：${esc(m.know)}</small>` : ''}</div>`;
     const lines = [...new Set(current.map(m => m.line ?? ''))];
     const rows = lines.map(l => `${l ? `<h4>${esc(l)}</h4>` : ''}${current.filter(m => (m.line ?? '') === l).map(row).join('')}`).join('');
     const n = p.node, head = n ? [n.局面 && `<p><b>局面</b>：${esc(n.局面)}</p>`, `<p><b>这个节点</b>：${esc(n.目标 || p.goal || '')}${n.跨度 ? `（大概${esc(n.跨度)}）` : ''}</p>`, (n.算成 || n.落空) && `<p><small>算成：${esc(n.算成 || '—')}；落空：${esc(n.落空 || '—')}</small></p>`, n.线?.length && `<p>${n.线.map(l => `<b>${esc(l.名)}</b>：${esc(l.走向)}`).join('<br>')}</p>`, n.往后?.length && `<p><small>往后：${n.往后.map(esc).join('；')}</small></p>`].filter(Boolean).join('') : `<p>${esc(p.goal ?? '（还没有）')}</p>`;
@@ -3308,7 +3353,12 @@ export function pendingTasksHtml(rows) {
 }
 export function sceneCardHtml(board, roster = [], date = null, stale = false) {
     if (!board) return '<p>场面尚未读取，请查看接入与读取状态。</p>';
-    const time = [date?.full || date?.label || (board.time?.day != null ? `第 ${board.time.day + 1} 天` : ''), board.time?.part].filter(Boolean).join(' · ');
+    const labels = (date?.full || date?.label || '').split(' · ').filter(Boolean);
+    // 有日历的标签依次是日期、日序、时段和天气，场面卡只显示日期、时段和天气。
+    if (/年(?:$|[\d\s正腊一二三四五六七八九十])/.test(labels[0] ?? '') && /第\s*\d+\s*(?:天|个月|年|个小时)$/.test(labels[1] ?? '')) labels.splice(1, 1);
+    if (!labels.length && board.time?.day != null) labels.push(`第 ${board.time.day + 1} 天`);
+    if (board.time?.part && !labels.includes(board.time.part)) labels.push(board.time.part);
+    const time = labels.join(' · ');
     const people = (board.people ?? []).filter(p => ['present', 'remote'].includes(p.status)).map(p => {
         const live = activeRoster(roster);
         const entry = p.avatar ? live.find(e => e.avatar === p.avatar) : live.filter(e=>e.name===p.name).length===1 ? live.find(e=>e.name===p.name) : null;
@@ -3976,8 +4026,10 @@ function mountPanel() {
             }
             if (action === 'plan-reveal') {
                 if (!(await ctx().callGenericPopup('幕后规划会剧透：接下来排着什么事、谁会来。确定要看？', ctx().POPUP_TYPE.CONFIRM))) return;
-                const p = await api('plan', { chatKey: state.chatKey, reveal: true });
-                await ctx().callGenericPopup(planRevealHtml(p, escapeHtml), ctx().POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true });
+                const chatKey = state.chatKey;
+                const [p, setup] = await Promise.all([api('plan', { chatKey, reveal: true }), api('setup', { chatKey }).catch(() => null)]);
+                if (state.chatKey !== chatKey) return;
+                await ctx().callGenericPopup(planRevealHtml(p, escapeHtml, setup?.confirmed?.data?.时间), ctx().POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true });
             }
             if (action === 'toggle' && state.status) {
                 await changeWindowEnabled(!state.status.enabled, body => api('enabled', body), body => api('status', body));

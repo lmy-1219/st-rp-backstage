@@ -82,7 +82,7 @@ const leadCandidateReady = (lead, menu, today, move = null, evidence = {}) => le
 
 // 该升级的那几件（折一次时）：活动还排着、在口袋里，到了它那一格的前一格（只有当格的就当格），引子还没拿出来，也还没升级过。
 // canDoor(引子)：挂得上门（找上门、牵头的人有卡又不在场）。返回 [{ event, lead, how: 'door'|'line' }]
-export function leadSteps(menu = [], { today, part = null, node = null, done = {}, moves = [], canDoor = () => false, visible = [], messages = [] } = {}) {
+export function leadSteps(menu = [], { today, start = null, part = null, node = null, done = {}, moves = [], canDoor = () => false, visible = [], messages = [] } = {}) {
     const out = [], leads = new Set();
     if (!Number.isFinite(today)) return out;
     for (const m of menu) {
@@ -90,7 +90,7 @@ export function leadSteps(menu = [], { today, part = null, node = null, done = {
         if (today < m.ready_day - 1 || today > m.ready_day) continue;
         if (entryFor(m, done, moves)) continue;
         const lead = leadOf(m, menu);
-        if (!leadCandidateReady(lead, menu, today, moveOf(m, moves), { visible, messages }) || !triggerTimeReady(lead, part)) continue;
+        if (!leadCandidateReady(lead, menu, today, moveOf(m, moves), { visible, messages }) || !triggerTimeReady(lead, part, { today, start })) continue;
         if (leadOut(lead, moveOf(m, moves))) continue;
         if (lead && leads.has(lead.id)) { out.push({ event: m, lead, how: 'shared' }); continue; }   // 几件活动共用一个引子：只送一回，后面几件跟着记成升级过
         if (lead) leads.add(lead.id);
@@ -188,7 +188,7 @@ export function moveEvent(store, records, chatKey, m, { to, at, roster = [], pla
 
 // 折一次时（slot.advanceWorld，口袋走完之后）：该升级的升级，知道了却没去的给回音。menu＝套过日子（menuDays）的菜单；
 // 引子到点与回音都只按已确认的日子；挂到门上的入袋也会落库。
-export function eventStep(store, records, chatKey, { menu = [], messages = [], today, firmToday = today, part = null, here = [], roster = [], userName = null, player = [], node = null } = {}) {
+export function eventStep(store, records, chatKey, { menu = [], messages = [], today, firmToday = today, start = null, part = null, here = [], roster = [], userName = null, player = [], node = null } = {}) {
     const last = messages.at(-1);
     if (!last || !menu.length) return { steps: [], echoes: [] };
     const names = roster.map(e => e.name);
@@ -198,7 +198,7 @@ export function eventStep(store, records, chatKey, { menu = [], messages = [], t
     const done = liveMap(read(store, LEADS_KEY(chatKey), {}), messages, store, chatKey);
     const canDoor = lead => entryOf(lead) === '找上门' && !!tidy(lead.who) && lead.who !== WORLD && !herName(lead.who, player)
         && roster.some(e => isCard(e) && same(e.name, lead.who)) && !here.some(n => same(n, lead.who));
-    const steps = leadSteps(menu, { today: firmToday, part, node, done, moves, canDoor, visible: records.visible(chatKey), messages });
+    const steps = leadSteps(menu, { today: firmToday, start, part, node, done, moves, canDoor, visible: records.visible(chatKey), messages });
     for (const s of steps) {
         if (s.how === 'door' && s.lead.status !== 'pocket') store.updateMenu(chatKey, s.lead.id, { status: 'pocket', pocket_day: firmToday, by: '引子', why: '有日子的活动快到了，引子还没送到：挂到门上', at });
         done[s.event.id] = { how: s.how, lead: s.lead?.id ?? null, at, basisDay: firmToday };
@@ -225,7 +225,7 @@ export function markEchoed(store, chatKey, ids = [], at, basisDay = null) {
 
 // 组那一格时（slot.extrasFor）：升级成"下一句"、还没给出去的那几件，放在这一格最前面；给了记在被回的那条上（左滑重来照给，删了那条重给）。
 // 活动已经过去了、撤了，或者引子在升级以后拿出来了：不再给。retime(文字, 写的那一格)：规划写的"明晚"按今天换说法
-export function leadNotice(store, chatKey, { menu = [], messages = [], visible = [], anchorMsg = null, today, part = null, retime = t => t } = {}) {
+export function leadNotice(store, chatKey, { menu = [], messages = [], visible = [], anchorMsg = null, today, start = null, part = null, retime = t => t } = {}) {
     const all = read(store, LEADS_KEY(chatKey), {});
     const rows = [];
     const seen = new Set();
@@ -235,7 +235,7 @@ export function leadNotice(store, chatKey, { menu = [], messages = [], visible =
         const m = menu.find(x => String(x.id) === id);
         if (!m || !LIVE.has(m.status) || afterBlocked(m, menu, x => x.status, { visible, messages }) || (Number.isFinite(today) && m.ready_day < today)) continue;
         const lead = e.lead != null ? menu.find(x => x.id === e.lead) : null;
-        if (!lead || leadOf(m, menu)?.id !== lead.id || !leadCandidateReady(lead, menu, today, m.moved, { visible, messages }) || !triggerTimeReady(lead, part) || seen.has(lead.id)) continue;
+        if (!lead || leadOf(m, menu)?.id !== lead.id || !leadCandidateReady(lead, menu, today, m.moved, { visible, messages }) || !triggerTimeReady(lead, part, { today, start }) || seen.has(lead.id)) continue;
         seen.add(lead.id);
         rows.push({ event: m, lead, text: tidy(retime(lead.surface, lead.said_day)) });
     }

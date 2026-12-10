@@ -1875,7 +1875,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
     const holdWho = camera ? userName : name;
     const pendingHold = pendingPocketRelated.size ? { related: m => pendingPocketRelated.has(`pocket:${m.id}`), label: m => (x => (x && [...(x.who ?? []), ...(x.with ?? [])].some(w => sameName(w, holdWho, rosterNames)) ? x.text : ''))(pendingLedger.items.find(x => x.kind === '约定' && OPEN_PROMISE.has(x.status) && (x.with ?? []).includes(`pocket:${m.id}`))).slice(0, 40) } : null;
     const scenePlace = board?.camera?.place || confirmedScenePlace(messages, store.stateNotesOf?.(chatKey) ?? [], lastPos, userName);
-    const menuLines = drama && store.menuOf ? menuFor(store, chatKey, { records, isCarded: who => !!cardOf(who), speaker: camera ? CAMERA_NAME : name, camera, present, recentUser, userName, today, dayOf, firm: { today, dayOf }, at: lastPos, passive: passiveUser(messages), record: planner?.record !== false, carry, followers: who => (rel ? followersOf(rel, who, rosterNames) : []), face: who => roleOf(roster, who)?.role === '新面孔', stranger: strangerCall(roster, messages),
+    const menuLines = drama && store.menuOf ? menuFor(store, chatKey, { records, isCarded: who => !!cardOf(who), speaker: camera ? CAMERA_NAME : name, camera, present, recentUser, userName, today, start: historyTimeline.start, dayOf, firm: { today, dayOf }, at: lastPos, passive: passiveUser(messages), record: planner?.record !== false, carry, followers: who => (rel ? followersOf(rel, who, rosterNames) : []), face: who => roleOf(roster, who)?.role === '新面孔', stranger: strangerCall(roster, messages),
         faceCard: who => (e => !!e && String(e.avatar).startsWith('face:') && inUse(e))(roleOf(roster, who)),
         giver: who => (p => (givesWork(p) ? giverLine(p, priceOf) : null))(rel ? personOf(rel, who, rosterNames) : null),
         player: [userName, ...(rel && userName ? (p => (p ? [p.名, ...p.又名] : []))(personOf(rel, userName, rosterNames)) : [])].filter(Boolean), hold: promised?.hold ? { related: m => promised.hold.related(m) || !!pendingHold?.related(m), label: m => (promised.hold.party?.(m, holdWho) ? promised.hold.label(m) : '') || pendingHold?.label(m) || '', today: m => !!promised.hold.strong?.(m) && !!promised.hold.party?.(m, holdWho) } : null, keep: m => !!(pendingHold?.related(m) || promised?.keeps?.(m)),
@@ -2047,7 +2047,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
         try {
             const anchorMsg = (anchor ? uptoAnchor(messages, anchor) : messages).at(-1) ?? null;
             const part = timelineFor(store, records, chatKey, messages).part;
-            const notice = leadNotice(store, chatKey, { menu: menuDays(store, store.menuOf(chatKey), dayOf), messages: anchor ? uptoAnchor(messages, anchor) : messages, visible: records.visible(chatKey).filter(r => r.pos <= anchorMsg?.pos), anchorMsg, today, part, retime: (t, said) => (Number.isFinite(said) ? retime(t, said, today, ts) : t) });
+            const notice = leadNotice(store, chatKey, { menu: menuDays(store, store.menuOf(chatKey), dayOf), messages: anchor ? uptoAnchor(messages, anchor) : messages, visible: records.visible(chatKey).filter(r => r.pos <= anchorMsg?.pos), anchorMsg, today, start: historyTimeline.start, part, retime: (t, said) => (Number.isFinite(said) ? retime(t, said, today, ts) : t) });
             const remoteRecipient = recipientRemote(board, name, (a, b) => sameName(a, b, rosterNames));
             for (const { lead } of notice) {
                 if (guard.hidesItem(lead)) continue;
@@ -2247,7 +2247,7 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
             const placeNames = nameFinder(rel, rosterNames);
             // 核验耗尽的件（T140b 第三项）：不进袋、不占容量；入袋和下面的定日递送共用这一份
             const exhausted = supplyEligibility(store, records, chatKey, planner);
-            for (const c of stepPocket(menu, { verified: !!planner?.checkTurn, exhausted, today, part: tl.part, dayOf, at: lastPos, timeScale: scaleFor(store, chatKey), pace: paceFor(store, chatKey), contentTier, stacked, firm: { today, dayOf, periodAt: pocketTime(tl).periodAt }, hold: promised?.hold ?? null, keep: promised?.keeps ?? (() => false), gone, visible: records.visible(chatKey), messages, notHere: m => !nearPlace(m, scenePlace, placeNames) })) {
+            for (const c of stepPocket(menu, { verified: !!planner?.checkTurn, exhausted, today, start: tl.start, part: tl.part, dayOf, at: lastPos, timeScale: scaleFor(store, chatKey), pace: paceFor(store, chatKey), contentTier, stacked, firm: { today, dayOf, periodAt: pocketTime(tl).periodAt }, hold: promised?.hold ?? null, keep: promised?.keeps ?? (() => false), gone, visible: records.visible(chatKey), messages, notHere: m => !nearPlace(m, scenePlace, placeNames) })) {
                 store.updateMenu(chatKey, c.id, c.status === 'pocket' ? { ...c, basisDay: today } : c);
                 if (c.why && (c.status === 'expired' || c.status === 'void')) store.logEvent?.(chatKey, c.status === 'expired' ? 'menu_expired' : 'menu_void', { id: c.id, why: c.why });
             }
@@ -2255,7 +2255,7 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
             // 挂到门上（找上门、牵头的人有卡又不在场），或者下一次开口那一格最前面一句；知道了却没去的，牵头的人镜头外照常办了、排一件回音
             try {
                 const player = [userName, ...(rel && userName ? (p => (p ? [p.名, ...p.又名] : []))(personOf(rel, userName, rosterNames)) : [])].filter(Boolean);
-                const events = eventStep(store, records, chatKey, { menu: menuDays(store, store.menuOf(chatKey), dayOf).filter(m => deliveryVerified(store, chatKey, m, exhausted)), messages, today, firmToday: today, part: timelineFor(store, records, chatKey, messages).part, here, roster, userName, player, node: latestNode(store, chatKey).node });
+                const events = eventStep(store, records, chatKey, { menu: menuDays(store, store.menuOf(chatKey), dayOf).filter(m => deliveryVerified(store, chatKey, m, exhausted)), messages, today, firmToday: today, start: tl.start, part: tl.part, here, roster, userName, player, node: latestNode(store, chatKey).node });
                 // 去随机以后，引子可能已由普通入口进袋；仍保留定日活动的原递送身份。
                 for (const s of events.steps) if (s.how === 'door' && s.lead.status === 'pocket' && !s.lead.pocket_by)
                     store.updateMenu(chatKey, s.lead.id, { status: 'pocket', pocket_day: today, by: '引子', at: { pos: last.pos, fp: last.fp }, basisDay: today });
@@ -2476,7 +2476,7 @@ export function planningInput(store, records, chatKey, { present = null, board =
     context.present = [...new Set([context.userName, ...(board?.people ?? []).filter(p => ['present', 'remote'].includes(p.status)).map(p => p.name)].filter(Boolean))];
     today ??= context.today; dayOf ??= context.dayOf;
     promised ??= promisesNow(store, records, chatKey, { visible: context.visible, messages, dayOf, today, present: context.present, rosterNames: context.roster.map(x => x.name), setup: intimateSetup(store, chatKey) });
-    const scene = { today, dayOf, part: timeline.part, periodAt: pocketTime(timeline).periodAt,
+    const scene = { today, start: timeline.start, dayOf, part: timeline.part, periodAt: pocketTime(timeline).periodAt,
         allowIntimate: intimateAllowed(store, records, chatKey, { present: context.present }),
         contentTier: activeIntimate(intimateSetup(store, chatKey)).length ? promptOptionsFor(store, chatKey).tier : null,
         place: board?.camera?.place || confirmedScenePlace(messages, store.stateNotesOf?.(chatKey) ?? [], context.lastPos, context.userName),
@@ -2683,7 +2683,9 @@ export function beatBrief(store, records, chatKey, input = planningInput(store, 
     const view = planningView(store, records, chatKey, snapshot.through);
     const { breathing, theme } = pulseFor(view.store, view.records, chatKey, { context });
     const trajectory = pulseLines({ breathing, theme }, promptOptionsFor(store, chatKey));
-    return ['【正在演的这一场和刚发生的结果】', JSON.stringify({ 在哪: scene.place, 谁在场: scene.here, 现在: scene.part, 剧情日: scene.today }),
+    const date = dateIn(scene.start, scene.today);
+    const now = date ? { 现在: [date.week, scene.part].filter(Boolean).join('，') } : { 现在: scene.part, 剧情日: scene.today };
+    return ['【正在演的这一场和刚发生的结果】', JSON.stringify({ 在哪: scene.place, 谁在场: scene.here, ...now }),
         ...(trajectory.length ? [PULSE_HEADING, ...trajectory] : []),
         ...context.messages.slice(-6).map(m => JSON.stringify({ 位置: m.pos, 指纹: m.fp, 谁: m.name, 原文: m.text })),
         ...lines(context.visible.filter(r => ['做', '说', '了结', '改变', '关系', '消息'].includes(r.type)).slice(-16).map(record)), ...lines(facts), ...lines((scene.world ?? []).map(r => JSON.stringify(r))),
@@ -3474,7 +3476,7 @@ const focusNodeFor = (store, chatKey) => {
     const last = playModeOf(store, chatKey) === 'full' ? store.lastReadyPlan?.(chatKey) : null;
     return effectivePlanNode(store, chatKey, last);
 };
-export function menuFor(store, chatKey, { records = null, isCarded = () => false, scene = '', partAt = () => null, awaySince = () => false, speaker, present, recentUser, userName, today, dayOf = null, firm = null, at = 0, passive = false, record, carry = null, followers = () => [], giver = () => null, face = () => false, faceCard = () => false, player = [], hold = null, keep = () => false, stranger = () => null, named = () => [], same = () => false, camera = false, carded = () => false, arrive = null, board = null, speakerRow = null, wentOff = null, anchorAt = null, anchorMsg = null, upto = null, given = null, hide = () => false }) {
+export function menuFor(store, chatKey, { records = null, isCarded = () => false, scene = '', partAt = () => null, awaySince = () => false, speaker, present, recentUser, userName, today, start = null, dayOf = null, firm = null, at = 0, passive = false, record, carry = null, followers = () => [], giver = () => null, face = () => false, faceCard = () => false, player = [], hold = null, keep = () => false, stranger = () => null, named = () => [], same = () => false, camera = false, carded = () => false, arrive = null, board = null, speakerRow = null, wentOff = null, anchorAt = null, anchorMsg = null, upto = null, given = null, hide = () => false }) {
     // 在同一条上换了个人开口：前一个人那一步（他那条回复删了）不算，那件回到之前那一步（store.menuOf）
     const allowed = intimateAllowed(store, records, chatKey, { present });
     const allMenu = menuDays(store, store.menuOf(chatKey, { speaker }), dayOf);
@@ -3561,7 +3563,8 @@ export function menuFor(store, chatKey, { records = null, isCarded = () => false
     // 交的那一步就在眼下这一条上、交给的就是他——这一版照样给他，当它还在口袋里
     // 按这一格的锚点认（试玩 10/7：左滑重来时后台里旧的那一版还在，按最后一条认就对不上，又没给）
     const redo = m => m.status === 'used' && m.settled_pos === (anchorAt ?? at) && !!m.settled_by && sameAs(m.settled_by, speaker);
-    const pockets = menu.filter(m => (m.status === 'pocket' || redo(m)) && eligible(m) && mine(m) && triggerTimeReady(m, partAt(at)));
+    const time = { today, start };
+    const pockets = menu.filter(m => (m.status === 'pocket' || redo(m)) && eligible(m) && mine(m) && triggerTimeReady(m, partAt(at), time));
     const offered = [];
     const isDone = isDoneFor(store, records, chatKey);
     const uptoMsgs = upto ?? store.currentMessages?.(chatKey) ?? [];
@@ -3689,7 +3692,7 @@ export function planningView(store, records, chatKey, through = null) {
     };
 }
 
-export function storyContext(store, records, chatKey, { present = null, through = null } = {}) {
+export function storyContext(store, records, chatKey, { present = null, through = null, withOrdinal = true } = {}) {
     ({ store, records } = planningView(store, records, chatKey, through));
     const chat = store.requireChat(chatKey);
     const visible = records.visible(chatKey);
@@ -3708,8 +3711,7 @@ export function storyContext(store, records, chatKey, { present = null, through 
     const closenessOf = (person, entry = roleOf(roster, person)) => closeness({ name: person, userName, entry, records: visible, dayOf, lastPos, openIdeaIds });
     const ts = scaleFor(store, chatKey);
     // 规划者看的材料也用场记那一种说"哪天"的写法（timeline.timeTag）
-    const timeStart = store.setupOf?.(setupKeyOfChat(store, chat))?.data?.时间 ?? null;
-    const when = r => timeTag(dayOf(r.pos), { start: timeStart, today, timeScale: ts });
+    const when = r => timeTag(dayOf(r.pos), { start: time.start, today, timeScale: ts, withOrdinal });
     return { chat, visible, messages, lastPos, dayOf, today, timeline: time, firm: { today: time.firmToday, dayOf: time.firmDayOf }, ts, userName, present: here, roster, openIdeaIds, closenessOf, when,
         people: () => absentPeople({ records: visible, messages, present: here, userName, roster, openIdeaIds, closenessOf, dayOf, timeScale: ts }) };
 }
@@ -3842,15 +3844,18 @@ export function requestPlanNow(store, records, chatKey, planner, { reason = 'use
 }
 
 // 上一份生效规划的三类节奏提醒；只读日志，坏记录跳过。
-function rhythmFor(store, chatKey, planId) {
-    if (!planId || !store.db) return [];
+function rhythmFor(store, chatKey, plan, { timeline, dayOf }) {
+    if (!plan || !store.db) return [];
+    const day = plan.anchor_pos == null ? plan.story_day : dayOf(plan.anchor_pos + 0.5);
     return store.db.prepare("select detail from events where chat_key = ? and kind = 'plan_warnings' order by id").all(chatKey).flatMap(row => {
         let detail;
         try { detail = JSON.parse(row.detail); } catch { return []; }
-        if (detail?.plan !== planId || !Array.isArray(detail.warnings)) return [];
+        if (detail?.plan !== plan.id || !Array.isArray(detail.warnings)) return [];
         return detail.warnings.filter(w => typeof w === 'string' && (
             // T076：老存档里记过"这一份没有意外"，不再往简报里回填（只认下面两类，那一条字面不在其中）
-            /^第 [1-9]\d* 天挤了 /.test(w) || /^(?:今天|第 [1-9]\d* 天)有 (?:[2-9]|[1-9]\d+) 件一整轮的重戏/.test(w)));
+            /^第 [1-9]\d* 天挤了 /.test(w) || /^(?:今天|第 [1-9]\d* 天)有 (?:[2-9]|[1-9]\d+) 件一整轮的重戏/.test(w)))
+            .map(w => w.replace(/^(今天|第 (\d+) 天)/, (label, _, offset) =>
+                Number.isInteger(day) ? dateIn(timeline.start, day + Number(offset ?? 0))?.ymd ?? label : label));
     });
 }
 // 这一局此刻的规划简报（要规划时攒一次；"再试一次"、重启补包时按此刻的账重攒，别拿要规划那会儿的旧简报）。
@@ -3859,7 +3864,7 @@ function rhythmFor(store, chatKey, planId) {
 export function planBrief(store, records, chatKey, { present = null, reason = null, rerollOf = null, verdict = null, thread = null, factionNet = null, sit = null, prices = null, facts = null, prep = [], budget = BRIEF_CHARS, seeds = [], through = null } = {}) {
     const pulseOptions = promptOptionsFor(store, chatKey);
     ({ store, records } = planningView(store, records, chatKey, through));
-    const s = storyContext(store, records, chatKey, { present });
+    const s = storyContext(store, records, chatKey, { present, withOrdinal: false });
     let planningBoard = null;
     try { planningBoard = boardFor(store, records, chatKey, { present: s.present, timeline: timelineFor(store, records, chatKey, s.messages) }); } catch {}
     const personState = name => planningBoard?.people?.find(p => sameName(p.name, name, activeRoster(s.roster).map(e => e.name))) ?? null;
@@ -3919,7 +3924,7 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
         secretLeaks: secretLeakLines(activeLeaks(store, records, chatKey)),
         ...(replaced.size ? { reroll: { titles: rerollTitles, changes: setupChanges.slice(0, 40), more: Math.max(0, setupChanges.length - 40) } } : {}),
         ts: s.ts,
-        rhythm: rhythmFor(store, chatKey, last?.id),
+        rhythm: rhythmFor(store, chatKey, last, s),
         pulse,
         pulseOptions,
         // 玩家的人设（用户 10/12，M 数据约定第 1 条）：扩展交来的，存在 meta persona:<窗口>；简报里【玩家的角色】那一块，没有就不出
@@ -3939,8 +3944,7 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
         story: digest.days, storyCut: digest.cut,
         dice: rollDice(`${chatKey}:${s.lastPos}:${ready.length}`, 3, { ...pulseOptions, turn: !!pulse.turn }),   // 同一处再要一份（比如弄断后接着要）也换一组骰子
         motifs: motifLedger((store.menuOf?.(chatKey) ?? []).filter(m => !unseen(m) && (m.plan_id === last?.id || m.status !== 'waiting'))),
-        // 第几天和消息上的日期标签同一套数法（开局单的"开场是第几天"、日期）；时段单给
-        day: s.today, ...(() => { try { const tl = timelineFor(store, records, chatKey, s.messages); return { start: tl.start, part: tl.part ?? null, clock: clockNow(tl.start, { today: tl.today, part: tl.part ?? tl.coarsePart, seed: tl.seed }) }; } catch { return { clock: null }; } })(),
+        day: s.today, ...(() => { try { const tl = s.timeline; return { start: tl.start, part: tl.part ?? null, clock: clockNow(tl.start, { today: tl.today, part: tl.part ?? tl.coarsePart, seed: tl.seed }) }; } catch { return { clock: null }; } })(),
         prep: prep.filter(Boolean), userName: s.userName, present: [s.userName, ...cast.filter(e => e.status === 'present').map(e => e.name)].filter(Boolean), notes: notes.filter(n => n.kind !== '聊' || n.used_in_plan == null),
         cast,
         // 想法和办事请求一直保留到真正了结；只等答复的待办仍限最近 120 条。
@@ -4161,7 +4165,7 @@ export function advanceImpulse(store, records, chatKey, id, at, { expected = nul
     const contentTier = activeIntimate(intimateSetup(store, chatKey)).length ? promptOptionsFor(store, chatKey).tier : null;
     const scenePlace = board?.camera?.place || confirmedScenePlace(s.messages, store.stateNotesOf?.(chatKey) ?? [], s.lastPos, s.userName);
     const placeNames = nameFinder(rel ? normalizeRelations(rel) : null, names);
-    const gate = pocketGate(menu, { today: s.firm.today, part: timelineFor(store, records, chatKey, s.messages).part, at: s.lastPos, hold: promised.hold, gone, stacked, exhausted: supplyEligibility(store, records, chatKey), pace: paceFor(store, chatKey), timeScale: s.ts, contentTier, visible: s.visible, messages: s.messages, notHere: m => !nearPlace(m, scenePlace, placeNames) });
+    const gate = pocketGate(menu, { today: s.firm.today, start: s.timeline.start, part: s.timeline.part, at: s.lastPos, hold: promised.hold, gone, stacked, exhausted: supplyEligibility(store, records, chatKey), pace: paceFor(store, chatKey), timeScale: s.ts, contentTier, visible: s.visible, messages: s.messages, notHere: m => !nearPlace(m, scenePlace, placeNames) });
     if (!gate.canEnter(id, { ignoreReadyDay: true })) return null;
     store.updateMenu(chatKey, id, { status: 'pocket', pocket_day: s.firm.today, at, by: '兴头', ...(knownWhy && item.who ? { why: knownWhy } : {}) });
     return item;

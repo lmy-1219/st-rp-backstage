@@ -18,9 +18,9 @@ import { diceLines } from './dice.mjs';
 import { PULSE_HEADING, pulseLines, romancePulse } from './pulse.mjs';
 import { profileParts } from './profile.mjs';
 import { RETIRES_POCKET, hisReply } from './store.mjs';
-import { scaleOf, scaleNote, DAY } from './timescale.mjs';
+import { scaleOf, scaleNote, DAY, cnCount } from './timescale.mjs';
 import { paceOf, paceNote, spreadLine } from './tempo.mjs';
-import { dateIn, dayNumber } from './timeline.mjs';
+import { dateIn, dayNumber, internalDayOf, internalDayOfDate } from './timeline.mjs';
 import { sameName } from './setup.mjs';
 import { MENU_EVIDENCE_PROTOCOL, OFFER_HOLD_SPAN, menuEvidenceVersion, menuRecordVersion, menuBoundaryEvidence, citedMenuProof, menuLinkedRecords } from './menu-evidence.mjs';
 import { sameText, messageIn } from '../extension/source-valid.mjs';
@@ -126,6 +126,7 @@ export const EVENT_FIELDS = [
     '进场——这件事怎么来到眼前，三选一：找上门（来电、敲门、楼下撞见、捎来的话，到了日子就能冒出来）；到现场（得有人去了那个地方才碰得上：看房碰上的中介、零件摊、包厢里等着的人）——再写"在哪"（几个字）、"谁去"（实际会去的人）、"由头"（这个人凭眼下知道的事，为什么想去；写本人需要，不预告现场的遭遇）、"路标"（玩家已经知道的去处和理由；还不知道就空着）。到场前需要递由头时，"入戏依据"写 {"本人打算":"姓名"}，或 {"记录":[本次材料中的编号]}；自己的打算只交给本人，已有消息保留是谁怎样知道的；镜头外（玩家不在的时候发生在牵头的人身上，他一个人去办事撞上的——那就是他自己的经历，剧情时间真过去了才算发生，提不提、怎么提由他）。能当着玩家发生的，别写成镜头外。',
     LEAD_NOTE,
     '每件事再说清它是干什么用的、什么时候冒出来、什么时候作废、靠什么还成立、接了不接各落下什么、最多走到哪就算完（用意、触发、时效、前提、接了会怎样、没接会怎样、收尾，写法看最后的样例）——用意只写主线／关系／意外／氛围四个词之一，别写句子；其余几格各一两句，写实在的，别复述露面和触发。没接会怎样也照沉底写，写这件事给局面留下什么。',
+    '触发里的时间照简报写日期和大概时段，比如「11月5日上午」；只写「上午」就是当天上午。',
     '露面条件——正文里出现什么就算这件事露面了，一句，写看得见的动作或话（"他把钥匙交到玩家手上"），不写"办成"；说不清就空着。',
 '收尾——这件事最多走到哪就算完、完了落下什么，一句；写清谁把什么办到哪一步，能对着已发生的事核。过程性的（看病、吃药、复查、办手续、赶路、修东西）办完就收，不排后续。变数——这一场的一个意外（让谁受伤或误判、引出后面的事、逼出一个选择、露出谁的性子、制造笑点），一句，写明它为了什么；要紧的戏默认要写，照直来更好看的才空着。',
     // 用户 10/12：以前这句把事一律往"发生在他身上"推，他自己想干的事写不出来；只管他真不在乎的事
@@ -538,7 +539,7 @@ export function classifySupply(menu, ctx) {
         else if (m.status === 'shown') kind = '待应答';
         else if (verdict.state === '否决') { kind = '退出'; reason = verdict.reason; }
         else if (!entryOf(m) || (entryOf(m) === '到现场' && !m.place)) { kind = '未核'; reason = '还没写清怎么露面'; }
-        else if (ctx.today < m.ready_day || !triggerTimeReady(m, ctx.part) || afterBlocked(m, menu, x => x.status, ctx)) kind = '未到';
+        else if (ctx.today < m.ready_day || !triggerTimeReady(m, ctx.part, ctx) || afterBlocked(m, menu, x => x.status, ctx)) kind = '未到';
         else if (entryOf(m) === '到现场' && !ctx.place) { kind = '未核'; reason = '还不知道镜头在哪儿'; }
         else if (entryOf(m) === '到现场' && !nearPlace(m, ctx.place)) { kind = '不适用'; reason = '还没到这件事发生的地方'; }
         else if (entryOf(m) === '镜头外') { kind = '不适用'; reason = '这件事在镜头外发生'; }
@@ -792,14 +793,14 @@ export function buildBrief(s) {
     const out = [];
     if (s.secretLeaks?.length) out.push(...s.secretLeaks, '');
     const ts = scaleOf(s.ts ?? DAY);
-    // 第几天只用一套数法（三家对比："剧情第 4 天（从这个窗口开头算）……今天是第 7 天"两套并存，三家各数各的）：和消息上的日期标签同一套——
-    // 开局单写了开场是第几天就从那儿数，写了日期就带上几号、星期几
     const start = s.start ?? s.setup?.时间 ?? null;
-    const dayName = d => { const date = dateIn(start, d); return `${ts.nth(dayNumber(start, d))}${date ? `（${date.week}）` : ''}`; };
+    const date = dateIn(start, s.day);
+    const dayName = d => dateIn(start, d)?.week ?? ts.nth(dayNumber(start, d));
+    const setup = date && s.setup?.时间 ? { ...s.setup, 时间: { ...s.setup.时间, 从哪天算: null } } : s.setup;
     const part = s.part ?? (start ? null : s.clock?.now ?? null);
     if (scaleNote(ts)) out.push(scaleNote(ts), '');
     // 节奏口味只在 planSystemOf 的 system 中追加。
-    if (s.setup) out.push(...briefSection(checkIntimate(s.setup, { names: [...(s.cast ?? []).map(x => x.name), s.userName].filter(Boolean) }), { open: s.openReserve ? x => s.openReserve.has(x.名) : null, skipShut: true }), ...(s.setup.玩家性别 === '其他' ? ["玩家的角色不用'他''她'称呼，直接叫名字。"] : []), '');
+    if (setup) out.push(...briefSection(checkIntimate(setup, { names: [...(s.cast ?? []).map(x => x.name), s.userName].filter(Boolean) }), { open: s.openReserve ? x => s.openReserve.has(x.名) : null, skipShut: true }), ...(setup.玩家性别 === '其他' ? ["玩家的角色不用'他''她'称呼，直接叫名字。"] : []), '');
     // 各条线现状（T076）：开局单里的主线、储备线，加上最近几份规划里各排了几件；只摆事实，不评语不命令
     const lineRows = lineStatusLines(s.setup, s.lineHist, { names: (s.cast ?? []).map(x => x.name) });
     if (lineRows.length) out.push(LINES_TITLE, ...lineRows, '');
@@ -810,8 +811,9 @@ export function buildBrief(s) {
     if (s.facts?.length) out.push(...s.facts, '');
     // 备料、参谋备忘放在设定之后、局面之前（三家对比：接在最末尾离输出最近，三家都从里面直接搬，连过时的说法一起）
     if (s.prep?.length) out.push(PREP_NOTE, ...s.prep.flatMap(p => [p, '']));
-    out.push(`【本局此刻】剧情${dayName(s.day)}${part ? `，${part}` : ''}${s.clock?.weather ? `，${ts.this}${s.clock.weather}` : ''}。玩家：${s.userName ?? '玩家'}。在场：${s.present.join('、') || '不明'}。`,
-        `（简报里凡写第几${ts.unit === '天' ? '天' : ts.word}都是这一套数法，和聊天里的日期标签一致；事件的"第几天后"从${ts.this}起算，0＝${ts.this}）`);
+    out.push(`【本局此刻】${date?.week ?? `剧情${dayName(s.day)}`}${part ? `，${part}` : ''}${s.clock?.weather ? `，${ts.this}${s.clock.weather}` : ''}。玩家：${s.userName ?? '玩家'}。在场：${s.present.join('、') || '不明'}。`,
+        date ? `（触发时间写日期和大概时段；事件的"第几天后"从${ts.this}起算，0＝${ts.this}）`
+            : `（简报里凡写第几${ts.unit === '天' ? '天' : ts.word}都是这一套数法，和聊天里的日期标签一致；事件的"第几天后"从${ts.this}起算，0＝${ts.this}）`);
     if (s.reason) out.push(`【这次为什么叫你】${REASONS[s.reason] ?? s.reason}${s.verdict ? `（依据：${s.verdict}${s.thread ? `；对得上开局单的储备线「${s.thread}」` : ''}）` : ''}`);
     if (RETIRES_POCKET.has(s.reason)) out.push('上一个节点里还在口袋里、还没放出来的事，这次不答就一并撤下；原样还用得上的在"旧件"里答留，要照现在的局面重写的答换。');
     if (s.notes.length) out.push('', '【玩家最近说的】（原话）', ...s.notes.map(n => `· /${n.kind} ${n.text}`));
@@ -1995,7 +1997,7 @@ export const NOW_MOTIF = '后续·当下';
 // timeScale：这一局的尺度；时间主件答不出两端的时段时，兜底照旧比较剧情日和条数。
 // pace：这局的节奏（章程 H2，tempo.paceOf）——份数、沉底的时段数和条数、氛围意外各几件、一场戏叠几件；不给就是中档。
 // stacked：此刻这场戏里已经拿出来、还没下文的有几件（stackedHere）；到了这一档的上限，别的先不进口袋（镜头外的、局势排的"当下"、跟着约定的不算）。
-export function stepPocket(menu, { today, part = null, dayOf = null, at = 0, firm = null, hold = null, keep = () => false, gone = null, timeScale = DAY, pace = null, stacked = 0, contentTier = null, visible = [], messages = [], notHere = () => false, verified = false, exhausted = () => false }) {
+export function stepPocket(menu, { today, start = null, part = null, dayOf = null, at = 0, firm = null, hold = null, keep = () => false, gone = null, timeScale = DAY, pace = null, stacked = 0, contentTier = null, visible = [], messages = [], notHere = () => false, verified = false, exhausted = () => false }) {
     const ts = scaleOf(timeScale);
     const basePace = paceOf(pace, ts);
     const intimateFirst = contentTier === '纯NSFW';
@@ -2031,7 +2033,7 @@ export function stepPocket(menu, { today, part = null, dayOf = null, at = 0, fir
         if (basis.part) Object.defineProperty(change, 'basisPart', { value: basis.part });
         changes.push(change);
     }
-    const gate = pocketGate(menu, { today: sink.today, part, at, hold, pace: p, stacked, contentTier, timeScale, gone, verified, exhausted,
+    const gate = pocketGate(menu, { today: sink.today, start, part, at, hold, pace: p, stacked, contentTier, timeScale, gone, verified, exhausted,
         statusOf: m => changes.find(c => c.id === m.id)?.status ?? m.status, visible, messages, notHere });
     let full = false;
     for (const m of gate.ready) {
@@ -2050,13 +2052,14 @@ export function stepPocket(menu, { today, part = null, dayOf = null, at = 0, fir
 // statusOf 让普通步进看见本轮先过期／沉底的结果；提前按写入前的最新菜单重建。
 // 核验：问 supplyVerdict（T173 1b）。开着核验或合同件，只有核验否决的不进袋；没核过、拿不准、调用失败、耗尽都按可供，
 // 进袋、占容量和类别份额都和别的件一样。exhausted 参数还收着（调用方照传），只交给读口写原因，不再拦。
-export function pocketGate(menu, { today, part = null, at = 0, hold = null, gone = null, pace = null, stacked = 0, contentTier = null, timeScale = DAY, statusOf = m => m.status, visible = [], messages = [], notHere = () => false, verified = false, exhausted = () => false } = {}) {
+export function pocketGate(menu, { today, start = null, part = null, at = 0, hold = null, gone = null, pace = null, stacked = 0, contentTier = null, timeScale = DAY, statusOf = m => m.status, visible = [], messages = [], notHere = () => false, verified = false, exhausted = () => false } = {}) {
     const base = paceOf(pace, scaleOf(timeScale)), intimateFirst = contentTier === '纯NSFW';
     const p = intimateFirst ? { ...base, mix: { ...base.mix, 亲密: base.name === '慢' ? 1 : 2 } } : base;
     const now = m => m.motif === NOW_MOTIF;
     const blocked = m => afterBlocked(m, menu, statusOf, { visible, messages });
     const valid = m => statusOf(m) === 'waiting' && !((verified || m.contract === 1) && vetoed(m, { exhausted })) && !gone?.(m)?.status && !blocked(m);
-    const ready = menu.filter(m => valid(m) && today >= m.ready_day && triggerTimeReady(m, part))
+    const time = { today, start };
+    const ready = menu.filter(m => valid(m) && today >= m.ready_day && triggerTimeReady(m, part, time))
         .sort((a, b) => rankOf(a, intimateFirst) - rankOf(b, intimateFirst) || a.ready_day - b.ready_day || a.id - b.id);
     const stillIn = menu.filter(m => statusOf(m) === 'pocket' && entryOf(m) !== '眼前');
     const budget = pocketBudget(menu, ready.filter(m => entryOf(m) !== '眼前').length, p);
@@ -2065,7 +2068,7 @@ export function pocketGate(menu, { today, part = null, at = 0, hold = null, gone
     const kinds = new Map(Object.keys(p.mix).map(k => [k, stillIn.filter(m => m.purpose === k).length]));
     const blockedBy = (id, { ignoreReadyDay = false } = {}) => {
         const m = menu.find(m => m.id === id);
-        if (!m || !valid(m) || !triggerTimeReady(m, part) || (!ignoreReadyDay && !(today >= m.ready_day))) return '还没到出场的时候';
+        if (!m || !valid(m) || !triggerTimeReady(m, part, time) || (!ignoreReadyDay && !(today >= m.ready_day))) return '还没到出场的时候';
         if (entryOf(m) === '眼前' || entryOf(m) === '镜头外') return null;
         if (hold && !hold.related(m) && !now(m)) return '在等今天这件约';
         if (!now(m) && kinds.has(m.purpose) && kinds.get(m.purpose) >= p.mix[m.purpose]) return '同类的事已经排满';
@@ -2253,8 +2256,17 @@ export function nearPlace(m, sceneText, names = []) {
 }
 // 镜头外的那件：进口袋以后剧情时间真过去了没有（跨天、时段跳了两档以上）。partAt(pos)：那条的时段。
 const PART_ORDER = ['早上', '上午', '中午', '下午', '傍晚', '晚上', '深夜', '凌晨'];
-export const triggerTimeReady = (m, part) => {
-    const wanted = PART_ORDER.indexOf(partIn(m?.trigger?.time));
+export const triggerTimeReady = (m, part, { today, start = null } = {}) => {
+    const text = m?.trigger?.time;
+    if (text && Number.isInteger(today)) {
+        const date = internalDayOfDate(start, text, m.said_day ?? m.ready_day ?? today);
+        const ordinal = /第\s*([0-9０-９零〇一二两三四五六七八九十百千万]+)\s*天(?![后以之])/.exec(text);
+        const n = ordinal ? cnCount(ordinal[1]) : null;
+        const day = date ?? (Number.isSafeInteger(n) && n > 0 ? internalDayOf(start, n) : null);
+        const current = date != null && scaleOf(start).unit === '小时' ? Math.floor(today / 24) * 24 : today;
+        if (day != null && day !== current) return current > day;
+    }
+    const wanted = PART_ORDER.indexOf(partIn(text));
     return wanted < 0 || (PART_ORDER.indexOf(part) >= wanted);
 };
 export function timePassed(m, { at, dayOf = null, partAt = () => null, away = false } = {}) {

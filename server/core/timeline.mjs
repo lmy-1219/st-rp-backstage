@@ -392,6 +392,36 @@ const weatherDay = (ts, n) => (ts.unit === '天' ? n : ts.unit === '小时' ? Ma
 // 开局单"时间"那一格 → 第几天的说法。base＝开场那天算第几天（开局单写了就照写，没写算第 1 天）。
 export function dayNumber(start, day) { return (Number.isInteger(start?.第几天) && start.第几天 > 0 ? start.第几天 : 1) + day; }
 
+export function internalDayOf(start, n) { return n - dayNumber(start, 0); }
+
+// 缺年份用写下触发时间时附近的年份，年关两侧的月日也能对上。
+export function internalDayOfDate(start, text, referenceDay) {
+    const opts = calendarOf(start);
+    const base = calendarSerial(String(start?.日期 ?? '').trim(), opts);
+    if (base == null) return null;
+    const ts = scaleOf(start);
+    const iso = /(?<!\d)(\d{1,5})-(\d{1,2})-(\d{1,2})(?!\d)/.exec(text);
+    const date = /(?<!\d)(?:(\d{1,5})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]/.exec(text);
+    const month = ts.unit === '月' ? /(?<!\d)(\d{1,5})\s*年\s*(\d{1,2})\s*月/.exec(text) : null;
+    const year = ts.unit === '年' ? /(?<!\d)(\d{1,5})\s*年/.exec(text) : null;
+    const match = iso ?? date ?? month ?? year;
+    if (!match) return null;
+    const opening = dateOf(start.日期, 0, opts);
+    const [, rawYear, rawMonth = '1', rawDay = '1'] = match;
+    const m = Number(rawMonth);
+    let y = Number(rawYear);
+    if (rawYear == null) {
+        const ref = dateIn(start, referenceDay, { calendar: true })?.d ?? opening;
+        const distance = m - (ref.m ?? opening.m);
+        y = ref.y + (distance < -6 ? 1 : distance > 6 ? -1 : 0);
+    }
+    const serial = calendarSerial(`${y}-${m}-${rawDay}`, opts);
+    if (serial == null) return null;
+    if (ts.unit === '年') return y - opening.y;
+    if (ts.unit === '月') return (y - opening.y) * 12 + m - opening.m;
+    return (serial - base) / ts.days;
+}
+
 // 标签里"第几天"前面的说法（10/3 用户："11月x日，回归第x天"）：开局单"从哪天算"写的"某件事那天"去掉"那天"；
 // 没写、或写的是个日期，就只说第几天。
 const SINCE_TAIL = /(?:的)?(?:那一?天|当天|那日|之日|这一?天)(?:起|开始|算起)?$/;
@@ -433,14 +463,14 @@ export function labelsOf(tl, start = null, { seed = '', notes = [] } = {}) {
 // 场记里各块说"哪天"的同一种写法（用户 10/14："最大程度避免事件发生的时间错乱……不能出现之前场记里那种昨天前天乱记"）：
 // 和"现在"那一行同一本日历——开局单写了日期就写几月几日（年、月尺度写某年、某年某月），写了"从哪天算"再带上第几天，后面跟着离今天多远；
 // 开局单没写日期也没写从哪天算（换题材、没给开局时间）：照旧只说离今天多远，和以前一字不差。n＝第几格（dayOf 算出来的），today＝今天是第几格。
-export function timeTag(n, { start = null, today = n, timeScale = null } = {}) {
+export function timeTag(n, { start = null, today = n, timeScale = null, withOrdinal = true } = {}) {
     const ts = timeScale ?? scaleOf(start);
     const rel = relativeUnit(Math.max(0, today - n), ts);
     const date = dateIn(start, n), since = !!String(start?.从哪天算 ?? '').trim();
     if (!date && !since) return rel;
     const now = dateIn(start, today);
     const day = !date ? '' : !start?.纪年?.length && (ts.unit === '天' || ts.unit === '小时') && date.d && now?.d && date.d.y === now.d.y ? `${date.d.m}月${date.d.d}日` : date.ymd;
-    const nth = since || !date ? ts.ordinal(dayNumber(start, n)) : '';
+    const nth = (since && withOrdinal) || !date ? ts.ordinal(dayNumber(start, n)) : '';
     return day ? `${day}（${[nth, rel].filter(Boolean).join('，')}）` : `${nth}（${rel}）`;
 }
 
