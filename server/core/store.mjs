@@ -19,7 +19,7 @@ import { activeRoster, callAudienceOf, statusMark } from '../extension/sync.mjs'
 import { HERE, statusStateNotes } from './state.mjs';
 import { scaleOf } from './timescale.mjs';
 import { META } from './state-registry.mjs';
-import { evaluationState, isVerifyVeto } from './planner.mjs';
+import { evaluationState, isVerifyVeto, mainScene, EXPIRY_REVIEW, supplyVerdict } from './planner.mjs';
 
 // 按函数对象登记，不导出；只有正式绑定和统一派生 API 能创建合法的来源读口。
 const KNOCK_READERS = new WeakSet();
@@ -1987,11 +1987,13 @@ export function openStore(file) {
         const before = menuOf(plan.chat_key, view);
         const rerolled = rerollOf ? menuOf(plan.chat_key, { ...view, all: true }).filter(m => chain.has(m.plan_id) && ['waiting','pocket'].includes(m.status)) : [];
         const open = before.filter(m => !chain.has(m.plan_id) && m.plan_id !== id && (m.status === 'waiting' || m.status === 'pocket'));
+        const missed = missedScenes(before.filter(m => !chain.has(m.plan_id)), lastReadyPlan(plan.chat_key), plan.anchor_pos);
         const offeredTitle = t => { const hits = offeredItems.filter(n => typeof t === 'string' && t.trim() && n.title === t); return hits.length === 1 ? hits[0] : null; };
         const answer = new Map();   // 旧件 id → { how, by }
         const unmatched = [];
         for (const o of olds ?? []) {
-            const hits = open.filter(m => Number.isSafeInteger(o.id) ? m.id === o.id : bare(m.title) === bare(o.title));
+            const candidates = o.how === '留' ? open : [...open, ...missed];
+            const hits = candidates.filter(m => Number.isSafeInteger(o.id) ? m.id === o.id : bare(m.title) === bare(o.title));
             if (!hits.length) { unmatched.push(`「${o.title}」（${o.how}）`); continue; }
             const by = o.how === '换' ? offeredTitle(o.to) : null;
             if (o.how === '换' && !by) { unmatched.push(`「${o.title}」换成「${o.to}」，那件没收下`); continue; }
@@ -2045,7 +2047,7 @@ export function openStore(file) {
         // 答了留的记一步"留下"，换了规划也接着排。都记在要这份规划的那条消息上：那条删了，规划退了，这几步也跟着不算
         const at = { pos: plan.anchor_pos, fp: plan.anchor_fp };
         for (const [oldId, { how, by }] of plan.anchor_pos == null ? [] : answer) {
-            const old = open.find(m => m.id === oldId);
+            const old = open.find(m => m.id === oldId) ?? missed.find(m => m.id === oldId);
             if (how === '留') { updateMenu(plan.chat_key, oldId, { status: KEPT, by: '规划', byPlan: id, why: '规划者留下的', at }); continue; }
             if (how === '换' && !items.includes(by)) { updateMenu(plan.chat_key, oldId, { status: KEPT, by: '规划', byPlan: id, why: `规划者要换成「${by.title}」，那件没收下，旧的留着`, at }); continue; }
             const why = how === '撤' ? '规划者撤的' : `规划者换成了「${by.title}」`;
@@ -2208,19 +2210,31 @@ export function openStore(file) {
             // settled_pos：有了结果（拿出来了、用上了、沉了、撤了）的那一步在哪条消息上——局势推演按它找"刚有了结果的事"
             // offered：这一件递给了谁（N-277），不改它在哪一步
             // pocket_by：谁把它放进口袋的（"引子"＝活动快到了替它挂上门的；门上按它判引子自己到点没，T073）
-            for (const s of steps) if (s.item_id === m.id && s.status === 'offered') Object.assign(m, { held_by: s.by_name, held_pos: s.pos });
-            else if (s.item_id === m.id && s.status === KEPT) m.kept_pos = s.pos;
-            else if (s.item_id === m.id) Object.assign(m, { status: s.status, why: s.why ?? null, conditionStep: s.status === 'shown' && Object.hasOwn(proofs.get(s.id) ?? {}, 'condition') ? s.id : null }, s.status === 'waiting' ? { pocket_day: null, pocket_pos: null, pocket_step: null, pocket_by: null, held_by: null, held_pos: null, settled_step: null, settled_pos: null, settled_by: null, settled_day: null, early_why: null } : {}, s.status === 'pocket' ? { pocket_day: s.story_day, pocket_pos: s.pos, pocket_step: s.id, pocket_by: s.by_name ?? null, early_why: s.by_name === '兴头' ? s.why ?? null : m.early_why } : {}, m.settled_pos == null && ['shown', 'used', 'sunk', 'void', 'expired'].includes(s.status) ? { settled_pos: s.pos, settled_step: s.id, settled_by: s.by_name ?? null, settled_day: s.story_day } : {});
+            const itemSteps = steps.filter(s => s.item_id === m.id);
+            // 时效核验撤回原证据时，过期与那份核验一起撤回。
+            const expiryVerdict = itemSteps.some(s => s.status === 'expired' && s.by_name === EXPIRY_REVIEW) ? verify(m) : null;
+            const settled = itemSteps.filter(s => s.status !== 'expired' || s.by_name !== EXPIRY_REVIEW || expiryVerdict?.state === '前提没了');
+            for (const s of settled) if (s.status === 'offered') Object.assign(m, { held_by: s.by_name, held_pos: s.pos });
+            else if (s.status === KEPT) m.kept_pos = s.pos;
+            else Object.assign(m, { status: s.status, why: s.why ?? null, conditionStep: s.status === 'shown' && Object.hasOwn(proofs.get(s.id) ?? {}, 'condition') ? s.id : null }, s.status === 'waiting' ? { pocket_day: null, pocket_pos: null, pocket_step: null, pocket_by: null, held_by: null, held_pos: null, settled_step: null, settled_pos: null, settled_by: null, settled_day: null, early_why: null } : {}, s.status === 'pocket' ? { pocket_day: s.story_day, pocket_pos: s.pos, pocket_step: s.id, pocket_by: s.by_name ?? null, early_why: s.by_name === '兴头' ? s.why ?? null : m.early_why } : {}, m.settled_pos == null && ['shown', 'used', 'sunk', 'void', 'expired'].includes(s.status) ? { settled_pos: s.pos, settled_step: s.id, settled_by: s.by_name ?? null, settled_day: s.story_day } : {});
             // offered_n（T077）：递出过几次——按不同消息位置去重（同一楼换人开口、左滑重来只算一次）；没递过的件不加这个字段
             // 退回 waiting 的那一步（/停 撤回、重新规划）把这件重新算起：撤掉的递送没成，不计
             const offeredAt = new Set();
-            for (const s of steps) if (s.item_id === m.id) { if (s.status === 'waiting') offeredAt.clear(); else if (s.status === 'offered') offeredAt.add(s.pos); }
+            for (const s of settled) { if (s.status === 'waiting') offeredAt.clear(); else if (s.status === 'offered') offeredAt.add(s.pos); }
             if (offeredAt.size) m.offered_n = offeredAt.size;
             // 没有核验日志就不可能改变状态；其余旧件仍先核验，完成/演过可能使它重新进入返回集。
             if (!all && !included(m) && !getMeta(`menu_checks:${chatKey}:${m.id}`)) continue;
-            m.verification = verify(m);
-            if (['办完了', '前提没了'].includes(m.verification.state)) { m.beforeVerification = m.status; m.status = 'void'; }
+            m.verification = expiryVerdict ?? verify(m);
+            const verdict = m.verification.state;
+            if (['办完了', '前提没了'].includes(verdict) && !(m.status === 'expired' && expiryVerdict?.state === '前提没了')) { m.beforeVerification = m.status; m.status = 'void'; }
             else if (m.verification.state === '演过了' && ['waiting', 'pocket'].includes(m.status)) m.status = 'shown';
+            if (mainScene(m) && ['expired', 'void'].includes(m.status) && verdict !== '办完了' && verdict !== '演过了'
+                && !settled.some(s => s.status === 'shown' || s.status === 'used')) {
+                const exit = settled.findLast(s => s.status === 'expired' || s.status === 'void');
+                const proof = verdict === '前提没了' ? m.verification.proofs?.[0] : null;
+                const pos = exit ? h.where({ origin: exit.chat_key, pos: exit.pos, fp: exit.fp, sid: exit.sid, anchor: 'floor' }) : proof?.through;
+                if (Number.isInteger(pos)) m.missed = { pos, byPlan: exit?.by_plan, why: exit?.why || (proof && supplyVerdict(m).reason) || '前提不成立' };
+            }
         }
         return all ? items : items.filter(included);
     }
@@ -2254,12 +2268,16 @@ export function openStore(file) {
     }
     // 菜单日志走到哪了；某一步之后拿出来、交出去过的那几件（碰上的事从启用那一刻起算，旧的不补，matters.mjs）
     // 菜单项改挂到另一条消息上（landing.relinkArrivals：进场时顺带排的那件挂到他那条回复上）。返回动了几件
-    // 用上一份规划还有效的接手留痕找题目，用于下一份简报。
+    function missedScenes(menu, plan, through) {
+        if (!plan) return [];
+        return menu.filter(m => m.missed && (through == null || m.missed.pos <= through)
+            && m.missed.byPlan !== plan.id && (m.plan_id === plan.id || m.missed.pos > plan.anchor_pos));
+    }
+    // 用上一份规划还有效的接手留痕和没演成的大戏，用于下一份简报。
     function menuHandovers(chatKey, planId, through = null) {
         const h = historyOf(chatKey);
         const rows = q(`select l.chat_key as log_chat_key, l.pos as log_pos, l.fp as log_fp, l.sid as log_sid, m.* from menu_log l
                         join menu m on m.id = l.item_id where l.by_plan = ? and l.status = ? order by l.id`).all(planId, HANDOVER);
-        if (!rows.length) return [];
         const plans = new Set(plansOf(chatKey, h).filter(p => p.status === 'ready').map(p => p.id));
         if (!plans.has(planId)) return [];
         const items = new Map();
@@ -2268,6 +2286,9 @@ export function openStore(file) {
             if (pos == null || (through != null && pos > through) || !plans.has(m.plan_id) || !menuItemLive(chatKey, m, h)) continue;
             items.set(m.id, { id: m.id, title: m.title });
         }
+        const logUpTo = through == null ? null : q(`select coalesce(max(id), 0) id from menu_log where chat_key = ? and pos <= ? and status not in (${TRACE_ONLY})`).get(chatKey, through).id;
+        for (const m of missedScenes(menuOf(chatKey, { logUpTo }), planById(planId), through))
+            items.set(m.id, { id: m.id, title: m.title, missed: m.missed.why });
         return [...items.values()];
     }
 

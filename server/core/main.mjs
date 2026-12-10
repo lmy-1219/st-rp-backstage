@@ -531,7 +531,7 @@ async function turnMemo({ chatKey, verdict, thread }) {
 // 玩家的角色提了新想法（记账记下来的）：便宜模型看一眼是不是认真要长期去做的新方向、对不对得上哪条储备线。是就记下判定，
 // 下一次开口时重新规划（needsPlan → 'turn'）。不排外援：调不通就算了，下一个想法再看；/聊 和面板也能手动要。
 // changes：这份规划之后新记下的关系变化、一直算数的改变（谁的都算）——看规划设想的局面还成不成立（用户 10/4）。
-async function checkTurn({ chatKey, planId, ideas = [], others = [], changes = [], acts = [], outside = [], at = null, verification: requestedVerification = false, basis = null, verificationItems = null }) {
+async function checkTurn({ chatKey, planId, ideas = [], others = [], changes = [], acts = [], outside = [], at = null, verification: requestedVerification = false, basis = null, verificationItems = null, expiries = [] }) {
     const stopped = playStop(store, chatKey, getConfig()); if (stopped) return stopped;
     const cfg = getConfig(), a = cfg.stages.judge, p = cfg.planner;
     if (!p.judge || !a.baseUrl || !a.apiKey || !p.judgeModel || (!requestedVerification && !(ideas.length || others.length || changes.length || acts.length || outside.length))) return { skipped: true };
@@ -583,6 +583,7 @@ async function checkTurn({ chatKey, planId, ideas = [], others = [], changes = [
     });
     const verification = verificationSnapshot(store, records, chatKey, planId, checkedAt?.pos,
         verificationItems ? { keys: verificationItems } : null);
+    if (expiries.length) verification.expiries = expiries.filter(({ id }) => verification.menu.some(m => m.id === id));
     const prompt = turnCheckPrompt({ node, reserve: setup?.储备线 ?? [], main: setup?.主线 ?? [], ideas, others, changes, acts, outside, waiting, completed, onEvidence, verification });
     // 已知来源失效的材料不能送出；没有历史来源的材料仍按兼容路径处理。
     if (invalidMaterial) return;

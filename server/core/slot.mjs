@@ -40,7 +40,7 @@ import { openGaps, CLOSE_UNITS, intimatePair } from './planner.mjs';
 import { toText as relationsText } from './relations.mjs';
 import { normalizeRelations, slotLines as relationLines, leaderOf, followersOf, personOf, givesWork, giverLine, mentionLines, currentRelations } from './relations.mjs';
 import { pickSeed, seedLines, storyYear } from './world.mjs';
-import { verificationSnapshot, selectVerification, deliveryVerified, retryKnob, evaluationState, saveEvaluation, signalEvaluation, planningDecision, beatsInPeriod, evaluationBasis, commitVerification, verificationAgenda, firstVerificationDue, verificationMaterial, exhaustedSupply, askableAgenda, classifySupply } from './planner.mjs';
+import { verificationSnapshot, selectVerification, deliveryVerified, retryKnob, evaluationState, saveEvaluation, signalEvaluation, planningDecision, beatsInPeriod, evaluationBasis, commitVerification, verificationAgenda, firstVerificationDue, verificationMaterial, exhaustedSupply, askableAgenda, classifySupply, supplyVerdict, verificationSpent, EXPIRY_REVIEW, expiryNeedsVerification } from './planner.mjs';
 import { OFFER_HOLD_SPAN } from './menu-evidence.mjs';
 import { picksOf } from './guide.mjs';
 import { SIGN_PICKS_MAX, NOW_MOTIF, placesIn, buildBrief, needsPlan, stepPocket, stackedHere, reachedFor, awaitingExtract, AWAIT_SPAN, pocketLines, respondLines, shownLines, sinkLines, storyDigest, WORLD, OFFSCREEN_FIT, entryOf, nearPlace, timePassed, offscreenLines, errandLines, entryProjection, ifTakenOf, ifSunkOf, takenOf, refusedOf, expiredPocket, premiseGone, storyLayers, layerNote, briefBlocks, BRIEF_CHARS, BRIEF_SHARES, UNSQUEEZED, categoryCounts, draggingLines, overdueAhead, LOOKBACK_PLANS } from './planner.mjs';
@@ -2238,7 +2238,8 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
         const allowIntimate = intimateAllowed(store, records, chatKey, { present, record: true });
         const menu = menuDays(store, store.menuOf(chatKey), dayOf).filter(m => m.purpose !== '亲密' || allowIntimate(m));
         if (menu.length) {
-            const gone = pocketGone(store, records, chatKey, { messages, roster, rosterNames, board, here, today, dayOf });
+            const review = planner?.provider && planner.checkTurn ? pocketExpiryReview(store, records, chatKey, planner) : null;
+            const gone = pocketGone(store, records, chatKey, { messages, roster, rosterNames, board, here, today, dayOf, review });
             // 这局的节奏（章程 H2）：份数、沉底、一场戏叠几件；此刻这场戏里已经拿出来、还没下文的几件
             let stacked = 0;
             try { stacked = pocketStack(store, records, chatKey, { menu, messages, rosterNames, today, dayOf }); } catch {}
@@ -2484,6 +2485,15 @@ export function planningInput(store, records, chatKey, { present = null, board =
         world: planningWorld(store, chatKey, context), here: context.present, echoes: dueEchoes(store, records, chatKey, today), hold: promised?.hold, stacked: pocketStack(store, records, chatKey, { menu, messages, today, dayOf }),
         awaiting: messages.slice(-2).some(m => !m.is_user && records.isDone?.(context.chat.story_id, m.fp) === false),
         at: context.lastPos, pace: paceFor(store, chatKey), visible: context.visible, messages };
+    const candidates = snapshot.menu.filter(expiryNeedsVerification);
+    if (candidates.length) {
+        const gone = pocketGone(store, records, chatKey, { messages, roster: context.roster, rosterNames: context.roster.map(r => r.name),
+            board, here: context.present, today: context.firm.today, dayOf: context.firm.dayOf, timeline });
+        scene.expiries = menuDays(store, candidates, context.firm.dayOf).flatMap(m => {
+            const expiry = gone(m);
+            return expiry?.status === 'expired' ? [{ id: m.id, why: expiry.why }] : [];
+        });
+    }
     return { snapshot, menu, scene, context };
 }
 
@@ -2573,9 +2583,11 @@ export function supplyEligibility(store, records, chatKey, planner = null) {
 }
 export function planningCheckArgs(store, chatKey, evaluation, { mark = true } = {}) {
     const { input, snapshot, stable, fresh: history, outside, decision } = evaluation, user = input.context.userName;
+    const keys = (evaluation.selection ?? selectVerification(snapshot, { scene: input.scene, state: evaluation.state })).allowedKeys;
     if (mark && history.length) store.setMeta(`turn_checked:${chatKey}`, String(Math.max(...history.map(r => r.id))));
     return { chatKey, planId: snapshot.planId, verification: true, at: stable, basis: decision.basis,
-        verificationItems: (evaluation.selection ?? selectVerification(snapshot, { scene: input.scene, state: evaluation.state })).allowedKeys,
+        verificationItems: keys,
+        ...(input.scene.expiries?.length ? { expiries: input.scene.expiries.filter(m => keys.includes(`事:${m.id}`)) } : {}),
         ideas: history.filter(r => ['想法', '说'].includes(r.type) && r.holder_name === user),
         others: history.filter(r => r.type === '想法' && r.holder_name !== user), changes: history.filter(r => ['关系', '改变'].includes(r.type)),
         acts: history.filter(r => ACTS.has(r.type) && r.type !== '改变' && !(r.holder_name === user && r.type === '说')), outside };
@@ -3378,8 +3390,34 @@ export function relationsNow(store, chatKey, rel, visible, rosterNames = []) {
 
 // 口袋过期、前提没了（章程 F1）：给 stepPocket 的 gone(m)。镜头在哪、谁在场按场面表（某一条上的、此刻的）；时段按时间线；
 // 前提里"某人还没来找她"那种，他从这件排下的那条以后进过场（landing.enteredSince）就作废。场面表按条现算，同一条只算一次
-export function pocketGone(store, records, chatKey, { messages, roster = [], rosterNames = [], board = null, here = [], today = 0, dayOf = null }) {
-    const tl = timelineFor(store, records, chatKey, messages);
+function pocketExpiryReview(store, records, chatKey, planner = null) {
+    let agenda, max;
+    return (m, expiry) => {
+        const verdict = supplyVerdict(m);
+        if (verdict.kind === '前提没了') {
+            const reason = m.verification.proofs?.[0]?.because;
+            return { ...expiry, by: EXPIRY_REVIEW, why: reason ? `${verdict.reason}（${reason}）` : verdict.reason };
+        }
+        if (!agenda) {
+            const input = planningInput(store, records, chatKey, { through: stablePlanEdge(store.currentMessages(chatKey))?.pos ?? -1 });
+            const state = evaluationState(store, chatKey);
+            max = retryKnob(planner?.retryMax ?? state.retryMax, 'max');
+            const current = state.planId === input.snapshot.planId ? state : {};
+            agenda = new Map(verificationAgenda(input.snapshot, input.scene, { ...current, retryMax: max }).map(row => [row.key, row]));
+        }
+        const row = agenda.get(`事:${m.id}`);
+        const onExpiry = row?.expiry === expiry.why;
+        if (onExpiry && (verificationSpent(row, max) || (row.previous?.unknown && row.previous.failures >= max))) {
+            return { ...expiry, why: `${expiry.why}（前提核验到上限，未得结论）` };
+        }
+        // 已在手的件等核验，别转成沉底。还排着的等核成再进袋，避免跨日入袋反过来刷新原时效。
+        const confirmed = onExpiry && row.previous?.conclusion?.state === '还成立' && verdict.state === '可供';
+        return { holdExpiry: true, pendingExpiry: !confirmed };
+    };
+}
+
+export function pocketGone(store, records, chatKey, { messages, roster = [], rosterNames = [], board = null, here = [], today = 0, dayOf = null, review = null, timeline = null }) {
+    const tl = timeline ?? timelineFor(store, records, chatKey, messages);
     const parts = new Map((tl.firmRows ?? tl.rows ?? []).map(r => [r.pos, r.part]));
     const partAt = pos => parts.get(pos) ?? [...parts].filter(([p]) => p <= pos).at(-1)?.[1] ?? null;
     const boards = new Map();
@@ -3401,7 +3439,16 @@ export function pocketGone(store, records, chatKey, { messages, roster = [], ros
     const ctx = { today, dayOf, at: messages.at(-1)?.pos ?? 0, partAt, placeAt: pos => boardAt(pos)?.camera?.place ?? null, placeNow: board?.camera?.place ?? null, names: nameFinder(rel, rosterNames),
         presentAt: pos => presentOn(boardAt(pos)), presentNow: here, same: (a, b) => sameName(a, b, rosterNames) };
     const names = rosterNames.filter(n => n && n !== CAMERA_NAME);
-    return m => premiseGone(m, { names, since: sinceOf, entered: (who, pos) => enteredSince(pos, { who, avatar: avatarOf(who), messages, anchors, arrivals, knockLive: store.knockLiveFor?.(chatKey), confirmFloor: confirmFloorOf(store, chatKey) }) }) ?? expiredPocket(m, ctx);
+    const premise = { names, since: sinceOf, entered: (who, pos) => enteredSince(pos, { who, avatar: avatarOf(who), messages, anchors, arrivals, knockLive: store.knockLiveFor?.(chatKey), confirmFloor: confirmFloorOf(store, chatKey) }) };
+    return m => {
+        const gone = premiseGone(m, premise);
+        if (gone) return gone;
+        const protectedExpiry = review && expiryNeedsVerification(m);
+        const underlying = protectedExpiry && m.verification?.state === '前提没了' && m.beforeVerification ? { ...m, status: m.beforeVerification } : m;
+        const expiry = expiredPocket(underlying, ctx);
+        if (expiry && protectedExpiry) return review(m, expiry);
+        return expiry;
+    };
 }
 
 // 一场戏里已经叠了几件（章程 H2，给 stepPocket 的 stacked）：拿出来还没下文的那几件，拿出来那条上的场面（镜头在哪、谁在场）
@@ -3890,8 +3937,10 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
     const notes = store.notesOf?.(chatKey) ?? [];
     // taken：玩家接了没有（用上了，或拿出来以后玩家伸手了）——接了的带上"往后"，规划给它排后续（章程 F2）
     const unseen = m => replaced.has(m.plan_id) && (['waiting', 'pocket'].includes(m.status) || (m.status === 'void' && m.why === '被重新规划替换'));
-    const menu = store.menuOf(chatKey).filter(m => !unseen(m)).map(m => ({ ...m, taken: takenOf(m, s.messages), refused: refusedOf(m, s.visible) }));
-    const handovers = last ? (store.menuHandovers?.(chatKey, last.id, through) ?? []).filter(m => !menu.some(row => row.id === m.id)) : [];
+    const previousItems = store.menuOf(chatKey).filter(m => !unseen(m));
+    const handovers = last ? (store.menuHandovers?.(chatKey, last.id, through) ?? []).filter(m => m.missed || !previousItems.some(row => row.id === m.id)) : [];
+    const menu = previousItems.filter(m => !handovers.some(row => row.missed && row.id === m.id))
+        .map(m => ({ ...m, taken: takenOf(m, s.messages), refused: refusedOf(m, s.visible) }));
     const rerollTitles = replaced.size ? [...new Set(store.menuOf(chatKey, { all: true }).filter(unseen).map(m => m.title).filter(Boolean))].slice(0, 20) : [];
     let setupChanges = [];
     // 开局单改动跟这一串里最早那份比（连点几次重排，改动每次都点名）

@@ -127,6 +127,8 @@ export const EVENT_FIELDS = [
     LEAD_NOTE,
     '每件事再说清它是干什么用的、什么时候冒出来、什么时候作废、靠什么还成立、接了不接各落下什么、最多走到哪就算完（用意、触发、时效、前提、接了会怎样、没接会怎样、收尾，写法看最后的样例）——用意只写主线／关系／意外／氛围四个词之一，别写句子；其余几格各一两句，写实在的，别复述露面和触发。没接会怎样也照沉底写，写这件事给局面留下什么。',
     '触发里的时间照简报写日期和大概时段，比如「11月5日上午」；只写「上午」就是当天上午。',
+    '时效写这件事真正靠什么成立。只在一个时段办的活动过了钟点就散，时效跟着时间。非得在地点乙才有的事，离了那儿就没了，时效跟着地方。',
+    '角色甲只要遇上某支车队就有这件事，提前蹲到、绕路追上都算。前提写遇上什么就成立，触发的场景写碰见它，时效用「直到」写什么真发生了才算错过。预计的钟点和地点只放进露面、用在。这样随人或物来到眼前的事写「找上门」，在露面里交代实际撞见才带出来。',
     '露面条件——正文里出现什么就算这件事露面了，一句，写看得见的动作或话（"他把钥匙交到玩家手上"），不写"办成"；说不清就空着。',
 '收尾——这件事最多走到哪就算完、完了落下什么，一句；写清谁把什么办到哪一步，能对着已发生的事核。过程性的（看病、吃药、复查、办手续、赶路、修东西）办完就收，不排后续。变数——这一场的一个意外（让谁受伤或误判、引出后面的事、逼出一个选择、露出谁的性子、制造笑点），一句，写明它为了什么；要紧的戏默认要写，照直来更好看的才空着。',
     // 用户 10/12：以前这句把事一律往"发生在他身上"推，他自己想干的事写不出来；只管他真不在乎的事
@@ -347,6 +349,7 @@ export function turnCheckPrompt({ node = null, reserve = [], main = [], ideas = 
         ...(!verification && waiting.length ? ['', '【还等着的事和它们的前提】（后台排着、还没拿出来的；前提＝这件事成立靠的什么还没变——看刚发生的事有没有让它不成立了）',
             ...waiting.map(w => render(w)`· [事${w.id}] ${w.who}「${w.title}」：${cut(valueParts(w, w.premise ?? ''), 120)}`)] : []),
         ...(verification ? ['', '【逐件核对】（后台排着、在口袋里，以及已经露面但应答还没交的；逐件核已经发生的事，不把候选当事实）',
+            ...expiryReviewLines(verification.expiries),
             ...verification.menu.map(w => render(w)`${JSON.stringify({ 编号: w.id, 谁: w.who, 题: w.title, 状态: w.status === 'shown' ? 'shown，待应答' : w.status,
                 露面: w.surface ?? null, 露面条件: w.showCondition ?? null, 前提: w.premise ?? null, 收尾: w.closeText ?? null, 时效: w.ttl ?? null, 持续条件: w.conditions ?? [],
                 进场: entryOf(w), 在哪: w.place ?? null,
@@ -359,6 +362,11 @@ export function turnCheckPrompt({ node = null, reserve = [], main = [], ideas = 
             ...verification.facts.map(f => JSON.stringify({ 编号: f.id, 原前史序号: f.index, 开局单版本: f.setupVersion, 事: f.text, 作用范围: f.scope, 谁知道: f.knownBy })),
             PLAYER_FACT_NOTE, REVISION_NOTE, VERIFICATION_NOTE] : []),
     ].join('\n');
+}
+
+function expiryReviewLines(expiries) {
+    if (!expiries?.length) return [];
+    return ['这些事按原时效已到期。看原话核它真正靠什么发生。确实只有那时那地才有的戏，过去了就答前提没了。钟点和地点只是预估的，核眼下还能不能遇上原来的人、物或事。没有依据就答拿不准。', ...expiries.map(({ id, why }) => `· [事${id}] ${why}`)];
 }
 // 转向检查先程序初筛（10/16，试玩七天 266 次里 259 次什么都没判出来、每次 47 秒）：玩家的"说"里没有拿主意的字眼、做的事里没有闹大的字眼，不叫模型；
 // 有新想法（玩家的、角色的）、关系变了、一直算数的改变照问；只因做的事而问的，和上一回只因做的事而问的至少隔 every 条。
@@ -478,20 +486,22 @@ export function verificationMaterial(snapshot, scene = {}) {
 }
 export function verificationAgenda(snapshot, scene, state = {}, nowMs = Date.now()) {
     const material = verificationMaterial(snapshot, scene);
+    const expiries = new Map((scene.expiries ?? []).map(({ id, why }) => [id, why]));
     const rows = [
-        ...snapshot.menu.map(m => ({ key: `事:${m.id}`, content: itemBasis(m, snapshot) })),
+        ...snapshot.menu.map(m => ({ key: `事:${m.id}`, content: itemBasis(m, snapshot), expiry: expiries.get(m.id) })),
         ...snapshot.hearts.map(({ 状态, ...h }) => ({ key: h.编号, content: h })),
         { key: snapshot.node?.目标编号 ?? `目标:${snapshot.planId}`, content: snapshot.node?.目标 },
         ...['线', '假设'].flatMap(type => (snapshot.node?.核验条目?.[type] ?? snapshot.node?.[type] ?? [])
             .map(({ 状态, ...row }) => ({ key: row.编号, content: row }))),
     ];
     return rows.map(row => {
-        const basis = digest([material, row.content]), old = state.verification?.[row.key];
+        const basis = digest(row.expiry ? [material, row.content, row.expiry] : [material, row.content]), old = state.verification?.[row.key];
         const previous = old?.basis === basis ? old : null;
         // T149a：依据含相关历史、新近变化和场面——来的那一楼记出了相关的新记录或场面变了，依据才变，previous 随之作废。另记一份只认这一行自身内容的累计账（tally）：
         // 内容不变就接着数，不因新来一楼清零；只用于"缺料时核验不再挡补拍"，不改核验结论、不改供给资格。
         const content = digest(row.content ?? null), tally = old?.tally?.content === content ? old.tally : null;
-        return { key: row.key, basis, previous, content, tally, due: !previous || (previous.unknown && previous.failures < (state.retryMax ?? 3) && nowMs >= previous.coolUntil) };
+        return { key: row.key, basis, previous, content, tally, ...(row.expiry && { expiry: row.expiry }),
+            due: !previous || (previous.unknown && previous.failures < (state.retryMax ?? 3) && nowMs >= previous.coolUntil) };
     });
 }
 // 这一行（同一内容）已经有过结果：核出了结论，或者累计没结论到上限。拿它不能再挡住缺料时的补拍（D-298 第四条）。
@@ -513,7 +523,8 @@ export function firstVerificationDue(agenda, state, basis) {
 }
 // 先让冷却、耗尽和已知项让位，再限制请求大小；三个宿主共用同一批编号。
 export function selectVerification(snapshot, { scene = {}, state = {}, keys, nowMs = Date.now() } = {}) {
-    const items = askableAgenda(verificationAgenda(snapshot, scene, state, nowMs), state.retryMax ?? 3).filter(x => keys ? keys.includes(x.key) : x.due).slice(0, 20);
+    const items = askableAgenda(verificationAgenda(snapshot, scene, state, nowMs), state.retryMax ?? 3).filter(x => keys ? keys.includes(x.key) : x.due)
+        .sort((a, b) => Number(!!b.expiry) - Number(!!a.expiry)).slice(0, 20);
     const allowedKeys = items.map(x => x.key);
     return { ...snapshot, allowedKeys, menu: snapshot.menu.filter(m => allowedKeys.includes(`事:${m.id}`)),
         hearts: snapshot.hearts.filter(h => allowedKeys.includes(h.编号)), items };
@@ -569,9 +580,12 @@ export function planningDecision({ snapshot, menu = snapshot.menu, scene, state 
     const decided = (kind, why) => result(kind, why, stuck ? { stuck: true } : {});
     // T173 1b：同一内容已核到上限没结论的行不再问（askableAgenda），缺不缺料都一样；stuck（缺料补拍）的判法照旧用原议程
     const ask = askableAgenda(agenda, max);
+    if (ask.some(x => x.expiry && x.due)) return result('verify', '先核到期大戏的前提');
     if (!stuck && (snapshot.menu.length || snapshot.hearts.length) && ask.some(x => x.due)
         && (firstVerificationDue(ask, state, basis) || ask.some(x => x.due && x.previous?.unknown))) return result('verify', '先核旧件与心事');
     const full = needsPlan({ lastPlan, nodeOver: verdict?.result, target: snapshot.node?.目标状态 });
+    if (full && ask.some(x => x.expiry && !verificationSpent(x, max) && x.previous?.unknown && x.previous.failures < max))
+        return result('wait', '等到期大戏的前提核验');
     if (full) return decided('full', full);
     if (!lastPlan || lastPlan.status !== 'ready') return decided('wait', '没有就绪节点');
     if (scene.hold || scene.stacked > 0 || scene.awaiting || supply.some(x => x.kind === '待应答')) return decided('wait', '场面正在承接');
@@ -789,6 +803,10 @@ function briefNode(node) {
 }
 const heartLabel = h => `${h.编号 ?? '未核'} ${h.谁}（${h.状态 ?? '未核'}；${h.核验依据 ?? ''}；${h.为什么 ?? ''}）`;
 
+function missedSceneLine({ id, title, missed }) {
+    return `· [事${id}] 上一份的主线戏《${title.replace(/\s+/g, ' ').trim()}》没演成，原因：${missed.replace(/\s+/g, ' ').trim()}。可在旧件里答换／撤。`;
+}
+
 export function buildBrief(s) {
     const out = [];
     if (s.secretLeaks?.length) out.push(...s.secretLeaks, '');
@@ -911,7 +929,7 @@ export function buildBrief(s) {
         ...s.menu.flatMap(m => [`· ${Number.isSafeInteger(m.id) ? `[事${m.id}] ` : ''}${m.line ? `〔${m.line}〕` : ''}${m.who}「${m.title}」：${m.refused ? '拿出来了，被推掉了' : m.taken && m.status === 'shown' ? '拿出来了，玩家伸手了' : { waiting: '还排着，没放出来', pocket: '还排着，在口袋里', shown: '拿出来了', used: '用上了', sunk: '沉底了', sunk_told: '沉底了', void: '不成立了，撤了', expired: '没赶上，过期了' }[m.status] ?? m.status}`
             + (m.refused ? (ifSunkOf(m) ? `（没接会怎样：${ifSunkOf(m)}）` : '') : (m.taken ?? m.status === 'used') && ifTakenOf(m) ? ` → 往后：${ifTakenOf(m)}` : /sunk/.test(m.status) && ifSunkOf(m) ? `（没接：${ifSunkOf(m)}）` : ''),
         ...(String(m.surface ?? '').trim() ? [`  露面：${clip(m.surface, 60)}`] : []), ...(oldSketch(m) ? [`  ${oldSketch(m)}`] : [])]),
-        ...(s.handovers ?? []).map(m => `· 事${m.id}「${m.title.replace(/\s+/g, ' ').trim()}」：上一份没作答，已不在菜单里，可在旧件里答留／换`));
+        ...(s.handovers ?? []).map(m => m.missed ? missedSceneLine(m) : `· 事${m.id}「${m.title.replace(/\s+/g, ' ').trim()}」：上一份没作答，已不在菜单里，可在旧件里答留／换`));
     if (s.bringNext?.length) out.push('', '【上次你说下次要带上的】', ...s.bringNext.map(x => `· ${x}`));
     // 母题账和骰子（白皮书 §5.7：多样性只能来自程序掷骰＋用过的母题记账）
     if (s.motifs?.length) out.push('', '【用过的母题】（这一局出过的事按类数的，多的在前）', ...s.motifs.slice(0, 16).map(m => `· ${m.motif} ×${m.n}`));
@@ -2005,9 +2023,12 @@ export function stepPocket(menu, { today, start = null, part = null, dayOf = nul
     const now = m => m.motif === NOW_MOTIF;
     const held = m => entryOf(m) !== '眼前' && !!hold && !hold.related(m) && !now(m);
     const changes = [];
-    if (gone) for (const m of menu.filter(m => m.status === 'pocket' || m.status === 'waiting')) {
+    const expiryHeld = new Set();
+    if (gone) for (const m of menu.filter(m => m.status === 'pocket' || m.status === 'waiting' ||
+        (m.status === 'void' && ['waiting', 'pocket'].includes(m.beforeVerification) && expiryNeedsVerification(m)))) {
         const g = gone(m);
-        if (g?.status) changes.push({ id: m.id, status: g.status, why: g.why ?? '', ...(Number.isFinite(g.basisDay) ? { basisDay: g.basisDay } : {}), ...(g.basisPart ? { basisPart: g.basisPart } : {}) });
+        if (g?.holdExpiry) expiryHeld.add(m.id);
+        if (g?.status) changes.push({ id: m.id, status: g.status, why: g.why ?? '', ...(Number.isFinite(g.basisDay) ? { basisDay: g.basisDay } : {}), ...(g.basisPart ? { basisPart: g.basisPart } : {}), ...(g.by ? { by: g.by } : {}) });
     }
     const out = m => changes.some(c => c.id === m.id);
     const sink = firm ?? { today, dayOf };
@@ -2025,7 +2046,7 @@ export function stepPocket(menu, { today, start = null, part = null, dayOf = nul
     // 跟着一件还没办的约定的（"看完病一起去看房"之于看房时碰上的那件）：等那件事去办，不按时间沉（keep，试玩 10/5）
     // 但递出去好几次（offerMax）都没人接的，这层豁免不再成立（T077，试玩局一件"说好的相关"的事被挑了 87 次、前台一次没演，口袋里待了 147 楼）：照常按上面的时间沉
     const worn = m => (m.offered_n ?? 0) >= p.offerMax;
-    for (const m of menu.filter(m => m.status === 'pocket' && !out(m) && !held(m) && (!keep(m) || worn(m)))) {
+    for (const m of menu.filter(m => m.status === 'pocket' && !out(m) && !held(m) && !expiryHeld.has(m.id) && (!keep(m) || worn(m)))) {
         const basis = staleBy(m);
         if (!basis) continue;
         const change = { id: m.id, status: 'sunk', ...(keep(m) ? { why: `递了 ${m.offered_n} 次没人接，不再等说好的那件事` } : {}) };
@@ -2057,7 +2078,11 @@ export function pocketGate(menu, { today, start = null, part = null, at = 0, hol
     const p = intimateFirst ? { ...base, mix: { ...base.mix, 亲密: base.name === '慢' ? 1 : 2 } } : base;
     const now = m => m.motif === NOW_MOTIF;
     const blocked = m => afterBlocked(m, menu, statusOf, { visible, messages });
-    const valid = m => statusOf(m) === 'waiting' && !((verified || m.contract === 1) && vetoed(m, { exhausted })) && !gone?.(m)?.status && !blocked(m);
+    const valid = m => {
+        if (statusOf(m) !== 'waiting' || ((verified || m.contract === 1) && vetoed(m, { exhausted }))) return false;
+        const expiry = gone?.(m);
+        return !expiry?.status && !expiry?.pendingExpiry && !blocked(m);
+    };
     const time = { today, start };
     const ready = menu.filter(m => valid(m) && today >= m.ready_day && triggerTimeReady(m, part, time))
         .sort((a, b) => rankOf(a, intimateFirst) - rankOf(b, intimateFirst) || a.ready_day - b.ready_day || a.id - b.id);
@@ -2103,6 +2128,12 @@ export function ttlOf(m) {
     if (SCENE_NOW.test(m?.surface ?? '')) return { kind: SCENE_TTL, follow: '地方', what: m.place || String(m.fit ?? '').split(/[，,；;、]/)[0] || '', guessed: true };
     return null;
 }
+export const mainScene = m => m.purpose === '主线' || units(m) === 3;
+export const EXPIRY_REVIEW = '时效核验';
+export function expiryNeedsVerification(m) {
+    const follow = ttlOf(m)?.follow;
+    return mainScene(m) && (follow === '时间' || follow === '地方');
+}
 const partIn = text => PART_WORDS.find(([w]) => String(text ?? '').includes(w))?.[1] ?? null;
 // 地方对不对得上：写的那个地方和镜头所在的地方（场面表 camera.place）互相认得出（nearPlace 的认法）；抽不出实在的字就当认不出
 const samePlace = (what, place, names = []) => !!place && /[一-鿿]{2,}/.test(what) && /[一-鿿]{2,}/.test(place) && (nearPlace({ place: what }, place, names) || nearPlace({ place }, what, names));
@@ -2110,7 +2141,7 @@ const samePlace = (what, place, names = []) => !!place && /[一-鿿]{2,}/.test(w
 export function expiredPocket(m, ctx = {}) {
     if (m?.status !== 'pocket' && m?.status !== 'waiting') return null;
     const t = ttlOf(m);
-    if (!t || t.kind === '一直' || t.kind === '三天内') return null;
+    if (!t || t.kind === '一直' || t.kind === '三天内' || t.kind === '直到') return null;
     const { today = 0, dayOf = null, at = 0, partAt = () => null, placeAt = () => null, placeNow = null, presentAt = () => [], presentNow = [], same = (a, b) => a === b, names = [] } = ctx;
     const inPocket = m.status === 'pocket' && Number.isFinite(m.pocket_pos);
     const day = inPocket && dayOf ? dayOf(m.pocket_pos) : (inPocket && Number.isFinite(m.pocket_day) ? m.pocket_day : m.ready_day);
