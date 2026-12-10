@@ -532,6 +532,58 @@ function recallDoneAction(question, candidates, usable) {
     return referred.length === 1 ? referred[0] : null;
 }
 
+const GENERIC_OBJECT = /^(?:东西|物件|物品|用品|装备|衣物|衣服|外衣|裤子|钱|款项|事情|它|他|她)$/;
+const OTHER_OBJECT = /^(?:(?:这|那|另)(?:一)?[件条只把双个]|(?:昨[天晚]|前天|原先|原来|之前)(?:的|穿来的|用过的))/;
+const DISTINCT_OBJECTS = /不是|并非|而是|另(?:一[件条只把双个]|[拿取换])|(?:这[件条只把双个].*那[件条只把双个]|那[件条只把双个].*这[件条只把双个])/;
+const HANDLING = new RegExp(`^(?:在(?<place>${OBJECT}?)(?:里面|里边|里|内|中))?(?:正在|正|刚刚|刚|顺手|伸手)?(?:检查|查看|看了看|打量|指着|找|翻找|拿起|拿着|捡起|拎起|取出|穿上|套上|脱下|换上|处理|提到)(?:了)?(?<objects>${OBJECTS})$`, 'u');
+
+function recallMentionedAction(name, recent, recentUser, candidates, usable) {
+    const mentions = new Map(), stated = new Set(), ambiguous = [];
+    // recent 已经由组格按发言者的可见性和生成锚裁过，自身上一楼也走这一路。
+    for (const text of new Set([...recent.slice(-3), recentUser])) {
+        if (timeSkipIn(text)) { mentions.clear(); stated.clear(); ambiguous.length = 0; }
+        for (const [, sentence, stop] of String(text).matchAll(/([^。！？!?；;\n]+)([。！？!?；;\n]|$)/g)) {
+            if (DISTINCT_OBJECTS.test(sentence)) { ambiguous.push(sentence); continue; }
+            if (NON_FACT.test(sentence) || /[?？]/.test(stop)) continue;
+            for (const raw of sentence.split(/[，,]/)) {
+                let clause = raw.trim().replace(/^[*“「『"]+|[*”」』"]+$/g, '');
+                if (name && clause.startsWith(name)) clause = clause.slice(name.length);
+                clause = clause.trimStart().replace(/^[我你他她]/, '').trimStart();
+                const action = DONE.exec(clause)?.groups;
+                if (action && (action.already || action.done || action.finished)) {
+                    for (const object of actionObjects(action.objects)) stated.add(object);
+                    continue;
+                }
+                const m = HANDLING.exec(clause)?.groups;
+                if (!m) continue;
+                for (const object of actionObjects(m.objects)) {
+                    if (!object || GENERIC_OBJECT.test(object) || OTHER_OBJECT.test(object)) continue;
+                    const places = mentions.get(object) ?? new Set();
+                    places.add(m.place ?? '');
+                    mentions.set(object, places);
+                }
+            }
+        }
+    }
+    for (const object of mentions.keys()) {
+        if (stated.has(object) || ambiguous.some(sentence => sentence.includes(object))) mentions.delete(object);
+    }
+    if (!mentions.size) return null;
+
+    const matches = candidates.filter(r => !r.closed_by && usable(r)).flatMap(doneActions).flatMap(a => {
+        if (a.verb === '进') return [];
+        const places = a.objects.map(object => mentions.get(object)).filter(Boolean);
+        const exactPlace = places.some(p => a.place && p.has(a.place));
+        if (!exactPlace && !places.some(p => p.size === 1 && p.has(''))) return [];
+        const concrete = !!a.place || a.kind === 'dry' || a.kind === 'take';
+        return [{ r: a.r, exactPlace, concrete }];
+    });
+    matches.sort((a, b) => Number(b.exactPlace) - Number(a.exactPlace) || Number(b.concrete) - Number(a.concrete) || b.r.pos - a.r.pos);
+    const best = matches[0];
+    if (!best || matches.some(m => m.r !== best.r && m.exactPlace === best.exactPlace && m.concrete === best.concrete && m.r.pos === best.r.pos)) return null;
+    return best;
+}
+
 export function selectMaterial({ name, present = [], messages, records: given, openIdeaIds, recent = [], recentUser = '', queryKeys = [],
     queryWide = [], sense = null, recalled = new Map(), timeMarks = [], timeRecs = null, anchors = null, sawAt = null, avatar = null, pool: wantPool = false,
     skipOpen = null, more = false, scale = 1, timeScale = DAY, tag = null, boardAt = null, timeStart = null, dayOf = null, knowsRecord }) {
@@ -635,9 +687,12 @@ export function selectMaterial({ name, present = [], messages, records: given, o
             .sort((a, b) => b.pos - a.pos).slice(0, LESSON_MAX).sort((a, b) => a.pos - b.pos);
         lessons.forEach(r => used.add(r.id));
     }
-    // 明确回问物件时，在已有名额内保留一条具体动作。已有泛述占位时，两条都留。
-    const done = recallDoneAction(recentUser, candidates, r => r.pos < lastPos && !r.source_unknown
-        && !used.has(r.id) && !isStale(r.id) && (!knowsRecord || knowsRecord(r)));
+    // 明确回问优先，近文主动提到同一物件时也可用这一席。已有泛述占位时照旧保留。
+    const usableAction = r => r.pos < lastPos && !r.source_unknown && !used.has(r.id) && !isStale(r.id)
+        && (!knowsRecord || knowsRecord(r));
+    const asked = recallDoneAction(recentUser, candidates, usableAction);
+    const mention = asked ? null : recallMentionedAction(name, recent, recentUser, candidates, usableAction);
+    const done = asked ?? mention;
     const take = (rows, limit) => {
         const top = rows.slice(0, limit);
         if (!done || top.includes(done.r)) return top;
@@ -683,7 +738,7 @@ export function selectMaterial({ name, present = [], messages, records: given, o
     // 给叙事组装的候选：相关的（再用最相关几条的检索词扩一轮，接住换了说法的）、它们前后挨着的、
     // 以及他知道的人和东西的状态变化。模型从里面挑、串成线；这里宽一点，挑由它来。
     let pool = [];
-    if (wantPool && ranked.length) {
+    if (wantPool && (ranked.length || mention)) {
         const seeds = ranked.slice(0, 6).flatMap(r => r.keys ?? []);
         const expand = seeds.length ? rankByOverlap(candidates, seeds.join(' ')) : [];
         const top2 = expand[0]?.score || 1;
@@ -691,7 +746,8 @@ export function selectMaterial({ name, present = [], messages, records: given, o
         const score = r => ((relevance.get(r.id) ?? 0) + 0.5 * (more.get(r.id) ?? 0)) * (isStale(r.id) ? 0.4 : 1);
         const picked = new Map();
         const scored = candidates.filter(r => score(r) > 0).sort((a, b) => score(b) - score(a));
-        for (const r of scored.slice(0, more ? MORE.pool : POOL_RELEVANT)) picked.set(r.id, r);
+        const poolLimit = more ? MORE.pool : POOL_RELEVANT;
+        for (const r of (mention ? take(scored, poolLimit) : scored.slice(0, poolLimit))) picked.set(r.id, r);
         // 和用户原话字面最接近的几条也放进来：检索词对不上、只在字面沾一点的（"加热器又不转了"和"微波炉罢工"只沾"这破"），
         // 分数排不进前面，可只要在候选里，组装的模型能按意思挑出来（实测三个模型都挑中了）。
         for (const x of rankByGrams(candidates, recentUser).slice(0, POOL_LITERAL)) picked.set(x.r.id, x.r);
