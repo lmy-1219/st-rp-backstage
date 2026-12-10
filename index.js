@@ -154,7 +154,8 @@ function cardHash(text) {
 }
 
 const API_TIMEOUT = 30000;
-async function api(route, body, timeout = 30000, { background = false, keep, origin, prepare } = {}) {
+const AUTO_TURN_TIMEOUT = 240000;
+async function api(route, body, timeout = 30000, { background = false, keep, origin, prepare, observeIf = () => true } = {}) {
     const confirmation = route === 'presence-check', requestEpoch = route === 'status' && state.epoch;
     const t0 = performance.now();
     let ok = false;
@@ -181,17 +182,25 @@ async function api(route, body, timeout = 30000, { background = false, keep, ori
             editing = true;
         }
         const response = await fetch(`/api/plugins/rp-emergence/${route}`, options).catch(error => { throw Object.assign(error, { kind: 'network' }); });
-        const data = await response.json().catch(() => { if (response.ok) throw new Error('后台响应不是有效 JSON'); return {}; });
+        const data = await response.json().catch(error => {
+            if (options.signal.aborted) throw Object.assign(error, { kind: 'network' });
+            if (response.ok) throw new Error('后台响应不是有效 JSON');
+            return {};
+        });
         if (response.status === 409 && data.error === 'window-mismatch') throw windowRejected('本页聊天和后台登记不符，请重新打开聊天', 409);
-        if (!confirmation) backendConnection.observe(response.status === 404 && data.error === 'unknown_chat' ? 200 : response.status);
-        if (!response.ok) throw Object.assign(new Error(data.error || String(response.status)), { status: response.status, code: data.error === 'window-mismatch' ? undefined : data.error });
-        if (route === 'status' && data.enabled === false && requestEpoch === state.epoch && body.chatKey === state.chatKey) invalidatePermission();
+        const reason = response.status === 503 && data.error === 'core_unavailable' ? data.reason : undefined;
+        if (!confirmation && reason !== 'forward_timeout' && observeIf()) backendConnection.observe(response.status === 404 && data.error === 'unknown_chat' ? 200 : response.status);
+        if (!response.ok) throw Object.assign(new Error(data.error || String(response.status)), { status: response.status, code: data.error === 'window-mismatch' ? undefined : data.error, reason });
+        if (route === 'status' && data.enabled === false && requestEpoch === state.epoch && body.chatKey === state.chatKey) {
+            invalidatePermission();
+            if (state.autoRecovery) invalidateAutoRecovery();
+        }
         ok = true;
         return data;
     } catch (error) {
         const original = error.code === 'window-mismatch' && (typeof keep === 'function' ? keep() : keep);
         if (original) await copyTextPopup('原文可复制', original, error.message);
-        if (error.kind === 'network' && !background && !confirmation) backendConnection.observe(0);
+        if (error.kind === 'network' && !background && !confirmation && observeIf()) backendConnection.observe(0);
         throw error;
     }
     finally {
@@ -215,7 +224,7 @@ const ARRIVAL_TOAST_MS = 12000;
 
 // 不依赖打开聊天：短暂启动失败先等两分钟，404 则直接告诉玩家插件没加载。
 export function createBackendConnection({ request, now = Date.now, schedule = setTimeout, cancel = clearTimeout, changed = () => {} }) {
-    let kind = 'starting', since = null, timer = null, busy = false, revision = 0;
+    let kind = 'starting', since = null, timer = null, probe = null, revision = 0;
     const view = () => ({ kind, backendDown: kind === 'missing' || kind === 'down' });
     const stop = () => { if (timer !== null) cancel(timer); timer = null; };
     const observe = status => {
@@ -228,19 +237,25 @@ export function createBackendConnection({ request, now = Date.now, schedule = se
         }
         changed(view()); return view();
     };
-    const check = async (reset = false) => {
-        if (busy) return view();
-        if (reset) { stop(); since = null; kind = 'starting'; changed(view()); }
-        busy = true; const began = revision;
-        try { const status = await request(); if (began === revision) observe(status); }
-        catch { if (began === revision) observe(0); }
-        finally { busy = false; }
-        return view();
+    const check = async (reset = false, current = () => true) => {
+        if (!probe) {
+            if (reset) { stop(); since = null; kind = 'starting'; changed(view()); }
+            probe = {
+                revision,
+                result: (async () => {
+                    try { return await request(); }
+                    catch { return 0; }
+                })().finally(() => { probe = null; }),
+            };
+        }
+        const pending = probe, status = await pending.result;
+        if (current() && pending.revision === revision) observe(status === 404 || status >= 200 && status < 300 ? status : 0);
+        return status;
     };
     return { observe, check, view, stop };
 }
 const backendConnection = createBackendConnection({
-    request: async () => (await fetch('/api/plugins/rp-emergence/health', { signal: AbortSignal.timeout(6000) })).status,
+    request: async () => (await fetch('/api/plugins/rp-emergence/health', { cache: 'no-store', signal: AbortSignal.timeout(6000) })).status,
     changed: status => backendChanged(status),
 });
 
@@ -248,7 +263,9 @@ function backendChanged(status) {
     const previous = state.backendStatus;
     state.backendStatus = status.kind; state.backendDown = status.backendDown;
     setStage(state, 'connection', status.kind === 'healthy' ? '成功' : status.kind === 'starting' ? '检查中' : '不可用');
-    if (previous !== 'healthy' && status.kind === 'healthy' && state.openEpoch === state.epoch && !state.opened && ctx().chatMetadata?.rp_emergence?.chatKey) {
+    if (status.kind === 'healthy') state.backendRestart = false;
+    if (previous !== 'healthy' && status.kind === 'healthy' && state.manualReconnect?.epoch !== state.epoch
+        && state.openEpoch === state.epoch && !state.opened && ctx().chatMetadata?.rp_emergence?.chatKey) {
         if(state.openFlight?.epoch===state.epoch)state.recoveryRequested=state.epoch;
         else void reconnect();
     }
@@ -2622,6 +2639,7 @@ async function onChatChanged() {
     state.personaWindow = chatIds(ctx()).stChatId;
     const cardTask = state.cardFlight;
     const epoch = ++state.epoch;
+    invalidateAutoRecovery();
     void cardTask?.cancel?.();
     state.openEpoch = epoch; state.opened = false; state.openUnknown = false; state.openFlight = null; state.cardFlight = null; state.recoveryRequested = null;
     state.stages = { connection: state.stages?.connection };
@@ -2662,6 +2680,29 @@ async function onChatChanged() {
         return;
     }
     await reconnect();
+}
+
+async function reconnectFromPanel() {
+    const c = ctx(), { epoch, loadedWindow } = state, mark = c.chatMetadata?.rp_emergence;
+    if (!settings().enabled || !mark?.chatKey || !localTarget(c, loadedWindow)) return false;
+    invalidateAutoRecovery();
+    const click = state.manualReconnect = { epoch };
+    const current = () => state.manualReconnect === click && epoch === state.epoch && settings().enabled
+        && localTarget(c, loadedWindow) && ctx().chatMetadata === c.chatMetadata && c.chatMetadata.rp_emergence === mark;
+    try {
+        const status = await backendConnection.check(false, current);
+        if (!current()) return false;
+        if (!(status >= 200 && status < 300)) {
+            if (status === 404 && state.backendStatus !== 'missing') backendConnection.observe(404);
+            state.backendRestart = status !== 404;
+            render();
+            return false;
+        }
+        if (state.backendStatus !== 'healthy' || state.backendRestart) backendConnection.observe(status);
+        return await reconnect(true);
+    } finally {
+        if (state.manualReconnect === click) state.manualReconnect = null;
+    }
 }
 
 // 自动恢复与手动重试共用同一任务；所有等待之后都核对原窗口。
@@ -2759,7 +2800,8 @@ async function openCurrent(c, epoch, mark, manual) {
         setStage(state, 'open', '成功');
         personaWatch.check();
         scheduleSync(0);
-        setTimeout(() => { if (epoch === state.epoch) autoPeek().catch(() => {}); }, 2500);
+        const recoveryRevision = state.autoRecoveryRevision;
+        setTimeout(() => { if (epoch === state.epoch && recoveryRevision === state.autoRecoveryRevision) autoPeek().catch(() => {}); }, 2500);
         return true;
     } catch (error) {
         if (epoch === state.epoch && ctx().chat === c.chat) {
@@ -2841,7 +2883,8 @@ async function join(epoch = state.epoch) {
     state.opened = true; state.openUnknown = false; auto.unavailable = false; state.sysMuteTrack = true;
     setStage(state, 'open', '成功');
     scheduleSync(0);
-    setTimeout(() => { if(epoch===state.epoch)autoPeek().catch(() => {}); }, 2500);   // 自动进离场开没开：开了就把群改成手动策略
+    const recoveryRevision = state.autoRecoveryRevision;
+    setTimeout(() => { if (epoch === state.epoch && recoveryRevision === state.autoRecoveryRevision) autoPeek().catch(() => {}); }, 2500);   // 自动进离场开没开：开了就把群改成手动策略
 }
 
 // ---------- 发言前注入 ----------
@@ -3130,10 +3173,11 @@ export function releaseLabel(info) {
     const version = edition === '正式版' && Number.isSafeInteger(info.version) && info.version > 0 ? ` v${typeof info.label === 'string' && /^\d+(\.\d+)?$/.test(info.label) ? info.label : info.version}` : '';
     return `${edition}${version} · ${info.running ?? info.head ?? '版本未取得'}${info.release ? info.ok === false || info.fetchFailed ? ' · 新版检查失败' : info.behind > 0 ? ' · 有新版本' : ' · 发布分支无新版' : ''}`;
 }
-export function installationHint({backendDown,backendStatus,localRelease,backendRelease}={}) {
+export function installationHint({backendDown,backendStatus,backendRestart,localRelease,backendRelease}={}) {
     const retry = '<button class="menu_button" type="button" data-action="health-retry" title="重新检查后台，建议修好连接后点。">再查一次</button>';
-    if(backendStatus==='starting')return '<p role="status">后台正在启动……</p>';
     if(backendStatus==='missing')return '<p>后台插件还没装上（只装了面板）。要在运行酒馆的那台机器上跑一次安装器：Windows 双击 安装.bat；手机 Termux、Mac、Linux、云服务器运行 install.sh；然后重启酒馆。用 Docker 或者云服务器部署的，看说明里“云服务器／Docker”一节。 <a href="https://github.com/lmy-1219/st-rp-backstage#安装" target="_blank" rel="noopener noreferrer">查看安装说明</a></p><small>酒馆的“安装扩展”只能装面板这一半；报“Directory already exists”是面板已经装过了，不用再装。</small>'+retry;
+    if(backendRestart)return '<p>后台没回应，重启一次酒馆试试。还不行，把 data/rp-emergence/后台日志.txt 最后几十行发到群里或 Issues。</p>'+retry;
+    if(backendStatus==='starting')return '<p role="status">后台正在启动……</p>';
     if(backendStatus==='down'||backendDown)return '<p>插件装好了，但后台没起来。重启一次酒馆试试；还不行，把 data/rp-emergence/后台日志.txt 最后几十行发到群里或 Issues。</p>'+retry;
     if(localRelease?.layout===2&&Number.isSafeInteger(localRelease.version)&&Number.isSafeInteger(backendRelease?.version)&&localRelease.version!==backendRelease.version)return '<p>扩展和后台版本还没对上：点下面“检查更新”同步一下，完成后刷新网页（或重启一次酒馆）。</p><button class="menu_button" type="button" data-action="update" title="同步扩展与后台版本，完成后刷新网页。">检查更新</button>';
     return '';
@@ -3425,7 +3469,7 @@ export function panelShellHtml() {
     #rp_emergence_panel .rpe-pulse-slots summary{list-style:none;min-height:1.5em}
     @media(max-width:420px){#rp_emergence_panel .rpe-grid{grid-template-columns:1fr}#rp_emergence_panel .rpe-task{flex-wrap:wrap}}
     </style><div class="inline-drawer"><div class="inline-drawer-toggle inline-drawer-header"><div class="rpe-topbar"><span class="rpe-dot" data-role="connection-dot" aria-label="未接入"></span><b>RP：幕后</b><small data-role="spend"></small><button class="menu_button" type="button" data-action="pending-tab" data-role="pending-badge" hidden title="打开待办详情，建议按需查看。"></button></div><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
-    <div class="inline-drawer-content"><div data-role="installation-hint" role="status" hidden></div><nav class="rpe-tabs" role="tablist" aria-label="RP：幕后">${[['now','此刻'],['story','这一局'],['ledger','剧情现状'],['settings','设置']].map(([id,text])=>`<button type="button" class="menu_button" role="tab" data-tab="${id}" aria-controls="rpe-page-${id}" title="切换面板栏目，建议按需要查看。">${text}</button>`).join('')}</nav>${['now','story','ledger','settings','advanced'].map(id=>`<div id="rpe-page-${id}" data-page="${id}" role="tabpanel">${panelPageHtml(id)}</div>`).join('')}<small data-role="note"></small><button type="button" class="menu_button" data-action="reconnect" title="重新接入当前窗口并同步消息。">重新接入</button><div data-role="stages"></div><details><summary>认卡状态与重试</summary><div data-role="card-choices"></div></details></div></div>`;
+    <div class="inline-drawer-content"><div data-role="installation-hint" role="status" hidden></div><nav class="rpe-tabs" role="tablist" aria-label="RP：幕后">${[['now','此刻'],['story','这一局'],['ledger','剧情现状'],['settings','设置']].map(([id,text])=>`<button type="button" class="menu_button" role="tab" data-tab="${id}" aria-controls="rpe-page-${id}" title="切换面板栏目，建议按需要查看。">${text}</button>`).join('')}</nav>${['now','story','ledger','settings','advanced'].map(id=>`<div id="rpe-page-${id}" data-page="${id}" role="tabpanel">${panelPageHtml(id)}</div>`).join('')}<small data-role="note"></small><button type="button" class="menu_button" data-action="reconnect" title="先测后台通不通，通了就重新接入、恢复自动进离场">重新接入</button><div data-role="stages"></div><details><summary>认卡状态与重试</summary><div data-role="card-choices"></div></details></div></div>`;
 }
 
 async function changeWindowEnabled(enabled, setEnabled, readStatus) {
@@ -3435,7 +3479,10 @@ async function changeWindowEnabled(enabled, setEnabled, readStatus) {
         gate.changes++;
         gate.change = change;
     }
-    if (!enabled) invalidatePermission();
+    if (!enabled) {
+        invalidatePermission();
+        if (state.autoRecovery) invalidateAutoRecovery();
+    }
     try {
         await setEnabled({ chatKey, enabled });
         if (!here() || gate && gate.change !== change) return;
@@ -3455,6 +3502,7 @@ function mountPanel() {
     panel.id = 'rp_emergence_panel';
     panel.innerHTML = panelShellHtml();
     const $ = sel => panel.querySelector(sel);
+    const drawer = $('.inline-drawer-content');
     const glance = $('[data-role="glance"]');
     let glanceChatKey = null;
     let glanceRequest = 0;
@@ -3494,7 +3542,7 @@ function mountPanel() {
     };
     $('[data-role="pending-badge"]').addEventListener('click', event => {
         event.stopPropagation(); showPage('now', true);
-        panel.querySelector('.inline-drawer-content').style.display = 'block';
+        drawer.style.display = 'block';
     });
     render = () => {
         const s = settings(), st = state.status;
@@ -3513,7 +3561,7 @@ function mountPanel() {
         }
         $('[data-role="relations-draft"]').innerHTML = relationsDraftHtml(state.relationsDraft, escapeHtml);
         const hint=$('[data-role="installation-hint"]');
-        hint.innerHTML=installationHint({backendDown:state.backendDown,backendStatus:state.backendStatus,localRelease:state.localRelease,backendRelease:state.release});hint.hidden=!hint.innerHTML;
+        hint.innerHTML=installationHint({backendDown:state.backendDown,backendStatus:state.backendStatus,backendRestart:state.backendRestart,localRelease:state.localRelease,backendRelease:state.release});hint.hidden=!hint.innerHTML;
         const guide = document.querySelector('#rpe_guide');
         if (guide) { guide.innerHTML = state.chatKey && s.enabled ? guideHtml(state.guide, escapeHtml) : ''; guide.hidden = !guide.innerHTML; }
         const door = document.querySelector('#rpe_door');
@@ -3801,7 +3849,7 @@ function mountPanel() {
                 state.status = await api('status', { chatKey: state.chatKey });
             }
             if (action === 'sync') await syncNow();
-            if (action === 'reconnect') await reconnect(true);
+            if (action === 'reconnect') await reconnectFromPanel();
             if (action === 'card-retry') await resolveCastChoices([event.target.closest('[data-name]').dataset.name]);
             if (action === 'confirm') {
                 const { collapsed, epoch, loadedWindow: window, synced } = state, c = ctx();
@@ -4006,6 +4054,7 @@ function mountPanel() {
         render();
     });
     host.append(panel);
+    if (typeof MutationObserver === 'function') watchAutoRecoveryDrawer(drawer, host.closest('.drawer-content'));
     const form = document.querySelector('#form_sheld');
     if (form && !document.querySelector('#rpe_door')) {
         const door = document.createElement('div');
@@ -4475,18 +4524,81 @@ function automodeHint() {
     auto.automodeTold = g.id;
     globalThis.toastr?.warning('这个群开着 ST 自带的“自动模式”：ST 会每隔几秒自己随便叫一个人说话，和后台排的谁接话抢。建议在群设置里关掉“自动模式”。', 'RP：幕后', { timeOut: 15000 });
 }
+function stopAutoRecovery() {
+    if (!state.autoRecovery) return;
+    clearTimeout(state.autoRecovery.timer);
+    state.autoRecovery = null;
+}
+
+function invalidateAutoRecovery() {
+    state.autoRecoveryRevision = (state.autoRecoveryRevision ?? 0) + 1;
+    stopAutoRecovery();
+}
+
+function watchAutoRecoveryDrawer(drawer, extensionsDrawer) {
+    const visible = () => getComputedStyle(drawer).display !== 'none'
+        && !extensionsDrawer?.classList.contains('closedDrawer');
+    let wasVisible = visible();
+    const observer = new MutationObserver(() => {
+        const open = visible();
+        if (wasVisible && !open) stopAutoRecovery();
+        wasVisible = open;
+    });
+    observer.observe(drawer, { attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+    if (extensionsDrawer) observer.observe(extensionsDrawer, { attributes: true, attributeFilter: ['class'] });
+}
+
+function scheduleAutoRecovery() {
+    if (state.autoRecovery || !state.opened || state.status?.enabled === false || state.manualReconnect?.epoch === state.epoch) return;
+    const { epoch } = state, origin = editOrigin();
+    const task = state.autoRecovery = { timer: null, delay: 5000 };
+    const current = () => state.autoRecovery === task && epoch === state.epoch && localEdit(origin)
+        && settings().enabled && state.opened && state.status?.enabled !== false;
+    const busy = () => state.openFlight?.epoch === epoch || state.syncFlight?.epoch === epoch || state.syncing || state.leaveWindow?.changes;
+    const schedule = () => { task.timer = setTimeout(run, task.delay); };
+    async function run() {
+        task.timer = null;
+        if (current() && auto.unavailable && !busy()) {
+            task.delay = Math.min(task.delay * 2, 30000);
+            const { syncOwner } = state;
+            try { await autoPeek({ recovery: () => current() && !busy() && state.syncOwner === syncOwner }); }
+            catch (error) {
+                if (current()) console.warn('[RP：幕后] 恢复进离场未完成', error.message);
+                if (state.autoRecovery === task) stopAutoRecovery();
+                return;
+            }
+        }
+        if (current() && auto.unavailable) schedule();
+        else if (state.autoRecovery === task) stopAutoRecovery();
+    }
+    schedule();
+}
+
+function autoRequestFailed(error) {
+    auto.unavailable = true;
+    if (error.status === 503 && error.code === 'core_unavailable' && error.reason === 'core_offline') {
+        state.backendRestart = true;
+        stopAutoRecovery();
+    } else if (error.kind === 'network' || error.name === 'TimeoutError' || error.status === 503 && error.code === 'core_unavailable') {
+        scheduleAutoRecovery();
+    } else {
+        stopAutoRecovery();
+    }
+    render();
+}
+
 // 开没开、谁候着、谁刚作废：打开窗口时问一次；关着时每条之后也问一下（便宜，纯程序），开了就立刻跟上
-async function autoPeek({ onlyUndo = false, returnReply = false, round, drive = false } = {}) {
+async function autoPeek({ onlyUndo = false, returnReply = false, round, drive = false, recovery } = {}) {
     if (!state.chatKey || !settings().enabled) return false;
-    const { chatKey, epoch, synced } = state, origin = editOrigin(), clock = permissionClock();
+    const { chatKey, epoch, synced, autoRecoveryRevision } = state, origin = editOrigin(), clock = permissionClock();
     const ticket = state.autoTicket = (state.autoTicket ?? 0) + 1;
-    const valid = () => settings().enabled && epoch === state.epoch && ticket >= (state.autoAdopted?.ticket ?? 0)
+    const current = () => autoRecoveryRevision === state.autoRecoveryRevision && epoch === state.epoch && (!recovery || recovery());
+    const valid = () => current() && settings().enabled && ticket >= (state.autoAdopted?.ticket ?? 0)
         && (round ? round() : localEdit(origin) && clock === permissionClock() && synced === state.synced);
     let r = null;
-    try { r = await api('turn', { chatKey, peek: true }); }
+    try { r = await api('turn', { chatKey, peek: true }, API_TIMEOUT, { observeIf: () => current() && localEdit(origin) }); }
     catch (error) { if (!valid()) return drive ? 'expired' : false;
-        auto.unavailable = true;
-        render();
+        autoRequestFailed(error);
         if (onlyUndo) throw error;
         return false; }
     if (!valid()) return drive ? 'expired' : false;
@@ -4521,6 +4633,7 @@ async function autoApply(r, valid = () => true) {
         auto.lastTurn = null;
     }
     auto.unavailable=false;
+    if (state.autoRecovery?.timer != null) stopAutoRecovery();
     auto.turnEnabled=enableTurn;
     automodeHint();
     auto.buttons=r?.buttons!==false;
@@ -4561,7 +4674,7 @@ async function autoDrive(type, handoff, ready) {
     const version = () => JSON.stringify([ctx().chat?.map(m=>[fingerprintMessage(m,speakerOf(m,fallbackAvatar(ctx()))),!!m.is_system,m.extra?.rp_board??null,m.extra?.rp_door??null,m.swipe_id??0]),state.boardCast?.map(p=>[p.avatar,p.role]),currentGroup(ctx())?.members,currentGroup(ctx())?.disabled_members,typeof windowAnchors==='function'?windowAnchors(ctx()):ctx().chatMetadata?.contextIsolation?.anchors]);   // T169 ③：在场取窗口读口（自动准备的答案只在内存，读口才看得见）
     let localVersion = version();
     if (auto.blocked?.key === key && auto.blocked.version === localVersion) return false;
-    const { chatKey, epoch, loadedWindow } = state, length = c.chat.length;
+    const { chatKey, epoch, loadedWindow, autoRecoveryRevision } = state, length = c.chat.length;
     const driving = auto.driving ??= new Set(), claim = `${chatKey}:${epoch}:${key}`;
     const withdrawn=Object.values(c.chatMetadata?.rpeExecution??{}).some(e=>e.chatKey===chatKey&&e.result==='delivered'
         &&e.q?.execution?.through===length-1&&!c.chat.slice(e.at).some(m=>!m.is_user&&!m.is_system
@@ -4570,7 +4683,7 @@ async function autoDrive(type, handoff, ready) {
     driving.add(claim); // 第一个 await 之前占住，peek、同步、落实期间的重入也不能再排。
     const current = () => {
         const now = ctx(), tip = now.chat?.at(-1);
-        return state.epoch === epoch && state.chatKey === chatKey && loadedWindow === state.loadedWindow && now.chat === c.chat
+        return state.autoRecoveryRevision === autoRecoveryRevision && state.epoch === epoch && state.chatKey === chatKey && loadedWindow === state.loadedWindow && now.chat === c.chat
             && now.chat.length === length && !now.is_group_generating && tip === last && sourceKey() === key;
     };
     handoff?.captureSource?.(current);
@@ -4618,7 +4731,7 @@ async function autoDrive(type, handoff, ready) {
             const permission = confirmedPermission(ctx());
             if (!permission || (!pass && ready && permission !== ready)) return pending();
             const ticket = state.autoTicket = (state.autoTicket ?? 0) + 1;
-            const adopt = () => ticket >= (state.autoAdopted?.ticket ?? 0) && canAdopt(permission);
+            const adopt = () => autoRecoveryRevision === state.autoRecoveryRevision && ticket >= (state.autoAdopted?.ticket ?? 0) && canAdopt(permission);
             const { leaveWindow: gate, syncOwner, synced, panelMessageChange, permissionChanges: clock } = state, change = gate?.change, meta = c.chatMetadata;
             const still = original => ticket === state.autoTicket && state.leaveWindow === gate && gate?.change === change && !gate?.changes
                 && settings().enabled && state.opened !== false && state.status?.enabled !== false && !state.syncFlight && !state.dirty && !state.collapsed
@@ -4630,10 +4743,12 @@ async function autoDrive(type, handoff, ready) {
             if (!pass && peek === 'expired' && enabled !== true) return pending();
             localVersion=version();
             let r = null, view = typeof permissionView === 'function' && permissionView(c);
-            try { r = await api('turn', { chatKey, present: presentNames(ctx()), recentUser: [...ctx().chat].reverse().find(m => m.is_user)?.mes ?? '' }, 240000); }
-            catch { if (!adopt() || !current()) return false;
-                auto.unavailable = true;
-                render();
+            try {
+                r = await api('turn', { chatKey, present: presentNames(ctx()), recentUser: [...ctx().chat].reverse().find(m => m.is_user)?.mes ?? '',
+                    timeoutMs: AUTO_TURN_TIMEOUT }, AUTO_TURN_TIMEOUT, { observeIf: current });
+            }
+            catch (error) { if (!adopt() || !current()) return false;
+                autoRequestFailed(error);
                 return false; }
             const adopted = adopt(), sameInputs = current() && inputs() === sourceInputs;
             if (sameInputs && version() !== localVersion) continue;

@@ -26,7 +26,17 @@ export function pluginPaths(dir=here) {
 const stRoot = pluginPaths().stRoot;
 // 接口名只认小写字母和连字符，其余由后台自己认（以后加接口不用改插件、不用重启 ST）
 const ROUTE = /^[a-z][a-z-]{0,39}$/;
+const SHORT_TIMEOUT = 30000;
+const LONG_TIMEOUT = 240000;
 const LONG = new Set(['slot', 'fresh', 'stage-probe', 'update', 'arrive', 'leave']);   // 要等模型或要拉代码的，多等一会儿（后台连着一分半没动静才算模型卡住，这里得等得更久）
+
+function forwardTimeout(route, body) {
+    if (route === 'turn' && body.peek !== true) {
+        const { timeoutMs } = body;
+        return Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, LONG_TIMEOUT) : LONG_TIMEOUT;
+    }
+    return LONG.has(route) ? LONG_TIMEOUT : SHORT_TIMEOUT;
+}
 
 export function readConfig() {
     const paths=pluginPaths();let config={};
@@ -158,19 +168,21 @@ export async function init(router, { loadConfig = readConfig, startCore = ensure
         res.status(ok ? 200 : 503).json({ ok });
     });
     router.post('/:route', async (req, res) => {
-        if (!ROUTE.test(req.params.route)) return res.status(404).json({ error: 'not_found' });
+        const { route } = req.params, body = req.body ?? {};
+        if (!ROUTE.test(route)) return res.status(404).json({ error: 'not_found' });
+        const signal = AbortSignal.timeout(forwardTimeout(route, body));
         try {
-            const upstream = await fetch(`${base}/v1/${req.params.route}`, {
+            const upstream = await fetch(`${base}/v1/${route}`, {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
-                body: JSON.stringify(req.body ?? {}),
-                signal: AbortSignal.timeout(LONG.has(req.params.route) ? 240000 : 30000),
+                body: JSON.stringify(body),
+                signal,
             });
             res.status(upstream.status).type('application/json').send(await upstream.text());
         } catch {
-            // 后台不在（比如刚更新完在重启）：拉一次，这一回先告诉扩展连不上
-            if (req.params.route !== 'presence-check') startCore(base, loadConfig());
-            res.status(503).json({ error: 'core_unavailable' });
+            const reason = signal.aborted ? 'forward_timeout' : 'core_offline';
+            if (reason === 'core_offline' && route !== 'presence-check') startCore(base, loadConfig());
+            res.status(503).json({ error: 'core_unavailable', reason });
         }
     });
 }
