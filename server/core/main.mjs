@@ -17,7 +17,7 @@ import { addFaces, cardMeta } from './cast.mjs';
 import { PROFILE_SYSTEM, profilePrompt, parseProfile, profileHash } from './profile.mjs';
 import { SCENE_SYSTEM, OUTING, scenePrompt, parseScene, admitImpulse, stillThere, movedTo } from './scene.mjs';
 import { periodGapOpen } from './tempo.mjs';
-import { STATE_SYSTEM, statePrompt, parseState, foldState, grounded, dropRemoteHere, herOwnOnly } from './state.mjs';
+import { STATE_SYSTEM, statePrompt, parseState, foldState, grounded, dropRemoteHere, herOwnOnly, stateRead } from './state.mjs';
 import { parseGlance, completeGlance } from './glance.mjs';   // 看一眼：此刻的样子＋兴头并成一次调用（用户 10/16）
 import { PREP_SYSTEM, PREP_BUDGET, prepPrompt, prepMemoText } from './prep.mjs';
 import { loadLibrary, pickChunks } from './advisor.mjs';
@@ -722,10 +722,8 @@ function prepareState({ chatKey }) {
     const chat = store.requireChat(chatKey);
     if (!chat.enabled) return null;
     const msgs = store.currentMessages(chatKey).filter(m => !m.hidden);
-    const readKey = `state_read:${progressKeyOfChat(store, chat)}`;
-    let read = [];
-    try { read = JSON.parse(store.getMeta(readKey) ?? '[]'); } catch {}
-    const seen = new Set(read);
+    const progressKey = progressKeyOfChat(store, chat);
+    const { entries: read, seen } = stateRead(store, progressKey);
     const isRead = m => (m.sid && seen.has(`sid:${m.sid}`)) || freshAncestorIn(m.fp, seen, p => store.getMeta(`fresh_from:${p}`));
     const fresh = msgs.slice(-20).filter(m => !isRead(m)).slice(-8);
     if (!fresh.length || records.spentToday() >= cfg.extractor.dailyBudgetUsd) return null;
@@ -746,7 +744,7 @@ function prepareState({ chatKey }) {
         const kept = herOwnOnly(grounded(here, n => textAt.get(n)), { isUserAt: n => !!fresh.find(m => m.pos === n)?.is_user, isHer: w => !!userName && sameName(w, userName, roster), posOf: x => x.n });
         store.putStateNotes(chat.story_id, kept.map(x => ({ fp: byPos.get(x.n), who: x.who, aspect: x.aspect, text: x.text })));
         // T168：读过的楼另记编号（sid:前缀），有号的按号认；旧档只有指纹，走主件旧读法
-    store.setMeta(readKey, JSON.stringify([...read, ...fresh.flatMap(m => m.sid ? [m.fp, `sid:${m.sid}`] : [m.fp])].slice(-400)));
+        store.setMeta(`state_read:${progressKey}`, JSON.stringify([...read, ...fresh.flatMap(m => m.sid ? [m.fp, `sid:${m.sid}`] : [m.fp])].slice(-400)));
         return kept;
     };
     return { s, fresh, user, apply };

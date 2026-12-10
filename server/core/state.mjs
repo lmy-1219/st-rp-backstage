@@ -33,6 +33,13 @@ export function statusStateNotes({ part, place, overnight, skip }, { remote = fa
 const GONE = /^(没了|没有了|已经没了|无)$/;
 export const stateCleared = text => GONE.test(String(text ?? '').trim());
 
+export function stateRead(store, progressKey) {
+    let entries;
+    try { entries = JSON.parse(store.getMeta(`state_read:${progressKey}`) ?? '[]'); } catch {}
+    if (!Array.isArray(entries)) entries = [];
+    return { entries, seen: new Set(entries) };
+}
+
 export const STATE_SYSTEM = [
     '下面是一部长篇角色扮演里刚写下的几条消息（带编号），和到目前为止记下的"此刻的样子"。你只做一件事：记下正文里明确写到的、看得见的当前状态有没有变。',
     '按这几个方面记：',

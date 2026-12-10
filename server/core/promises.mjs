@@ -259,8 +259,61 @@ export function relatedTo(p, item, { same = (a, b) => a === b, names = () => [],
     return !!item.fit && sameOccasion(item.fit, p.r.text, [...present, ...p.doers, ...p.with]);
 }
 
+export const HANDOFF = /交货|交付|送交|送达|交给|验货|签收|结单/;
+export const HANDED_OVER = /(?:已|已经)(?:交货(?!点)|交付|送交|送达|验货|签收|结单)|交了货|交到.{1,16}手[里中]|送到了|验货通过|签收了|结单了|结清了/;
+export const EXPECTED_HANDOFF = /尚未|还没|没有|未能|准备|打算|等到|如果|只要|预计|答应|就能|[?？]/;
+// 只认逐字相同的完整编号或带编号的物件词。人名、地点、泛称和局部重合都不能作证。
+export const termObjects = r => (r.keys ?? []).filter(key => /^(?:[A-Z]{0,4}\d{3,}[A-Z0-9-]*\p{Script=Han}*|[一二三四五六七八九十百\d]+号\p{Script=Han}{2,})$/u.test(key));
+
+const TRANSFER = /交付(?:给)?|送交|送达|送到|送去|带到|带去|交给|交到|交货(?!点)|验货|签收|结单/;
+const STEP = /先[^，,。；;！？]+?再|然后|随后|接着|并(?:且|要)|并(?=[把将])|[，,]\s*再|(?<=完)[再就]/;
+const MULTI_STEP = /(?:时|为号)[，,]|(?:时|时候)[^，,。；;]+[，,][^，,。；;]+[，,]/;
+const CLAUSE = new RegExp(`${STEP.source}|[，,。．.；;！？!]`);
+const UNFINISHED = /没|未|不(?:曾|会|能|用|要|再|肯|去|把|将|送|带|交|验|签|结)|[要会][把将]|将要|将会|尚待|还要|还需|只差|接下来|明[天早晚日]|后天|届时|等会|待会|拒绝|可能|据说|以为|拟/;
+
+const clausesOf = text => text.split(CLAUSE).map(s => s.trim()).filter(Boolean);
+const statedObject = text => /[把将]([^把将]+)$/.exec(text)?.[1];
+const ARRIVAL = /^(?:送[交到达去]|带[到去])$/;
+const DELIVERY = /^(?:交[给到]|交付(?:给)?|交货)$/;
+const ON_THE_WAY = /^(?:送去|带去)$/;
+
+function deliveryAction(clause) {
+    const m = TRANSFER.exec(clause);
+    if (!m) return null;
+    const tail = clause.slice(m.index + m[0].length).trim();
+    const target = tail.replace(/^了|了$/g, '').replace(/(?:的?手[里中])$/, '');
+    return { verb: m[0], before: clause.slice(0, m.index), target, completed: tail.startsWith('了') || tail.endsWith('了') };
+}
+
+function confirmsEnd(r, x, end, objects) {
+    const text = x.raw_text ?? x.text;
+    if (EXPECTED_HANDOFF.test(text) || UNFINISHED.test(text)) return false;
+    const linked = x.idea_ref === r.id || x.record_links?.some(l => l.to === r.id && ['回答', '证实', '交代'].includes(l.kind));
+    if (!objects.length && !linked) return false;
+    if (objects.length && termObjects(x).some(key => !objects.includes(key))) return false;
+    const aim = deliveryAction(end);
+    const object = statedObject(aim?.before ?? /^(.+?)(?:清点|登记|核对|归档|封存)$/.exec(end)?.[1] ?? '');
+    return clausesOf(text).some(clause => {
+        if (objects.length && !objects.every(key => end.includes(key) && clause.includes(key))) return false;
+        if (!aim) {
+            const detail = clause.replace(/^(?:已(?:经)?)/, '').replace(/(?:完毕|了)$/, '');
+            return (objects.length || object) && detail === end && detail !== clause;
+        }
+        const action = deliveryAction(clause);
+        if (!action || TRANSFER.test(action.target)) return false;
+        const sameAction = aim.verb === action.verb || [ARRIVAL, DELIVERY].some(re => re.test(aim.verb) && re.test(action.verb));
+        if (!sameAction || aim.target !== action.target) return false;
+        const actualObject = statedObject(action.before);
+        const namedSubject = action.before.replace(/已(?:经)?$/, '');
+        if (object && object !== actualObject && !(objects.includes(object) && !actualObject && namedSubject === object)) return false;
+        if (!object && !objects.every(key => key === (actualObject ?? namedSubject) || key === action.target)) return false;
+        const marked = action.completed || /已(?:经)?(?:[把将][^把将]+)?$/.test(action.before);
+        return !ON_THE_WAY.test(action.verb) && (marked || HANDED_OVER.test(clause) && (x.type === '做' || action.verb !== '交到'));
+    });
+}
+
 // 办了没人记"了结"（用户 10/8："事账里好像累积了很多事都是排着的状态，但很多都已经了结了"——线上那档记账常常漏掉了结）：
-// 眼前的、定了日子的约定，到期前后办的人自己名下有一条"做"（或"说"了办成了）和它说的是同一件（去掉人名后字面重合够多），就算办了。
+// 字面重合用来找候选。交付、分步约定另核终点动作、物件及去处，证据不足先挂着。
 // list：约定记录；records：看得见的全部记录；dayOf(pos)：第几天。返回 Map(约定编号 → 办了的那条 {id, pos})
 export function settledByDoing(list, records, { dayOf = () => 0, same = (a, b) => a === b } = {}) {
     const out = new Map();
@@ -272,8 +325,13 @@ export function settledByDoing(list, records, { dayOf = () => 0, same = (a, b) =
         const names = [...doers, ...(Array.isArray(p.with) ? p.with : [])].filter(Boolean);
         const said = dayOf(r.pos);
         const mine = plainOf(r.text, names);
+        const raw = r.raw_text ?? r.text;
+        const needsEnd = HANDOFF.test(raw) || TRANSFER.test(raw) || STEP.test(raw) || MULTI_STEP.test(raw);
+        const end = needsEnd ? clausesOf(raw).at(-1) : null;
+        const objects = needsEnd ? termObjects(r) : [];
         const done = records.find(x => x.pos > r.pos && x.id !== r.id && ['做', '说'].includes(x.type) && !x.guess && !x.promise && doers.some(d => same(d, x.holder_name))
-            && dayOf(x.pos) - said <= 2 && (x.type === '做' ? overlap(plainOf(x.text, names), mine) >= 0.3 || (r.keys ?? []).filter(k => k.length >= 2 && x.text.includes(k)).length >= 2 : /办了|办好了|办完了|做了|做完了|弄好了|搞定了|送到了|付了|签了|拿到了/.test(x.text) && overlap(plainOf(x.text, names), mine) >= 0.4));
+            && dayOf(x.pos) - said <= 2 && (needsEnd ? end && confirmsEnd(r, x, end, objects) :
+                x.type === '做' ? overlap(plainOf(x.text, names), mine) >= 0.3 || (r.keys ?? []).filter(k => k.length >= 2 && x.text.includes(k)).length >= 2 : /办了|办好了|办完了|做了|做完了|弄好了|搞定了|送到了|付了|签了|拿到了/.test(x.text) && overlap(plainOf(x.text, names), mine) >= 0.4));
         if (done) out.set(r.id, { id: done.id, pos: done.pos });
     }
     return out;

@@ -44,11 +44,11 @@ import { verificationSnapshot, selectVerification, deliveryVerified, retryKnob, 
 import { OFFER_HOLD_SPAN } from './menu-evidence.mjs';
 import { picksOf } from './guide.mjs';
 import { SIGN_PICKS_MAX, NOW_MOTIF, placesIn, buildBrief, needsPlan, stepPocket, stackedHere, reachedFor, awaitingExtract, AWAIT_SPAN, pocketLines, respondLines, shownLines, sinkLines, storyDigest, WORLD, OFFSCREEN_FIT, entryOf, nearPlace, timePassed, offscreenLines, errandLines, entryProjection, ifTakenOf, ifSunkOf, takenOf, refusedOf, expiredPocket, premiseGone, storyLayers, layerNote, briefBlocks, BRIEF_CHARS, BRIEF_SHARES, UNSQUEEZED, categoryCounts, draggingLines, overdueAhead, LOOKBACK_PLANS } from './planner.mjs';
-import { foldState, stateLines, herOwnOnly, stateCleared } from './state.mjs';
+import { foldState, stateLines, herOwnOnly, stateCleared, stateRead } from './state.mjs';
 import { timeline, clockNow, dateIn, dayNumber, weekdayIndex, PARTS, withNoteMarks, timeTag, historyTime, sceneHeading, noteTime, timeRecordsWithStatus } from './timeline.mjs';
 import { scaleOf, DAY } from './timescale.mjs';
 import { paceOf, paceNote } from './tempo.mjs';
-import { promiseOf, promiseProgress, timingStageOf, promiseLines, relatedTo, retime, partyOf, LAPSED, settledTwins, settledByDoing, dueOf } from './promises.mjs';
+import { promiseOf, promiseProgress, timingStageOf, promiseLines, relatedTo, retime, partyOf, LAPSED, settledTwins, settledByDoing, dueOf, HANDOFF, HANDED_OVER, EXPECTED_HANDOFF, termObjects } from './promises.mjs';
 import { offstageFacts, reachDeliveries, informCandidates, asksAway, replyLines } from './offstage.mjs';
 import { matchFacts, factLines, planFactLines } from './facts.mjs';
 import { driftItems, longGive, activeLong } from './drift.mjs';
@@ -311,7 +311,7 @@ function memberList(store, chatKey) {
     try { return JSON.parse(store.requireChat(chatKey).members ?? '[]').filter(m => m?.avatar); } catch { return []; }
 }
 
-function turnInput(store, chatKey, speaker, anchor, recentUser = '', recent = [], draft = false) {
+function turnSources(store, chatKey, speaker, anchor) {
     const messages = store.currentMessages(chatKey);
     const match = /^(\d+):(.+)$/.exec(anchor ?? '');
     const end = match ? Number(match[1]) - 1 : Infinity;
@@ -319,6 +319,11 @@ function turnInput(store, chatKey, speaker, anchor, recentUser = '', recent = []
     const confirmed = !anchor || upto.at(-1)?.pos === end && sameText(upto.at(-1)?.fp, match?.[2]);
     const roster = [...new Map([...(store.getCast?.(setupKeyFor(store, chatKey)) ?? []), ...memberList(store, chatKey)].map(m => [m.avatar, m])).values()];
     const sees = message => !message.hidden && visibleTo({ message, viewer: speaker === CAMERA ? CAMERA : { avatar: speaker }, roster });
+    return { messages, end, upto, confirmed, roster, sees };
+}
+
+function turnInput(store, chatKey, speaker, anchor, recentUser = '', recent = [], draft = false) {
+    const { messages, end, upto, confirmed, sees } = turnSources(store, chatKey, speaker, anchor);
     const matches = m => String(m.text ?? '').slice(-4000).trim() === recentUser.trim();
     if (recentUser && messages.some(m => matches(m) && (m.pos > end || anchor === 'start' || !sees(m)))) recentUser = '';
     const tail = upto.slice(draft ? -2 : -3);
@@ -328,6 +333,17 @@ function turnInput(store, chatKey, speaker, anchor, recentUser = '', recent = []
     const rebuild = confirmed && tail.some(isPrivate);
     if (rebuild && draft && recentUser) visible.push(recentUser);
     return { recent: rebuild ? visible : supplied, recentUser, through: upto.at(-1)?.pos ?? -1 };
+}
+
+function workSources(store, chat, { chatKey, speaker, anchor }, limit) {
+    const { upto, confirmed, roster, sees: canSee } = turnSources(store, chatKey, speaker, anchor);
+    const from = chat.extract_from ?? 0;
+    const near = chat.enabled && chat.extract && from >= 0 && confirmed
+        ? upto.slice(-limit).filter(m => m.pos >= from && m.text && canSee(m)
+            && store.sourceLive?.(chatKey, { ...m, exact: true })) : [];
+    const userName = upto.findLast(m => m.is_user)?.name;
+    const player = userName ? { name: userName, avatar: 'user' } : null;
+    return { near, roster: activeRoster(player ? [...roster, player] : roster), player };
 }
 
 // 用户那句话的检索词（没配模型、没有用户的话、出错都返回 []）。
@@ -698,12 +714,7 @@ async function prepareSlot(store, records, args, opts, valid, deliver, finishSlo
     const eyes = camera ? { ...args, speakerName: userName ?? '玩家', present: args.present?.length ? args.present : [userName].filter(Boolean), camera: true } : args;
     const pending = camera ? false : await awaitAway(store, chatKey, args.speaker, opts.absence);
     if (!valid()) return null;
-    let pendingLedger = null;
-    try {
-        const upto = args.anchor ? uptoAnchor(messages, args.anchor) : messages;
-        const knowsRefusal = slotKnows(store, { chatKey, speaker, name: speakerName, through: upto.at(-1)?.pos ?? -1 }) ?? (() => false);
-        pendingLedger = pendingFor(store, records, chatKey, { anchor: args.anchor ?? null, present: eyes.present ?? [], recentUser: args.recentUser ?? '', timeline: timelineFor(store, records, chatKey, upto), knowsRefusal });
-    } catch {}
+    const pendingLedger = slotPending(store, records, { ...eyes, speakerName }, messages);
     // 约定（N-268）：先算好——"今天说好的"那一块给了的，"惦记着"里不再重复
     let promised = null;
     try { promised = promisesFor(store, records, eyes); } catch {}
@@ -712,18 +723,23 @@ async function prepareSlot(store, records, args, opts, valid, deliver, finishSlo
     const guard = bodyGuardFor(store, records, chatKey, { anchor: args.anchor ?? null, recentUser: args.recentUser ?? '', knower: camera ? userName : speakerName || speaker, userName,
         speaker: args.speaker, absence: opts.absence ?? null, camera, carry: (opts.mood ?? {}).carry !== false });
     const scene = slotScene(store, records, args);
-    const earlierTerms = (!camera && pendingLedger) ? earlierTermsFor(store, records, eyes, guard, pendingLedger, promised) : null;
+    const beforeAssembly = store.changeVersion?.();
     const groups = store.cachedDeclarations ? declarationGroupsOf(store, setupKeyOfChat(store, chat)) : [];
     const withoutKnowledge = camera && groups.length ? {} : null;
     const protectAfter = groups.length === 0 ? false : declaredCard(groups, speaker);
     const base = await memorySlot(store, records, eyes, { ...opts, skipOpen: promised?.shownIds ?? null, pendingLedger, scale: fit.s, episodes: store.episodesOf?.(chatKey) ?? [], guard, valid }, withoutKnowledge, protectAfter);
     if (!base || !valid()) return null;
     const backstoryPick = await backstorySense(store, chatKey, args.recentUser, opts.vectors);
-    return settle(() => finishSlot(store, records, args, { ...opts, earlierTerms }, { chat, messages, camera, eyes, userName, pending, pendingLedger, promised, fit, guard, scene, protectAfter, base, backstoryPick, withoutKnowledge }));
+    return settle(() => {
+        const changed = beforeAssembly !== store.changeVersion?.();
+        const termsLedger = changed && !camera ? slotPending(store, records, eyes) : pendingLedger;
+        const earlierTerms = !camera && termsLedger ? earlierTermsFor(store, records, eyes, guard, termsLedger, promised) : null;
+        return finishSlot(store, records, args, { ...opts, earlierTerms }, { chat, messages, camera, eyes, userName, pending, pendingLedger, promised, fit, guard, scene, protectAfter, base, backstoryPick, withoutKnowledge });
+    });
 },
 function finishSlot(store, records, args, opts, { chat, messages, camera, eyes, userName, pending, pendingLedger, promised, fit, guard, scene, protectAfter, base, backstoryPick, withoutKnowledge }) {
     const { chatKey, speaker, speakerName } = args;
-    const { lines: extra, blocks = null, contact, carry = [], linger = [], dayOf: seenDayOf = null, historyTimeline, stance = null } = extrasFor(store, records, eyes, { ...opts, pendingAway: pending, pendingLedger, backstoryPick, promised, guard, scene, protectAfter }, base);
+    const { lines: extra, blocks = null, contact, carry = [], linger = [], dayOf: seenDayOf = null, historyTimeline, stance = null, promiseReplay = null } = extrasFor(store, records, eyes, { ...opts, pendingAway: pending, pendingLedger, backstoryPick, promised, guard, scene, protectAfter }, base);
     const name = camera ? CAMERA_NAME : speakerName || speaker;
     // 隔着消息、电话的人没"进门"：旧事那段开头那句换成人不在这儿（试玩 10/13：他发消息来，场记写他刚到场、进门之前的事没看见）
     const arrival = stance && !['present', 'arrived'].includes(stance.status)
@@ -814,9 +830,10 @@ function finishSlot(store, records, args, opts, { chat, messages, camera, eyes, 
     // 与回放标记共用成品位置：3 为禁行，4 为标题，5 为放行。
     const afterKinds = aftermath && [4, ...aftermath.indices.map(i => ownRecord(aftermath.selected[i - 1], speaker) ? 5 : 3)];
     const token = opts.recordReplay || afterKinds ? crypto.randomUUID() : null;
-    const mark = (line, kind) => line && token && (kind >= 3 || opts.recordReplay) ? line.replace(/^(· |)/gm, (_, bullet) => bullet + token + kind) : line;
+    const mark = (line, kind) => line && token && (kind >= 3 && kind <= 5 || opts.recordReplay) ? line.replace(/^(· |)/gm, (_, bullet) => bullet + token + kind) : line;
     const rowsOf = blocks => blocks.flatMap(p => afterKinds && p.aftermath ? p.lines.map((line, i) => mark(line, afterKinds[i]))
-        : p.scope?.description ? p.lines.map(line => mark(line, 0)) : p.lines);
+        : p.scope?.description ? p.lines.map(line => mark(line, 0))
+        : p === promiseReplay?.block ? p.lines.map(line => mark(line, 6)) : p.lines);
     const more = rowsOf(all.filter(p => kept.has(p)));
     const out = { ...base, contact: chosen?.candidate.kind === 'contact' && kept.has(chosen) ? contact : null, carry, room: fit, blocks: all.filter(p => kept.has(p)).map(({ tier, lines, place, scope }) => ({ tier, lines, place, scope: scope?.description ?? scope })), text: !more.length ? base.text : base.text ? `${base.text}\n${more.join('\n')}` : finish(base.material.name, more, token ? text => stripReplayMarks(text, token).length : undefined) };
     // 场次摘要（N-284）：问起哪天的、玩家这句正冲着的旧账落在哪场——那几场的经过整段给；另算长度，不和别的抢地方，不参与让位
@@ -898,6 +915,7 @@ function finishSlot(store, records, args, opts, { chat, messages, camera, eyes, 
     if (protectAfter) stripNul(out);
     if (opts.recordReplay) out.replay = {
         text: takeReplayMarks(out, token), now: out.parts?.now ? takeReplayMarks(out.parts, token) : null,
+        ...(promiseReplay && (!promiseReplay.block || kept.has(promiseReplay.block)) ? { promise: promiseReplay.basis } : {}),
         ...(protectAfter ? { clean: true } : {}),
     };
     if (pending) out.final = false;   // 推演还没回来：这一格先不钉住，左滑重来时能用上推好的
@@ -905,6 +923,14 @@ function finishSlot(store, records, args, opts, { chat, messages, camera, eyes, 
     for (const p of all) if (kept.has(p) && (p === chosen || p === chosenNear || p.candidate?.carry)) p.candidate?.commit?.();
     return out;
 });
+
+function slotPending(store, records, { chatKey, speaker, speakerName, anchor, present, recentUser }, messages = store.currentMessages(chatKey)) {
+    try {
+        const upto = anchor ? uptoAnchor(messages, anchor) : messages;
+        const knowsRefusal = slotKnows(store, { chatKey, speaker, name: speakerName, through: upto.at(-1)?.pos ?? -1 }) ?? (() => false);
+        return pendingFor(store, records, chatKey, { anchor: anchor ?? null, present: present ?? [], recentUser: recentUser ?? '', timeline: timelineFor(store, records, chatKey, upto), knowsRefusal });
+    } catch { return null; }
+}
 
 function recallHistory(parts, partsChecked, history) {
     return partsChecked > Object.keys(parts).indexOf('recall') ? history : text => text;
@@ -1411,6 +1437,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
     const lines = [], blocks = [];
     const add = (tier, arr, place = 'now', scope = 'person', candidate = null) => { if (arr?.length) { blocks.push({ tier, lines: arr, place, scope, ...(candidate ? { candidate } : {}) }); lines.push(...arr); } };
     let contact = null;
+    let promiseReplay = null;
     const table = economy?.table ?? null;
     // 上一条：最近一条不是用户这句的消息（先开口的人可能正在问价）。
     const last = [...recent].reverse().find(t => t && t !== recentUser) ?? '';
@@ -1822,7 +1849,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
         }
     }
     // 此刻的样子（用户 9/30）：聊天里写到过的穿着、位置、天气……只给在场的人（开口的人、玩家）；每轮都带，没写到就没有
-    add(0, stateBlock(store, { chatKey, name, present, userName, rosterNames, rel, dayOf: seenDayOf, today: seenToday, records, anchor, scene, keepNote: guard.keepNote }), 'now', Symbol('moment'));
+    add(0, stateBlock(store, { chatKey, speaker, name, present, userName, rosterNames, rel, dayOf: seenDayOf, today: seenToday, records, anchor, scene, keepNote: guard.keepNote, holdState: slot?.holdState }), 'now', Symbol('moment'));
     // 此刻能做的（场记章程第二节第 5 条、B3）：隔着电话／消息、刚到、就在这儿，各几样可以做的，由他挑——不写该做什么、不写对方会怎样。只给有卡的人，旁白不给
     if (!camera && stance && stance.status !== 'absent') {
         const same = (a, b) => sameName(a, b, rosterNames) || (!!rel && !!personOf(rel, a, rosterNames) && personOf(rel, a, rosterNames) === personOf(rel, b, rosterNames));
@@ -1847,11 +1874,17 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
         const liveGiven = givenHere(given, messages, lastPos, (a, b) => a === b || store.sameMessage?.(a, b), (pos, day) => store.basisLive?.(chatKey, pos, day) !== false);
         const NUDGE = new Set(['today', 'late', 'overdue']);
         const closedPromises = new Set((pendingLedger?.items ?? []).filter(x => x.kind === '约定' && ['办了', '改了', '黄了', '失效'].includes(x.status)).map(x => String(x.source?.id)).filter(Boolean));
-        const dueFilter = ({ p, stage }) => !closedPromises.has(String(p.r?.id ?? p.id)) && !(stage === 'lapse' && p.due?.soon) && !(lateral && NUDGE.has(stage) && (liveGiven[p.id] ?? []).length >= 2 && lastPos - (givenPos(liveGiven[p.id].at(-1)) ?? -Infinity) < 6);
+        const eligible = ({ p, stage }) => !closedPromises.has(String(p.r?.id ?? p.id)) && !(stage === 'lapse' && p.due?.soon) && !(lateral && NUDGE.has(stage) && (liveGiven[p.id] ?? []).length >= 2 && lastPos - (givenPos(liveGiven[p.id].at(-1)) ?? -Infinity) < 6);
+        const dueFilter = row => eligible(row) && !earlierTerms?.held.has(row.p.id);
         const due = promised.stages.filter(dueFilter);
         const plan = hold ? null : earlierTerms;
         const seenDue = promised.seenStages.filter(row => dueFilter(row) && !plan?.shown?.has(row.p.id));
-        add(0, promiseLines(seenDue, { name, userName: userName ?? '对方', seenToday, when: ago, same: promised.same, hold, earlierTerms: plan?.line }), 'now', 'person');
+        const promises = promiseLines(seenDue, { name, userName: userName ?? '对方', seenToday, when: ago, same: promised.same, hold, earlierTerms: plan?.line });
+        add(0, promises, 'now', 'person');
+        if (earlierTerms) promiseReplay = { block: promises.length ? blocks.at(-1) : null, basis: {
+            stages: promised.seenStages.filter(eligible).map(({ p, stage }) => [p.id, stage]),
+            held: [...earlierTerms.held], shown: [...(plan?.shown ?? [])], hold, seenToday,
+        } };
         if (planner?.record !== false) {
             let marked = false;
             for (const { p, stage } of due) if (NUDGE.has(stage) && partyOf(p, name, promised.same)) { (given[p.id] ??= []).push({ pos: lastPos, fp: messages.at(-1)?.fp, basisDay: today }); given[p.id] = given[p.id].slice(-8); marked = true; }
@@ -1864,7 +1897,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
                 if (stage === 'lapse' && at && records.addDerived && promiseProgress(p, { today, timeScale: ts }).day != null) records.addDerived({ storyId, fp: at.fp, type: '了结', ideaRef: p.id, outcome: LAPSED, holder: p.r.holder, holderName: p.r.holder_name,
                     audience: [...new Set([...p.doers, ...p.with])], known: [{ basis: { pos: at.pos, fp: at.fp, day: today } }], text: `说好的事${p.due?.soon ? '当时没办' : '到日子没办'}，也没人再提，就这么过去了：${String(p.r.text).slice(0, 120)}` });
                 // 记在哪条上提的（试玩 10/3：删回去重来以后，只记"提过了"不记在哪条，该重提的不提、该重新收尾的不收）
-                if (promised.once(p)(stage) && partyOf(p, name, promised.same)) { (told[p.id] ??= []).push({ tag: `${stage}@${at?.fp ?? ''}`, stage, fp: at?.fp ?? null, pos: at?.pos ?? null, basisDay: today }); told[p.id] = told[p.id].slice(-8); changed = true; }
+                if (!earlierTerms?.held.has(p.id) && promised.once(p)(stage) && partyOf(p, name, promised.same)) { (told[p.id] ??= []).push({ tag: `${stage}@${at?.fp ?? ''}`, stage, fp: at?.fp ?? null, pos: at?.pos ?? null, basisDay: today }); told[p.id] = told[p.id].slice(-8); changed = true; }
             }
             if (changed) store.setMeta?.(`promise_told:${chatKey}`, JSON.stringify(told));
         }
@@ -2068,7 +2101,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
             }
         } catch {}
     }
-    return { lines, blocks, contact, carry, linger, dayOf: seenDayOf, historyTimeline, stance };
+    return { lines, blocks, contact, carry, linger, dayOf: seenDayOf, historyTimeline, stance, promiseReplay };
 }
 
 // 折一次（D-174 第 1 步乙）：没人开口也该发生的事——离开记一笔、按玩家说的重推、口袋进口袋和沉底、叫规划者和几种检查、
@@ -2892,10 +2925,25 @@ export function uptoAnchor(messages, anchor) {
     return messages;
 }
 
+const CLOTHES_CHANGE = /^(?:我(?:已经|刚刚|刚)?|[ \t]*(?:随手|顺手|直接|又|再|已经|刚刚|刚))?(?:把[^，。！？]{1,24})?(?:换上|换成|换下|脱下|脱掉)[^，。！？]{0,24}(?:衣|裤|裙|鞋|靴|袜|外套|背心|夹克|制服|衬衫|帽子)/u;
+
+function changedClothes(text) {
+    return String(text).split(/(?<=[。！？!?])|\n/u).some(sentence => {
+        if (/[？?]|想|打算|要是|如果|等会|明天|准备|没有|没换|没脱|不要|别/u.test(sentence)) return false;
+        let own = false;
+        return sentence.split(/[，；,;]/u).some(part => {
+            const clause = part.trim().replace(/^[（(“「]+/u, '');
+            if (/^我(?:的|们)/u.test(clause) || /^[你他她]/u.test(clause)) own = false;
+            else if (clause.startsWith('我')) own = true;
+            return own && CLOTHES_CHANGE.test(clause);
+        });
+    });
+}
+
 // keepNote：她的身体那一笔给不给（bodyGuardFor）
-export function stateBlock(store, { chatKey, name, present = [], userName = null, rosterNames = null, rel = undefined, dayOf = null, today = null, records = null, anchor = null, scene = null, keepNote = null }) {
+export function stateBlock(store, { chatKey, speaker = null, name, present = [], userName = null, rosterNames = null, rel = undefined, dayOf = null, today = null, records = null, anchor = null, scene = null, keepNote = null, holdState = true }) {
     if (!store.stateNotesOf) return [];
-    const storyId = store.requireChat(chatKey).story_id; const SK = setupKeyFor(store, chatKey);
+    const chat = store.requireChat(chatKey); const SK = setupKeyFor(store, chatKey);
     const names = rosterNames ?? (store.getCast?.(SK) ?? []).map(e => e.name);
     const table = rel !== undefined ? rel : (r => (r ? normalizeRelations(r) : null))(store.relationsOf?.(SK));
     let day = dayOf, now = today, user = userName;
@@ -2927,7 +2975,24 @@ export function stateBlock(store, { chatKey, name, present = [], userName = null
         remote = (scene?.people ?? b.people ?? []).filter(p => p.status === 'remote' && (!scene?.person || p.name !== name || sameIdentity(p, scene.person))).map(p => ({ name: p.name, way: p.way ?? '' }));
         if (scene && name !== user && !['present', 'arrived'].includes(scene.stance.status) && !remote.some(p => p.name === name)) remote.push({ name, way: '' });
     } catch {}
-    return stateLines(foldState(notes, same, { lastPos }), { people: [name, ...present, user].filter(Boolean), same, dayOf: day, today: now, clock, moved, remote, name });
+    let board = foldState(notes, same, { lastPos });
+    if (speaker && holdState && board.some(n => n.aspect === '穿着')) {
+        const { near, roster, player } = workSources(store, chat, { chatKey, speaker, anchor }, 4);
+        const changes = near.filter(m => changedClothes(m.text));
+        if (changes.length) {
+            const { seen } = stateRead(store, progressKeyOfChat(store, chat));
+            const skipped = new Set(records?.skipped?.(chat.story_id) ?? []);
+            const unread = changes.filter(m => !seen.has(m.fp) && !skipped.has(m.fp));
+            const sameFloorVersion = store.historyOf(chatKey).sameSource;
+            board = board.filter(n => {
+                if (n.aspect !== '穿着') return true;
+                const owner = resolveIdentity(roster, n.who).person;
+                return !owner || !unread.some(m => m.pos >= n.pos && !sameFloorVersion(m, n)
+                    && (m.is_user ? sameIdentity(owner, player, roster) : messageIsPerson(m, owner, roster)));
+            });
+        }
+    }
+    return stateLines(board, { people: [name, ...present, user].filter(Boolean), same, dayOf: day, today: now, clock, moved, remote, name });
 }
 
 // 那一句提醒：去复读第三版（fresh.ways）点出的他最近几条一再用的路数；形状（pace.shape，收口计划 ③）：他最近两条一个模子；
@@ -2996,37 +3061,75 @@ function swapState(text, lines) {
     }
     return lines.length ? [...kept.filter((l, i) => l || i < kept.length - 1), ...lines].join('\n') : kept.join('\n');
 }
-const stripReplayMarks = (text, token) => text.replace(new RegExp(token + '[0-5]', 'g'), '');
+const stripReplayMarks = (text, token) => text.replace(new RegExp(token + '[0-6]', 'g'), '');
 function takeReplayMarks(target, token, key = Object.hasOwn(target, 'text') ? 'text' : 'now') {
     const rows = target[key].split('\n');
     const has = kind => row => row.includes(token + kind);
     const span = (kind, fallback, start = rows.findIndex(has(kind))) => start < 0 ? [fallback, fallback] : [start, rows.findLastIndex(has(kind)) + 1];
     target[key] = stripReplayMarks(target[key], token);
-    return { state: span(0, 0), vary: span(1, span(2, rows.length)[0]) };
+    const promise = span(6, -1);
+    return { state: span(0, 0), vary: span(1, span(2, rows.length)[0]), ...(promise[0] >= 0 ? { promise } : {}) };
 }
 const validReplayRanges = (text, ranges) => typeof text === 'string' && [ranges?.state, ranges?.vary].every(r => Array.isArray(r) && r.length === 2
     && r.every(i => Number.isSafeInteger(i) && i >= 0 && i <= text.split('\n').length) && r[0] <= r[1]) && ranges.state[1] <= ranges.vary[0];
-function swapRecorded(text, { state: [start, end], vary: [at, after] }, lines, vary) {
+function swapRecorded(text, ranges, lines, vary, promises) {
+    let { state: [start, end], vary: [at, after] } = ranges;
+    if (promises) {
+        const [from, to] = ranges.promise ?? [at, at];
+        text = text.split('\n').toSpliced(from, to - from, ...promises).join('\n');
+        const shift = promises.length - (to - from);
+        if (start >= to) { start += shift; end += shift; }
+        if (at >= to) { at += shift; after += shift; }
+    }
     const rows = text.split('\n').toSpliced(start, end - start);
     if (lines.length && rows.at(-1) === '') rows.pop();
     rows.push(...lines);
     const index = at === after && lines.length ? rows.length : at - (end - start);
     return rows.toSpliced(index, after - at, ...(vary ? [vary] : [])).join('\n');
 }
-function refreshPinned(store, records, { chatKey, speaker, speakerName, present, anchor = null }, text, parts, { fresh = null, pace = null, replay = null } = {}) {
+function refreshPromiseRead(store, records, args, guard, basis) {
+    if (!basis || !records) return null;
+    const pending = slotPending(store, records, args);
+    const promised = promisesFor(store, records, args);
+    if (!pending || !promised) return null;
+    const current = earlierTermsFor(store, records, args, guard, pending, promised);
+    const plan = basis.hold ? null : current;
+    const held = current?.held ?? new Set();
+    const shown = plan?.shown ?? new Set();
+    const sameIds = (saved, live) => saved.length === live.size && saved.every(id => live.has(id));
+    if (sameIds(basis.held, held) && sameIds(basis.shown, shown)) return null;
+    const byId = new Map(promised.allStages.map(({ p }) => [p.id, p]));
+    const closed = new Set(pending.items.filter(x => x.kind === '约定' && ['办了', '改了', '黄了', '失效'].includes(x.status)).map(x => x.source?.id));
+    const stages = basis.stages.flatMap(([id, stage]) => {
+        const p = byId.get(id);
+        return p && !closed.has(id) && !held.has(id) && !shown.has(id) ? [{ p, stage }] : [];
+    });
+    const { chatKey, speaker, speakerName } = args;
+    const userName = store.currentMessages(chatKey).findLast(m => m.is_user)?.name ?? '对方';
+    const timeStart = store.setupOf?.(setupKeyFor(store, chatKey))?.data?.时间 ?? null;
+    const when = d => timeTag(basis.seenToday - d, { start: timeStart, today: basis.seenToday, timeScale: scaleFor(store, chatKey) });
+    return promiseLines(stages, { name: speakerName || speaker, userName, seenToday: basis.seenToday, when,
+        same: promised.same, hold: basis.hold, earlierTerms: plan?.line }).map(soften);
+}
+
+function refreshPinned(store, records, { chatKey, speaker, speakerName, present, recent, recentUser, anchor = null }, text, parts, { fresh = null, pace = null, replay = null, holdState = true } = {}) {
     const name = speakerName || speaker;
     const messages = uptoAnchor(store.currentMessages(chatKey), anchor);
     const userName = [...messages].reverse().find(m => m.is_user)?.name ?? (speaker === CAMERA ? present?.[0] : null);
     const eyes = speaker === CAMERA ? userName ?? '玩家' : name;
-    let lines = [], vary = null;
-    try { lines = stateBlock(store, { chatKey, name: eyes, userName, present, records, anchor, scene: slotScene(store, records, { chatKey, speaker, speakerName: eyes, present, anchor, timeline: {} }), keepNote: bodyGuardFor(store, records, chatKey, { anchor, knower: speaker === CAMERA ? userName : name, userName, speaker, camera: speaker === CAMERA }).keepNote }); } catch { return { text, parts }; }
+    let lines = [], vary = null, promises = null;
+    try {
+        const guard = bodyGuardFor(store, records, chatKey, { anchor, knower: speaker === CAMERA ? userName : name, userName, speaker, camera: speaker === CAMERA });
+        lines = stateBlock(store, { chatKey, speaker, name: eyes, userName, present, records, anchor, scene: slotScene(store, records, { chatKey, speaker, speakerName: eyes, present, anchor, timeline: {} }), keepNote: guard.keepNote, holdState });
+        if (replay?.promise) promises = refreshPromiseRead(store, records, { chatKey, speaker, speakerName, anchor, present, ...turnInput(store, chatKey, speaker, anchor, recentUser, recent) }, guard, replay.promise);
+    } catch { return { text, parts }; }
     try {
         vary = varyFor(store, { chatKey, speaker, name, userName, messages, fresh, pace });
     } catch {}
     const hasOld = replay || String(text ?? '').split('\n').some(l => STATE_HEAD.test(l) || VARY.test(l));
     if (!lines.length && !vary && !hasOld) return { text, parts };
-    const swap = (t, ranges) => ranges ? swapRecorded(t, ranges, lines, vary) : swapVary(swapState(t, lines), vary);
-    const nextParts = parts ? { ...parts, now: parts.now ? swap(parts.now, replay?.now) : lines.length || vary ? soften([HEADS.now(name), ...lines, ...(vary ? [vary] : [])].join('\n')) : '' } : parts;
+    const swap = (t, ranges) => ranges ? swapRecorded(t, ranges, lines, vary, promises) : swapVary(swapState(t, lines), vary);
+    const nextParts = parts ? { ...parts, now: parts.now ? swap(parts.now, replay?.now) : lines.length || vary || promises?.length ? soften([HEADS.now(name), ...(promises ?? []), ...lines, ...(vary ? [vary] : [])].join('\n')) : '' } : parts;
     const out = { text: swap(text, replay?.text), parts: nextParts };
     if (replay?.clean === true) stripNul(out);
     return out;
@@ -3266,13 +3369,29 @@ const earlierTerm = (text, name, pos) => `${text}（${name}，第 ${pos} 楼）`
 const TERM_TYPES = new Set(['协议', '说', '想法']);
 const TERM_LINKS = new Set(['回答', '接下', '改掉']);
 const OPEN_TERMS = new Set(['排着', '到了', '过了时候', '办了']);
-const HANDOFF = /交货|交付|送交|送达|交给|验货|签收|结单/;
-const HANDED_OVER = /(?:已|已经)(?:交货(?!点)|交付|送交|送达|验货|签收|结单)|交了货|交到.{1,16}手[里中]|送到了|验货通过|签收了|结单了|结清了/;
-const EXPECTED_HANDOFF = /尚未|还没|没有|未能|准备|打算|等到|如果|只要|预计|答应|就能|[?？]/;
-// 只认逐字相同的完整编号或带编号的物件词。人名、地点、泛称和局部重合都不能作证。
-const termObjects = r => (r.keys ?? []).filter(key => /^(?:[A-Z]{0,4}\d{3,}[A-Z0-9-]*\p{Script=Han}*|[一二三四五六七八九十百\d]+号\p{Script=Han}{2,})$/u.test(key));
 
-function earlierTermsFor(store, records, { chatKey, speaker, speakerName, through, recent, recentUser }, guard, pending, promised) {
+const TERM_CHANGE = /^(?:这(?:一)?(?:条|项|个条件)[，,]?)?(?:改为|改成|改用|改走|改由|取消|作废|收回)(?!吗|么)/u;
+const TERM_DOUBT = /[？?]|(?:要不要|能不能|可不可以|不如|如果|假如|也许|考虑|打算|提议|不要取消|先别|并未|没有)/u;
+
+function explicitTermChange(text, old) {
+    const conditions = bareText(old.raw_text).split(/[。！？!?\n]/u).map(s => s.trim())
+        .filter(s => s.length >= 6 && /\p{Script=Han}/u.test(s));
+    return text.split(/(?<=[。；！？!?])|\n/u).some(sentence => !TERM_DOUBT.test(sentence) && conditions.some(condition => {
+        const quoted = sentence.indexOf(condition);
+        if (quoted < 0) return false;
+        const before = sentence.slice(0, quoted).trimEnd();
+        const after = sentence.slice(quoted + condition.length).replace(/^[”」’，,\s]+/u, '');
+        return /(?:^|[，,：:\s]|决定)(?:不再|取消|作废|收回)[“「\s]*$/u.test(before)
+            || /(?:^|[“「，,：:\s])$/u.test(before) && TERM_CHANGE.test(after);
+    }));
+}
+
+function changingTerm(r, message, { parties, player, roster }) {
+    if (!parties.some(person => message.is_user ? sameIdentity(person, player, roster) : messageIsPerson(message, person, roster))) return false;
+    return explicitTermChange(message.text, r);
+}
+
+function earlierTermsFor(store, records, { chatKey, speaker, speakerName, anchor, through, recent, recentUser }, guard, pending, promised) {
     if (!promised || through < 0) return null;
     const name = speakerName || speaker;
     const seeds = pending.items.filter(x => x.kind === '约定' && OPEN_TERMS.has(x.status)
@@ -3292,6 +3411,12 @@ function earlierTermsFor(store, records, { chatKey, speaker, speakerName, throug
         if (r.type === '了结' && r.outcome === '改了') replace(r.idea_ref);
         for (const link of r.record_links ?? []) if (link.kind === '改掉') replace(link.to);
     }
+    const chat = store.requireChat(chatKey);
+    const { near: sources, roster, player } = workSources(store, chat, { chatKey, speaker, anchor }, 3);
+    const unfinished = records.isDone ? sources.filter(m => !records.isDone(chat.story_id, m.fp)) : [];
+    const reader = resolveIdentity(roster, memberReaderKind(speaker) === 'card' ? { avatar: speaker } : { name }).person;
+    const held = new Set();
+    let plan = null;
     const tl = timelineFor(store, records, chatKey, messages);
     const parts = new Map(tl.rows.map(r => [r.pos, r.part]));
     const parse = { dayOf: tl.dayOf, partAt: pos => parts.get(pos), weekdayOf: day => weekdayIndex(tl.start, day), timeScale: tl.scale };
@@ -3321,10 +3446,11 @@ function earlierTermsFor(store, records, { chatKey, speaker, speakerName, throug
         if (!seed || replaced.has(seed.id)) continue;
         const p = promiseOf(seed, parse);
         if (!p || p.kind === '畅想' || promiseProgress(p, time).stage === 'report') continue;
+        const parties = [...p.doers, ...p.with].map(who => resolveIdentity(roster, who).person).filter(Boolean);
+        const canHold = parties.some(person => sameIdentity(person, reader, roster));
         const ids = new Set([seed.id]);
         for (const r of readable) if (TERM_TYPES.has(r.type) && sharesObject(seed, r)) ids.add(r.id);
         for (const id of ids) for (const other of relations.get(id) ?? []) ids.add(other);
-        if (ids.size === 1) continue;
         if (ended.some(r => {
             const target = byReadableId.get(r.idea_ref);
             return r.pos > seed.pos && target && (target === seed
@@ -3335,6 +3461,11 @@ function earlierTermsFor(store, records, { chatKey, speaker, speakerName, throug
         for (const r of readable) {
             if (!ids.has(r.id) || near.has(r.pos) || replaced.has(r.id) || !r.holder_name || !TERM_TYPES.has(r.type)) continue;
             if (r.type === '想法' && !r.promise || r.type === '协议' && !['说定', '在办'].includes(r.faction?.stage)) continue;
+            if (canHold && unfinished.some(m => m.pos > r.pos && changingTerm(r, m, { parties, player, roster }))) {
+                held.add(r.id);
+                continue;
+            }
+            if (ids.size === 1 || plan) continue;
             const phrase = earlierTerm(bareText(r.raw_text).replace(/[。．.]+$/, ''), r.holder_name, r.pos);
             const size = phrase.length + (phrases.length ? EARLIER_TERMS_SEPARATOR.length : 0);
             if (length + size > EARLIER_TERMS_CHARS) continue;
@@ -3342,9 +3473,9 @@ function earlierTermsFor(store, records, { chatKey, speaker, speakerName, throug
             shown.add(r.id);
             length += size;
         }
-        if (phrases.length) return { line: EARLIER_TERMS_HEADING + phrases.join(EARLIER_TERMS_SEPARATOR), shown };
+        if (phrases.length && !plan) plan = { line: EARLIER_TERMS_HEADING + phrases.join(EARLIER_TERMS_SEPARATOR), shown };
     }
-    return null;
+    return plan || held.size ? { ...plan, held } : null;
 }
 
 // 开口的人这一轮的约定（composeSlot 先算一次）：shownIds＝"今天说好的"那一块会给他的，"惦记着"里就不重复。
@@ -4629,7 +4760,7 @@ export async function buildSlot(store, { chatKey, speaker, speakerName, anchor, 
         const rebuild = speaker !== CAMERA && !chat.test_slot
             && (!validReplayRanges(pinned, replay?.text) || (parts?.now && !validReplayRanges(parts.now, replay?.now)))
             && store.cachedDeclarations && declaredCard(declarationGroupsOf(store, setupKeyOfChat(store, chat)), speaker);
-        const again = rebuild ? null : chat.test_slot ? { text: pinned, parts } : refreshPinned(store, records, { chatKey, speaker, speakerName, present, anchor }, pinned, parts, { fresh, pace, replay });
+        const again = rebuild ? null : chat.test_slot ? { text: pinned, parts } : refreshPinned(store, records, { chatKey, speaker, speakerName, present, anchor, recent, recentUser }, pinned, parts, { fresh, pace, replay, holdState: slot?.holdState });
         if (again && versionNow() === version && access.valid()) return { ...shape(again.text, again.parts), pinned: true, ...(callGap && { callGap }) };
         if (again) return retry();
     }
