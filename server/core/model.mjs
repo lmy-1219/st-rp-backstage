@@ -1,4 +1,5 @@
-import { measure } from './request-timing.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { abortable, measure } from './request-timing.mjs';
 // 调模型：OpenAI 兼容的 /chat/completions；按 Anthropic 写法开了思考档的走 Anthropic 原生的 /messages（见 noNative 那段）。钥匙只在请求头里用，不写日志。
 // temperature 只在配置里给了数字时才发（新一代模型不接受采样参数）；extraBody 原样并进请求体（比如思考档位）。
 // 一律流式读（实测中转对不流式的长回答会卡住：几千字的回答五分钟都等不回来）。只要一直有数据进来就不算超时，
@@ -29,11 +30,16 @@ export const usesNativeMessages = (baseUrl, extraBody) => !!extraBody?.output_co
 const errorCodes = new Set(['UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT','UND_ERR_CONNECT_TIMEOUT','UND_ERR_SOCKET','UND_ERR_ABORTED','ECONNRESET','ECONNREFUSED','ETIMEDOUT','ENOTFOUND','EAI_AGAIN','EPIPE','ABORT_ERR','ERR_STREAM_PREMATURE_CLOSE']);
 const finishReasons = new Set(['stop','length','max_tokens','end_turn','stop_sequence','tool_calls','function_call','content_filter','refusal','pause_turn','model_context_window_exceeded']);
 const causeCode = error => { for (let n = 0; error && n < 8; n++, error = error.cause) if (errorCodes.has(error.code)) return error.code; return null; };
-async function readBody(response, observe) {
+async function readBody(response, observe, signal) {
     const reader = response.body?.getReader(), decoder = new TextDecoder();
     if (!reader) return '';
     let text = '';
-    for (;;) { const { value, done } = await reader.read(); if (done) break; observe({ bytes: value.byteLength }); text += decoder.decode(value, { stream: true }); }
+    try {
+        for (;;) { const { value, done } = await abortable(signal, () => reader.read()); if (done) break; observe({ bytes: value.byteLength }); text += decoder.decode(value, { stream: true }); }
+    } catch (error) {
+        if (signal?.aborted) reader.cancel().catch(() => {});
+        throw error;
+    }
     return text + decoder.decode();
 }
 
@@ -68,16 +74,18 @@ export function createModelClient({ baseUrl, apiKey, model, temperature = null, 
     const firstMax = thinks ? Math.max(maxOutputTokens, 8000) : maxOutputTokens;
     const firstIdle = thinks ? Math.max(idleMs, THINK_IDLE_MS) : idleMs;
     const total = Math.max(Number(timeoutMs) || 0, TOTAL_MS);
-    async function once(max, prompt, observe) {
+    async function once(max, prompt, observe, signal) {
         const native = stream && usesNativeMessages(baseUrl, extraBody);
         const { url, init } = modelRequest({ baseUrl, apiKey, model, max, native, stream, temperature, extraBody, heartbeat }, prompt);
         // 响应头 idleMs 还不来（实测中转偶尔整个挂住，底层要干等五分钟才报 fetch failed），就当这次没连上，再连一次。
         const send = async () => {
+            signal?.throwIfAborted();
             observe({ stage: '发出', outputChars: 0, finishReason: null, send: true });
             const gave = new AbortController();
             const first = setTimeout(() => gave.abort(new Error('model_no_response')), idleMs);
             try {
-                const response = await fetch(url, { ...init, signal: AbortSignal.any([AbortSignal.timeout(total), gave.signal]) });
+                const fetchSignal = AbortSignal.any([AbortSignal.timeout(total), gave.signal, ...(signal ? [signal] : [])]);
+                const response = await abortable(signal, () => fetch(url, { ...init, signal: fetchSignal }));
                 observe({ headers: true, httpStatus: response.status });
                 return response;
             } catch (error) {
@@ -90,17 +98,24 @@ export function createModelClient({ baseUrl, apiKey, model, temperature = null, 
         let response;
         try { response = await send(); } catch (error) { if (!/model_no_response|fetch failed|ECONN|socket/i.test(String(error?.message))) throw error; response = await send(); }
         // 中转偶尔回"暂时不可用"（503 之类，实测隔几秒就好）：等 3 秒再要一次
-        if ([502, 503, 504, 529].includes(response.status)) { await readBody(response, observe).catch(error => observe({ requestEnd: 'error', errorCode: causeCode(error) })); observe({ requestEnd: 'retry' }); await new Promise(r => setTimeout(r, RETRY_WAIT_MS.value)); response = await send(); }
+        if ([502, 503, 504, 529].includes(response.status)) {
+            await readBody(response, observe, signal).catch(error => observe({ requestEnd: 'error', errorCode: causeCode(error) }));
+            signal?.throwIfAborted();
+            observe({ requestEnd: 'retry' });
+            if (signal) await delay(RETRY_WAIT_MS.value, undefined, { signal });
+            else await new Promise(r => setTimeout(r, RETRY_WAIT_MS.value));
+            response = await send();
+        }
         if (native) {
-            if ([404, 405].includes(response.status)) { noNative.add(baseUrl); return once(max, prompt, observe); }   // 中转没有原生接口：退回兼容接口
-            if (!response.ok) throw new Error(`model_http_${response.status}: ${(await readBody(response, observe)).slice(0, 300)}`);
-            return readNative(response, idleMs, firstIdle, observe);
+            if ([404, 405].includes(response.status)) { noNative.add(baseUrl); return once(max, prompt, observe, signal); }   // 中转没有原生接口：退回兼容接口
+            if (!response.ok) throw new Error(`model_http_${response.status}: ${(await readBody(response, observe, signal)).slice(0, 300)}`);
+            return readNative(response, idleMs, firstIdle, observe, signal);
         }
         // 要了流式、对方却回了一整块 JSON（有的中转不认 stream）：照整块读
-        if (stream && response.ok && !/json/i.test(response.headers?.get?.('content-type') ?? '')) return readStream(response, idleMs, firstIdle, observe);
+        if (stream && response.ok && !/json/i.test(response.headers?.get?.('content-type') ?? '')) return readStream(response, idleMs, firstIdle, observe, signal);
         observe({ stage: '流式中' });
         // 整块 JSON 也按收到的字节记时；不保留原始块或思考内容。
-        const text = await readBody(response, observe);
+        const text = await readBody(response, observe, signal);
         if (!response.ok) throw new Error(`model_http_${response.status}: ${text.slice(0, 300)}`);
         let data;
         try { data = JSON.parse(text); } catch { throw new Error('model_bad_json'); }
@@ -118,7 +133,7 @@ export function createModelClient({ baseUrl, apiKey, model, temperature = null, 
 
     return {
         model,
-        async complete(prompt, { onMeta = null } = {}) {
+        async complete(prompt, { onMeta = null, signal = null } = {}) {
             let max = firstMax, recut = 0;
             let sends = 0;
             const telemetry = { stage: '发出', outputChars: 0, finishReason: null, internalRetries: 0 };
@@ -154,13 +169,18 @@ export function createModelClient({ baseUrl, apiKey, model, temperature = null, 
             const add = u => { for (const k of ['input', 'output']) if (Number.isFinite(u?.[k])) used[k] = (used[k] ?? 0) + u[k]; };
             for (;;) {
                 let r;
-                try { r = await measure('modelWait', () => once(max, prompt, observe)); }
+                try {
+                    signal?.throwIfAborted();
+                    r = await measure('modelWait', () => once(max, prompt, observe, signal));
+                    signal?.throwIfAborted();
+                }
                 catch (error) {
                     observe({ requestEnd: 'error', errorCode: causeCode(error) });
                     add(error.usage);
-                    if (/model_stream_cut/.test(error.message) && recut++ < 1) continue;
+                    if (!signal?.aborted && /model_stream_cut/.test(error.message) && recut++ < 1) continue;
                     if (/model_stream_cut/.test(error.message)) giveUp(error.message);
-                    throw Object.assign(error, { usage: used, ...observed() });
+                    const failure = signal?.aborted ? new Error(signal.reason?.message ?? '模型等待已取消', { cause: signal.reason }) : error;
+                    throw Object.assign(failure, { usage: used, ...observed() });
                 }
                 observe({ requestEnd: 'complete' });
                 add(r.usage);
@@ -187,7 +207,7 @@ export function createModelClient({ baseUrl, apiKey, model, temperature = null, 
 
 // 读 SSE：一行一个 "data: {...}"，把 delta 里的字接起来；最后一块带用量（stream_options.include_usage）。
 // 没有结束原因、也没有 [DONE] 就断了的，是半路被掐（中转掐长连接之类），不当写完了。
-async function readStream(response, idleMs, firstIdle = idleMs, observe = () => {}) {
+async function readStream(response, idleMs, firstIdle = idleMs, observe = () => {}, signal = null) {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '', text = '', finishReason = null, servedModel = null, usage = null, saw = false, ended = false;
@@ -195,7 +215,7 @@ async function readStream(response, idleMs, firstIdle = idleMs, observe = () => 
     const next = () => {
         let timer;
         const idle = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('model_stream_idle_timeout')), text ? idleMs : firstIdle); });
-        return Promise.race([reader.read(), idle]).finally(() => clearTimeout(timer));
+        return Promise.race([abortable(signal, () => reader.read()), idle]).finally(() => clearTimeout(timer));
     };
     const take = line => {
         if (!line.startsWith('data:')) return;
@@ -238,7 +258,7 @@ async function readStream(response, idleMs, firstIdle = idleMs, observe = () => 
 
 // 读 Anthropic 原生的流：只接正文（text_delta）；思考摘要（thinking_delta）只当心跳，丢掉。
 // 结束原因在 message_delta 里（max_tokens＝写到上限，refusal＝被安全分类拒了），message_stop 是结束标记。
-async function readNative(response, idleMs, firstIdle = idleMs, observe = () => {}) {
+async function readNative(response, idleMs, firstIdle = idleMs, observe = () => {}, signal = null) {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '', text = '', finishReason = null, servedModel = null, input = null, output = null, ended = false, failed = null;
@@ -246,7 +266,7 @@ async function readNative(response, idleMs, firstIdle = idleMs, observe = () => 
     const next = () => {
         let timer;
         const idle = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('model_stream_idle_timeout')), text ? idleMs : firstIdle); });
-        return Promise.race([reader.read(), idle]).finally(() => clearTimeout(timer));
+        return Promise.race([abortable(signal, () => reader.read()), idle]).finally(() => clearTimeout(timer));
     };
     const take = line => {
         if (!line.startsWith('data:')) return;

@@ -171,6 +171,8 @@ export function buildSequence(chat, fallbackAvatar = null, generating = null, ro
         const { w, swipes, pending: revisionPending } = sequenceRevision(message, speaker, f, generating, chat[end - 1]);
         if (revisionPending) pending = true;
         const k = message.extra?.rp_day;   // 用户点的剧情日期：day＝从这条起算新的一天｜same＝这里没有跨天｜d:N＝这条是第 N 天
+        const draft = !message.is_user && !message.is_system ? message.extra?.rp_status?.[w] : null;
+        const status = sameText(draft?.fp, f) && statusMark(draft.raw, { legacy: true });
         let b = message.extra?.rp_board;
         const ignored = ignoredMarks?.get(seq.length);
         if (b?.people && (ignored || Object.values(b.people).some(value => value?.rpeDecision))) {
@@ -191,6 +193,7 @@ export function buildSequence(chat, fallbackAvatar = null, generating = null, ro
         seq.push({
             f, h: !!message.is_system, d: message.send_date == null ? null : String(message.send_date), w,
             ...(swipes ? { swipes } : {}), ...(validDayMark(k) ? { k } : {}),
+            ...(status ? { status: { ...status, fp: draft.fp } } : {}),
             ...(b && typeof b === 'object' ? { b: JSON.stringify(b).slice(0, 4000) } : {}), v, ...(i ? { i } : {}),
         });
         // l：生成这条时酒馆真触发的世界书（扩展记在 extra.rp_lore 上）
@@ -279,16 +282,25 @@ export function olderReplies(chat, keep = 8) {
 // 用户 10/5（照 ST 文档：影响角色怎么做的写在角色定义之后，单纯的背景写在之前；记忆插在聊天记录之前）：
 // 背景（world）跟在主提示词后面；想起的（recall）不再插进聊天里——后台没明说深度（depths.recall 是负数或没给）就放在聊天记录之前。
 // 预设里没有条目时，ST 只能把"不插进聊天"的放在主提示词后面；要挪到角色定义之后、聊天记录之前，得把这几块加进预设。
-export const SLOT_MACROS = ['rule', 'world', 'base', 'mid', 'recall', 'now'];
-export function planPlacement({ rule = '', text = '', parts = null, covered = new Set(), places = {}, depths = {} }) {
+export const SLOT_MACROS = ['rule', 'world', 'base', 'mid', 'recall', 'now', 'status'];
+export function presetSlots(content) {
+    return [...String(content ?? '').matchAll(/\{\{rpe_(rule|world|base|mid|recall|now|status)\}\}/gi)].map(match => match[1].toLowerCase());
+}
+
+export function planPlacement({ rule = '', text = '', parts = null, status = '', covered = new Set(), places = {}, depths = {} }) {
     const live = Object.fromEntries(SLOT_MACROS.map(k => [k, '']));
     const puts = [];
     const depth = (k, def) => (Number.isInteger(places[k]) && places[k] >= 0 ? places[k] : Number.isInteger(depths[k]) && depths[k] >= 0 ? depths[k] : def);
+    const placeStatus = () => {
+        if (covered.has('status')) live.status = status;
+        else if (status) puts.push(['status', status, 1, depth('status', 0)]);
+        return { live, puts };
+    };
     if (covered.has('rule')) live.rule = rule;
     if (!parts) {
         if (!covered.has('rule') && rule) puts.push(['rule', rule, 0, 0]);
         if (covered.has('now')) live.now = text; else if (text) puts.push(['slot', text, 1, depth('now', 0)]);
-        return { live, puts };
+        return placeStatus();
     }
     if (covered.has('world')) live.world = parts.world ?? ''; else if (parts.world) puts.push(['world', parts.world, 0, 0]);
     if (covered.has('base')) live.base = parts.base ?? '';
@@ -301,7 +313,58 @@ export function planPlacement({ rule = '', text = '', parts = null, covered = ne
         if (covered.has(k)) live[k] = parts[k] ?? '';
         else if (parts[k]) puts.push([key, parts[k], 1, depth(k, def)]);
     }
-    return { live, puts };
+    return placeStatus();
+}
+
+const STATUS_PROMPT = `<status_board>
+[状态板] 正文写完以后，最后单独起一行写状态板，格式照下面这行，一个字都不改：
+【状态｜时段｜地点｜过夜：无/是｜跳过：无/具体多久】
+- 时段：早上、上午、中午、下午、傍晚、晚上、深夜，选一个。后半夜、天还没亮也写深夜。
+- 地点：{{user}} 此刻在哪，或者正往哪去；隔着电话、消息的人在哪不写。
+- 过夜：这一条里有人睡过了一夜、天亮了写「是」；午睡、打盹、睡下还没醒都写「无」。
+- 跳过：这一条和上一条之间跳过了一段时间，就写多久（「3 天」「2 年」）；正文里只说「若干年后」就写「若干年」；没跳写「无」。
+- 拿不准的那一栏写「不明」。这一行只给后台看，不算正文，不计字数。
+</status_board>`;
+export const statusPrompt = ({ active, user }) => active ? STATUS_PROMPT.replace('{{user}}', () => user || '玩家') : '';
+
+const STATUS_UNIT = '(?:天|日|年|载|个?月|旬|个?星期|个?礼拜|周|个?小时|个?钟头)';
+export const vagueStatusSkip = new RegExp(`^(?:若干|数|几)\\s*${STATUS_UNIT}$`);
+export const numericStatusSkip = new RegExp(`^((?=[0-9０-９]*[1-9１-９])[0-9０-９]{1,6}|[一二两三四五六七八九十百千万][零〇一二两三四五六七八九十百千万]{0,7})\\s*(${STATUS_UNIT})$`);
+const STATUS_LINE = /^【状态｜(早上|上午|中午|下午|傍晚|晚上|深夜|凌晨|不明)｜([^｜【】\r\n]{1,160})｜过夜：(无|是|不明)｜跳过：([^｜【】\r\n]{1,24})】$/;
+export function statusMark(line, { legacy = false } = {}) {
+    if (typeof line !== 'string' || line.length > 220 || /[\r\n\u2028\u2029]/.test(line)) return null;
+    // 已经剥离过的旧状态行保留地点、时段和跳时，睡下或醒来无法证明过了一夜。
+    if (legacy) line = line.replace(/｜睡醒：(无|睡下|醒来|不明)｜跳过：/, (_, sleep) => `｜过夜：${sleep === '无' ? '无' : '不明'}｜跳过：`);
+    const match = STATUS_LINE.exec(line);
+    if (!match) return null;
+    const [, part, place, overnight, skip] = match;
+    if (!place.trim() || !(['无', '不明'].includes(skip) || vagueStatusSkip.test(skip) || numericStatusSkip.test(skip))) return null;
+    return { part, place: place.trim(), overnight, skip, raw: line };
+}
+
+export function captureStatusBoard(message, speaker, event = 'read', active = true) {
+    if (!message || message.is_user || message.is_system || (!active && event !== 'edit')) return false;
+    const swipe = message.swipe_id ?? 0, text = String(message.mes ?? '').trimEnd();
+    const lineStart = text.lastIndexOf('\n') + 1;
+    const mark = active ? statusMark(text.slice(lineStart).trim()) : null;
+    const old = message.extra?.rp_status?.[swipe];
+    const swipeInfo = message.swipe_info?.[swipe];
+    if (mark) {
+        message.mes = text.slice(0, lineStart).trimEnd();
+        if (Array.isArray(message.swipes)) message.swipes[swipe] = message.mes;
+    }
+    const fp = fingerprintMessage(message, speaker);
+    // ST 换稿会从 swipe_info 取回 extra，删除某稿时还会移动后面的稿号。
+    const saved = !old && event !== 'edit' ? Object.values(swipeInfo?.extra?.rp_status ?? {}) : [];
+    const shifted = saved.length === 1 && sameText(saved[0]?.fp, fp) && statusMark(saved[0].raw, { legacy: true });
+    if (!mark && !shifted && !(old && (event === 'edit' || !sameText(old.fp, fp)))) return false;
+    const extra = message.extra ??= {}, drafts = extra.rp_status ??= {};
+    const report = mark || shifted;
+    const current = report ? { ...report, fp } : null;
+    if (current) drafts[swipe] = current;
+    else delete drafts[swipe];
+    if (swipeInfo) (swipeInfo.extra ??= {}).rp_status = current ? { [swipe]: current } : {};
+    return true;
 }
 
 // 旁白那段的叙述（括号里）用了"我"——写成了某个人的口吻（D-169，试玩 10/6）。引号里是没卡的人开口说的话，不算。

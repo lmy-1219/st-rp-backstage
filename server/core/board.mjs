@@ -354,10 +354,12 @@ function messageMarks(messages) {
 
 function cacheVersion(store, chat, chatKey, present, recentUser, marks) {
     const notes = store.stateNotesOf?.(chatKey) ?? [];
+    const statusPlaces = notes.filter(n => n.source === 'status' && n.aspect === '地方').map(n => [n.pos, n.text]);
     const arrived = store.getMeta?.(`arrived:${chatKey}`) ?? '';
     const plans = store.getMeta?.(`away_plan:${chatKey}`) ?? '';
     return JSON.stringify({
-        notes: [notes.length, notes.at(-1)?.id ?? null],
+        notes: [notes.length, notes.findLast(n => n.id != null)?.id ?? null],
+        ...(statusPlaces.length ? { statusPlaces: createHash('sha1').update(JSON.stringify(statusPlaces)).digest('hex') } : {}),
         group: chat.group_id ?? null,
         members: chat.members ?? null,
         cast: (store.getCast?.(setupKeyOfChat(store, chat)) ?? []).map(p => [p.avatar, p.name, p.role]),

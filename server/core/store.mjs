@@ -15,7 +15,9 @@ import { weekOf } from './drift.mjs';
 import { messageBasis } from './source-basis.mjs';
 import { freshChain, freshAncestorIn, legacySame, sourceView, sameText, sameSource, sameFloor } from '../extension/source-valid.mjs';
 import { sameIdentity, cardMeta } from './cast.mjs';
-import { activeRoster, callAudienceOf } from '../extension/sync.mjs';
+import { activeRoster, callAudienceOf, statusMark } from '../extension/sync.mjs';
+import { HERE, statusStateNotes } from './state.mjs';
+import { scaleOf } from './timescale.mjs';
 import { META } from './state-registry.mjs';
 import { evaluationState, isVerifyVeto } from './planner.mjs';
 
@@ -153,7 +155,7 @@ create table if not exists messages(
   primary key(story_id, fp));
 create table if not exists chat_seq(
   chat_key text not null, pos integer not null, fp text not null,
-  hidden integer not null default 0, sent_at text, board_mark text,
+  hidden integer not null default 0, sent_at text, board_mark text, status_notes text,
   primary key(chat_key, pos));
 create index if not exists chat_seq_fp on chat_seq(chat_key, fp);
 create table if not exists lore(
@@ -371,6 +373,7 @@ export function openStore(file) {
     try { db.exec('alter table chat_seq add column sw integer'); } catch {}   // 正在用的是第几版左滑（分清改稿和左滑，N-271）   // 钉住那一格时的代码指纹（slot.SLOT_CODE）   // 跟着哪件约定（N-268：规划者写的；到了那天和它一起给，不让路）   // 节点规划：局面、目标、算成、落空、跨度、各条线、往后（JSON）
     try { db.exec('alter table chat_seq add column swipes text'); } catch {}
     try { db.exec('alter table chat_seq add column board_mark text'); } catch {}
+    try { db.exec('alter table chat_seq add column status_notes text'); } catch {}
     try { db.exec('alter table chat_seq add column vis text'); } catch {} // SQL NULL 继承旧正文标签，JSON null 明确公开。
     try { db.exec('alter table chat_seq add column sid text'); } catch {}   // T168：这一楼的 rpeSourceId（前端补号后随同步带来；旧行为空，按旧读法认）
     // T168：新记录挂上楼的编号（rpeSourceId）；旧行为空，按旧读法认。挂楼还是挂版见 state-registry
@@ -826,7 +829,7 @@ export function openStore(file) {
     }
 
     function syncKnown(chatKey, chat, seq, members, anchors, force, confirmFloor = null) {
-        const oldRows = q(`select pos, fp, hidden, sent_at, mark, sw, swipes, board_mark, vis, sid
+        const oldRows = q(`select pos, fp, hidden, sent_at, mark, sw, swipes, board_mark, vis, sid, status_notes
             from chat_seq where chat_key = ? order by pos`).all(chatKey)
             .map(r => ({ ...r, swipes: r.swipes ? JSON.parse(r.swipes) : null }));
         const legacyVis = prior => prior.vis ?? q('select vis from messages where story_id = ? and fp = ?').get(chat.story_id, prior.fp)?.vis;
@@ -838,7 +841,7 @@ export function openStore(file) {
         }
         const change = diffSequences(oldFps, newFps);
         // 改前或改后是空消息的不算改稿：空消息的指纹人人一样（生成时的空占位），挂上链就把不相干的几条串成一条（试玩 10/7）
-        const textOf = q('select text from messages where story_id = ? and fp = ?');
+        const textOf = q('select text, is_user from messages where story_id = ? and fp = ?');
         const blank = fp => !String(textOf.get(chat.story_id, fp)?.text ?? '').trim();
         const coexists = (table, a, b) => Array.isArray(table) && table.includes(a) && table.includes(b);
         const swipeAt = k => {
@@ -854,8 +857,9 @@ export function openStore(file) {
             let authorizationWrite = tailCut || !!(members && JSON.stringify(members) !== chat.members);
             const repaired = repairSwipes(chatKey, chat, oldRows, seq);
             q('delete from chat_seq where chat_key = ?').run(chatKey);
-            const insert = q(`insert into chat_seq(chat_key, pos, fp, hidden, sent_at, mark, sw, swipes, board_mark, vis, sid)
-                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+            const insert = q(`insert into chat_seq(chat_key, pos, fp, hidden, sent_at, mark, sw, swipes, board_mark, vis, sid, status_notes)
+                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+            const statusChanged = [];
             const legacyRows = seq.some(x => x.v === undefined || x.v === false) ? Map.groupBy(oldRows, r => r.fp) : null;
             const incoming = (legacyRows || new Set(newFps).size !== newFps.length) ? Map.groupBy(seq, x => x.f) : null;
             // 同局启用逐楼协议后，旧包中无法定位的实例按未知处理。
@@ -879,7 +883,13 @@ export function openStore(file) {
                 if (!authorizationWrite && unchanged && vis !== old.vis) {
                     authorizationWrite = JSON.stringify(storedVisibilityTag(legacyVis(old))) !== JSON.stringify(storedVisibilityTag(vis));
                 }
-                insert.run(chatKey, pos, x.f, hidden, sent, mark, sw, swipes ? JSON.stringify(swipes) : null, board, vis, typeof x.i === 'string' && x.i ? x.i : null);
+                // 状态板按窗口的当前稿存放。同正文的两个稿可以报出不同状态，旧稿也不沿改稿链继承。
+                const report = !hidden && sameText(x.status?.fp, x.f) && statusMark(x.status.raw, { legacy: true });
+                const notes = report && !textOf.get(chat.story_id, x.f)?.is_user
+                    ? statusStateNotes(report, { remote: ['消息', '电话'].includes(storedVisibilityTag(vis)?.way) }) : [];
+                const status = notes.length ? JSON.stringify(notes) : null;
+                if (status && (!unchanged || status !== old.status_notes)) statusChanged.push(pos);
+                insert.run(chatKey, pos, x.f, hidden, sent, mark, sw, swipes ? JSON.stringify(swipes) : null, board, vis, typeof x.i === 'string' && x.i ? x.i : null, status);
             });
             if (tailCut) cutAwayPlans(chatKey, oldRows, seq.length);
             // 这个窗口有了动静（新消息、删了、改了、左滑换了）：记下来；上一次动静隔得久，记一段"没动静"（离开从这里算，10/3 用户）
@@ -953,6 +963,7 @@ export function openStore(file) {
             setMeta(`sync_rev:${chatKey}`, String(revision));
             return { committed: true, need: [], total: newFps.length, ...change, hasAnchorProjection: raw != null || chat.anchors != null,
                 tailCutRevision: tailCut ? revision : null,
+                ...(statusChanged.length ? { statusChanged } : {}),
                 ...(edits.length ? { edited: edits.map(e => e.pos) } : {}), ...(repaired ? { repaired } : {}), ...(reportK != null ? { branchCut: { k: reportK } } : {}), ...(branchLenOut !== undefined ? { branchLen: branchLenOut } : {}),
                 // T154h：后台此前没有这个窗的已同步序列、也不是分支窗＝真·新聊天的第一次同步（旧窗回来、分支都不会是）
                 ...(oldRows.length === 0 && !chat.parent_key && newFps.length ? { firstSync: true } : {}) };
@@ -1618,13 +1629,35 @@ export function openStore(file) {
     function readStateNotes(chatKey) {
         const chat = requireChat(chatKey);
         const rows = q('select id, fp, who, aspect, text from state_notes where story_id = ?').all(chat.story_id);
-        if (!rows.length) return [];
+        const status = q('select pos, status_notes from chat_seq where chat_key = ? and status_notes is not null').all(chatKey);
+        if (!rows.length && !status.length) return [];
         const byFp = new Map();
         for (const r of rows) byFp.set(r.fp, [...(byFp.get(r.fp) ?? []), r]);
+        const byPos = new Map(status.map(r => [r.pos, fromJson(r.status_notes)]));
+        const scale = status.length ? scaleOf(setupOf(setupKeyOf(chatKey))?.data) : null;
         const out = [];
-        for (const m of currentMessages(chatKey))
+        for (const m of currentMessages(chatKey)) {
+            const reports = byPos.get(m.pos) ?? [];
+            const hasStatusPlace = reports.some(n => n.aspect === '地方');
             for (const fp of freshChain(m.fp, p => getMeta(`fresh_from:${p}`)))
-                for (const r of byFp.get(fp) ?? []) out.push({ ...r, pos: m.pos });
+                for (const r of byFp.get(fp) ?? []) {
+                    if (hasStatusPlace && r.who === HERE && r.aspect === '地方') continue;
+                    out.push({ ...r, pos: m.pos });
+                }
+            for (const { statusSleep, ...n } of reports) {
+                // 旧库的睡醒标记只能保留同楼时段，具体跳时仍由原记下的数字提供。
+                if (statusSleep && n.statusCross === 'advance') {
+                    n.statusCross = null;
+                    if (!n.statusPart) continue;
+                }
+                if (n.statusPart === '凌晨') {
+                    n.statusPart = '深夜';
+                    n.text = n.text.replace(/凌晨$/, '深夜');
+                }
+                const text = n.statusOvernight ? [`过了1${scale.word}`, n.statusPart].filter(Boolean).join('·') : n.text;
+                out.push({ ...n, text, fp: m.fp, pos: m.pos });
+            }
+        }
         return out;
     }
     // 这一局玩家用过的名字：历史消息、各窗口当前人设、已确认规划人设。

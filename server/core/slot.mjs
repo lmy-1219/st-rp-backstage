@@ -45,7 +45,7 @@ import { OFFER_HOLD_SPAN } from './menu-evidence.mjs';
 import { picksOf } from './guide.mjs';
 import { SIGN_PICKS_MAX, NOW_MOTIF, placesIn, buildBrief, needsPlan, stepPocket, stackedHere, reachedFor, awaitingExtract, AWAIT_SPAN, pocketLines, respondLines, shownLines, sinkLines, storyDigest, WORLD, OFFSCREEN_FIT, entryOf, nearPlace, timePassed, offscreenLines, errandLines, entryProjection, ifTakenOf, ifSunkOf, takenOf, refusedOf, expiredPocket, premiseGone, storyLayers, layerNote, briefBlocks, BRIEF_CHARS, BRIEF_SHARES, UNSQUEEZED, categoryCounts, draggingLines, overdueAhead, LOOKBACK_PLANS } from './planner.mjs';
 import { foldState, stateLines, herOwnOnly, stateCleared } from './state.mjs';
-import { timeline, clockNow, dateIn, dayNumber, weekdayIndex, PARTS, withNoteMarks, timeTag, historyTime, sceneHeading, noteTime } from './timeline.mjs';
+import { timeline, clockNow, dateIn, dayNumber, weekdayIndex, PARTS, withNoteMarks, timeTag, historyTime, sceneHeading, noteTime, timeRecordsWithStatus } from './timeline.mjs';
 import { scaleOf, DAY } from './timescale.mjs';
 import { paceOf, paceNote } from './tempo.mjs';
 import { promiseOf, promiseProgress, timingStageOf, promiseLines, relatedTo, retime, partyOf, LAPSED, settledTwins, settledByDoing, dueOf } from './promises.mjs';
@@ -3031,16 +3031,24 @@ export function planSystemOf(store, chatKey, model, config, { mode = 'full' } = 
     return renderPronouns(withIntimate(withTaste(system, { ...options, kind: 'plan', model }), intimateSetup(store, chatKey), options), playerContext(store, chatKey));
 }
 
+function timeNotesFor(store, chatKey, messages) {
+    const notes = store.stateNotesOf?.(chatKey) ?? [];
+    if (!notes.some(n => n.source === 'status')) return notes;
+    const byPos = new Map(messages.map(m => [m.pos, m.fp]));
+    return notes.filter(n => n.source !== 'status' || sameText(byPos.get(n.pos), n.fp));
+}
+
 export function timeMarksFor(store, records, chatKey, messages = store.currentMessages(chatKey), { provisional: includeProvisional = true, context: givenContext = null } = {}) {
     const storyId = store.requireChat(chatKey).story_id; const SK = setupKeyFor(store, chatKey);
-    const pending = includeProvisional ? messages.slice(-8).filter(m => !(records?.isDone?.(storyId, m.fp))) : [];
+    const rolled = new Set(givenContext?.rows.filter(r => r.statusRollover).map(r => r.pos));
+    const pending = includeProvisional ? messages.slice(-8).filter(m => !rolled.has(m.pos) && !(records?.isDone?.(storyId, m.fp))) : [];
     const ts = scaleFor(store, chatKey);
-    const timeRecs = (records?.visible?.(chatKey) ?? []).filter(r => r.type === '时间');
-    const notes = store.stateNotesOf?.(chatKey) ?? [];
+    const notes = timeNotesFor(store, chatKey, messages);
+    const timeRecs = timeRecordsWithStatus((records?.visible?.(chatKey) ?? []).filter(r => r.type === '时间'), notes);
     const start = store.setupOf?.(SK)?.data?.时间 ?? null;
     const headings = pending.map(m => ({ m, head: sceneHeading(m.text, ts) }))
         .filter(x => x.head).map(x => {
-            const ambiguous = x.head.units > 0 && notes.some(n => n.aspect === '时段' && n.pos < x.m.pos && x.m.pos - n.pos <= 3
+            const ambiguous = x.head.units > 0 && notes.some(n => n.aspect === '时段' && n.source !== 'status' && n.pos < x.m.pos && x.m.pos - n.pos <= 3
                 && messages.some(m => m.pos === n.pos && records?.isDone?.(storyId, m.fp)) && noteTime(n.text, ts).word === x.head.elapsed);
             return { pos: x.m.pos, ...x.head, ...(ambiguous ? { units: 0, clock: { unsure: true } } : {}), fromHeader: true, provisional: true };
         });
@@ -3072,14 +3080,17 @@ export function timeMarksFor(store, records, chatKey, messages = store.currentMe
 }
 
 export function confirmedDayFor(store, records, chatKey, messages = store.currentMessages(chatKey)) {
-    const timeRecs = (records?.visible?.(chatKey) ?? []).filter(r => r.type === '时间');
+    const notes = timeNotesFor(store, chatKey, messages);
+    // 有状态板时段才需要逐楼比较时段来推断跨天。
+    if (notes.some(n => n.source === 'status' && n.statusPart)) return timelineFor(store, records, chatKey, messages).dayOf;
+    const timeRecs = timeRecordsWithStatus((records?.visible?.(chatKey) ?? []).filter(r => r.type === '时间'), notes);
     const marks = timeMarksFor(store, { ...records, visible: () => timeRecs }, chatKey, messages);
     return dayIndex([...timeRecs, ...firmTimeMarks(store, records, chatKey, messages, timeRecs, marks)], messages.at(-1)?.pos ?? 0, scaleFor(store, chatKey), { start: store.setupOf?.(setupKeyFor(store, chatKey))?.data?.时间 });
 }
 
 function firmTimeMarks(store, records, chatKey, messages, timeRecs, marks) {
     const storyId = store.requireChat(chatKey).story_id; const SK = setupKeyFor(store, chatKey);
-    const notes = store.stateNotesOf?.(chatKey) ?? [];
+    const notes = timeNotesFor(store, chatKey, messages);
     return withNoteMarks(marks.filter(m => !m.provisional), notes, timeRecs, scaleFor(store, chatKey),
         pos => messages.some(m => m.pos === pos && records?.isDone?.(storyId, m.fp))).filter(m => !m.provisional);
 }
@@ -3088,8 +3099,8 @@ function firmTimeMarks(store, records, chatKey, messages, timeRecs, marks) {
 export function timelineFor(store, records, chatKey, messages = store.currentMessages(chatKey), { seen = false } = {}) {
     const chat = store.requireChat(chatKey);
     const start = store.setupOf?.(setupKeyOfChat(store, chat))?.data?.时间 ?? null;
-    const timeRecs = (records?.visible?.(chatKey) ?? []).filter(r => r.type === '时间');
-    const notes = store.stateNotesOf?.(chatKey) ?? [], baseMarks = timeMarksFor(store, records, chatKey, messages, { provisional: false });
+    const notes = timeNotesFor(store, chatKey, messages), baseMarks = timeMarksFor(store, records, chatKey, messages, { provisional: false });
+    const timeRecs = timeRecordsWithStatus((records?.visible?.(chatKey) ?? []).filter(r => r.type === '时间'), notes);
     const isDone = m => !!records?.isDone?.(chat.story_id, m.fp);
     // 暂定头只在 seen 中压过邻近 note；确认视图从已记账 note 独立重建日期记号。
     const firmMarks = firmTimeMarks(store, records, chatKey, messages, timeRecs, baseMarks);
@@ -3098,7 +3109,9 @@ export function timelineFor(store, records, chatKey, messages = store.currentMes
         marks: firmMarks, notes, start, isDone, noteDays: false, confirmedParts: true });
     const pending = messages.some(m => !isDone(m)) || baseMarks.some(m => m.provisional);
     const marks = seen && pending ? timeMarksFor(store, records, chatKey, messages, { context: firm }) : baseMarks;
-    const seenTimeline = seen && pending ? timeline({ messages, timeRecs: [], marks: marks.filter(m => m.provisional), notes: [], start, isDone, noteDays: false, base: firm }) : firm;
+    const statusNotes = seen && pending ? notes.filter(n => n.source === 'status' && n.aspect === '时段') : [];
+    const seenTimeline = seen && pending ? timeline({ messages, timeRecs: timeRecs.filter(r => statusNotes.some(n => n.pos === r.pos)),
+        marks: marks.filter(m => m.provisional), notes: statusNotes, start, isDone, noteDays: false, base: firm }) : firm;
     return { start, seed: chat.story_id, ...(seen ? seenTimeline : firm), timeView: seen ? 'seen' : 'firm', firmDayOf: firm.dayOf, firmToday: firm.today, firmPart: firm.part, firmRows: firm.rows };
 }
 

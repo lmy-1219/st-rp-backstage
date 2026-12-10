@@ -43,7 +43,9 @@ import { bodyGate, holdBodyContact, heldContactText } from './body.mjs';
 import { ASK_SYSTEM, askPrompt, parseAsk, knownFor, exchangeRecords, INFORM_SYSTEM, informPrompt, parseInform } from './offstage.mjs';
 import { lifeSheet, homeChanged } from './life.mjs';
 import { boardFor, sourceVersion } from './board.mjs';
-import { executionFor, unrequestedFollower } from './auto.mjs';
+import { confirmKnockBrief, executionFor, knockEntry, unrequestedFollower } from './auto.mjs';
+import { measure, trackModelWaits, waitForShared } from './request-timing.mjs';
+import { createTurnBudget, TURN_WAIT_MS } from './turn-budget.mjs';
 import { awayPlansOf } from './opening.mjs';
 import { unansweredLine, promisesFor, pullOf, placeNow } from './waiting.mjs';
 import { doorFor, narratorHandoff, doorHandoffLive, fallbackPick } from './door.mjs';
@@ -1197,24 +1199,26 @@ function rejoined(chat, { avatar, who, len }) {
 }
 
 // anchor（叩门，auto.mjs）：他那条已经落在 anchor.at 上了，进场挂在它前一条（fp）上、他从那条起在场；knock＝候着（上门的去向先不清，玩家回应了再清）
-async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'come', way = '', anchor = null, knock = false, handoff = null }) {
+async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'come', way = '', anchor = null, knock = false, handoff = null, signal = null, current = null }) {
+    const refused = why => ({ ok: false, why, ...(knock ? { review: true } : {}) });
     const chat = store.requireChat(chatKey);
     const identities = activeRoster(store.getCast(setupKeyOfChat(store, chat)));
     const matches = identities.filter(e => avatar ? e.avatar === avatar : e.name === who);
-    if (matches.length !== 1) return { ok: false, why: `${who}的卡身份未能唯一匹配，请确认：${matches.map(e=>e.avatar).join('、') || avatar || who}` };
+    if (matches.length !== 1) return refused(`${who}的卡身份未能唯一匹配，请确认：${matches.map(e=>e.avatar).join('、') || avatar || who}`);
     avatar = matches[0].avatar; who = matches[0].name;
     const currentHandoff = narratorHandoff(store, chatKey);
     const handoffWay = h => h?.way === '他过来' ? '上门' : h?.way;
     handoff ??= currentHandoff?.avatar === avatar && (!currentHandoff.way || handoffWay(currentHandoff) === way) ? currentHandoff : null;
     const handoffValid = () => !handoff || (handoff.avatar === avatar && (!handoff.way || handoffWay(handoff) === way)
         && ({ 消息: 'remote', 电话: 'remote', 上门: 'come', 去找他: 'go' }[way] ?? mode) === mode && doorHandoffLive(store, chatKey, handoff));
-    if (!handoffValid()) return { ok: false, why: '原旁白交接已撤回或换稿' };
+    if (!handoffValid()) return refused('原旁白交接已撤回或换稿');
     const all = store.currentMessages(chatKey);
     const msgs = anchor ? all.filter(m => m.pos < Number(anchor.at)) : all;
     const tip = msgs.at(-1);
-    if (anchor && (!tip || !store.historyOf(chatKey).sameText(tip.fp, anchor.fp))) return { ok: false, why: '叩门挂的那条没了' };
+    if (anchor && (!tip || !store.historyOf(chatKey).sameText(tip.fp, anchor.fp))) return refused('叩门挂的那条没了');
     const pendingArrival = knock ? pendingKnock(store, chatKey) : null;
-    const playerKnock = pendingArrival?.avatar === avatar ? pendingArrival : knock
+    const playerKnock = pendingArrival?.avatar === avatar && (!anchor || store.historyOf(chatKey).sameSource(
+        { pos: pendingArrival.at, fp: pendingArrival.fp }, { pos: anchor.at, fp: anchor.fp })) ? pendingArrival : knock
         ? knocksOf(store, chatKey).findLast(k => k.avatar === avatar && store.historyOf(chatKey).sameSource({ pos: k.at, fp: k.fp }, { pos: anchor?.at, fp: anchor?.fp })) : null;
     if (mode === 'remote' && unrequestedFollower(store, chatKey, { who, avatar, source: playerKnock?.source, playerRequest: playerKnock?.playerRequest }, { through: tip?.pos ?? -1 })) return { ok: true, skipped: 'follower' };
     // 刚移出就原地拉回来（用户 10/14："不小心把人移出群聊，再原地拉回来就接不上戏了"）：他没走开——不理进场那份、不编"这段时间"、不当他从外头来；
@@ -1234,7 +1238,7 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
     const briefNear = brief?.knock && Number.isFinite(Number(brief.pos)) && (tip?.pos ?? 0) >= Number(brief.pos) && (tip?.pos ?? 0) - Number(brief.pos) <= 6;
     if (brief && !((brief.avatar ? brief.avatar === avatar : identities.filter(e=>e.name===brief.who).length===1 && brief.who===who) && (brief.mode ?? 'come') === mode && (brief.way??'')===way && (!brief.origin||brief.origin===origin) && (!brief.sourceVersion||brief.sourceVersion===version) && (sameText(brief.fp, briefTip?.fp) || !brief.fp && !briefTip?.fp || briefNear))) brief = null;
     if (prepare && (brief || arriving.has(key))) return { ok: true, prepared: true };
-    if (!prepare && !brief && arriving.has(key)) { await arriving.get(key).catch(() => {}); return arrive({ chatKey, who, avatar, mode, way, anchor, knock, handoff }); }
+    if (!knock && !prepare && !brief && arriving.has(key)) { await arriving.get(key).catch(() => {}); return arrive({ chatKey, who, avatar, mode, way, anchor, knock, handoff }); }
     let offer = null;
     try { offer = JSON.parse(store.getMeta(`arrival_offer:${chatKey}`) ?? 'null'); } catch {}
     // 门上点进来的（D-175）：由头取门的名单里他那一项；结算写的联系照旧算 settle（进场后标用掉）
@@ -1291,31 +1295,53 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
     } catch {}
     const cfg = getConfig(), s = cfg.stages.scene;
     let got = brief?.got ?? null;
-    const think = async () => {
+    const think = async deadline => {
         const user = arrivalPrompt({ who, userName, reason: offer?.from === 'settle' && mode !== 'go' ? `他这回来是为了说：${offer?.why ?? ''}` : (offer?.why ?? ''), tie: String(tie).slice(0, 200), place, away, way: offer?.way ?? '',
             mode, sent: offer?.sent ?? null, messages: briefMessages.slice(-8).filter(m => !m.hidden).map(m => ({ name: m.speaker === 'narrator' ? '旁白' : (m.name ?? m.speaker), text: clean(m.text).slice(-1200) })) });
         const started = Date.now();
         try {
-            const r = await createModelClient({ ...s, maxOutputTokens: 1500 }).complete({ system: renderPronouns(ARRIVAL_SYSTEM, { ...playerContext(store, chatKey), person: who }), user });
+            const prompt = { system: renderPronouns(ARRIVAL_SYSTEM, { ...playerContext(store, chatKey), person: who }), user };
+            const client = createModelClient({ ...s, maxOutputTokens: 1500 });
+            const r = deadline ? await client.complete(prompt, { signal: deadline }) : await client.complete(prompt);
+            deadline?.throwIfAborted();
             const costUsd = ((r.usage?.input ?? 0) * s.priceInPerM + (r.usage?.output ?? 0) * s.priceOutPerM) / 1e6;
             records.logAssemble({ chatKey, speaker: '(进场)', model: s.model, servedModel: r.servedModel, status: 'done', usage: r.usage, costUsd, ms: Date.now() - started, raw: r.text });
             return parseArrival(r.text);
         } catch (error) {
             records.logAssemble({ chatKey, speaker: '(进场)', model: s.model, status: 'failed', usage: error.usage ?? null, ms: Date.now() - started, error: error.message });
+            if (deadline?.aborted) throw deadline.reason;
             return null;
         }
     };
     // 结算把这段时间都算过了（去办的件件有结果、手上没开着的事）、又是发消息／打电话来的：进场那份不用再问模型——他看不见这屋里，来由就是结算写的那句
     const fullySettled = !!away?.plan?.errands?.length && away.plan.errands.every(e => e?.done) && !away.matters?.length && /电话|消息/.test(offer?.way ?? '');
-    const working = !brief && !fullySettled && (s?.baseUrl && s.apiKey && s.model && records.spentToday() < cfg.extractor.dailyBudgetUsd) ? think() : null;
-    if (working) {
+    const needsModel = !brief && !fullySettled && s?.baseUrl && s.apiKey && s.model && records.spentToday() < cfg.extractor.dailyBudgetUsd;
+    let working = knock && !brief ? arriving.get(key) : null;
+    let timedOut = !!(knock && (working || needsModel) && signal?.aborted);
+    if (!working && needsModel && !timedOut) {
+        const forget = () => arriving.delete(key);
+        working = knock
+            ? trackModelWaits(() => think(AbortSignal.timeout(TURN_WAIT_MS.arrive)).finally(forget))
+            : think().finally(forget);
         arriving.set(key, working);
-        try { got = await working; } finally { arriving.delete(key); }
-        if(sourceVersion(store,chatKey,briefTip?.pos??-1)!==version)return {ok:false,why:'进场来源已改变，请重新核对'};
-        if (!handoffValid()) return { ok: false, why: '原旁白交接已撤回或换稿' };
+    }
+    if (working && !timedOut) {
+        try { got = knock ? await waitForShared(working, signal) : await working; }
+        catch (error) { if (error?.name !== 'TimeoutError') throw error; timedOut = true; }
+    }
+    if (current?.() === false || !handoffValid() || sourceVersion(store, chatKey, briefTip?.pos ?? -1) !== version) return refused('进场来源已改变，请重新核对');
+    if (knock && anchor && knockEntry(store, chatKey, { who, avatar, ...anchor })) return { ok: true, prepared: true };
+    if (timedOut) {
+        const verified = !prepare && playerKnock && (handoff || playerKnock.sourceStep)
+            && store.knockLiveFor?.(chatKey)?.(playerKnock, { phase: 'prepare' }) === true
+            && (!pendingArrival || pendingKnock(store, chatKey)?.since === pendingArrival.since);
+        store.logEvent?.(chatKey, 'auto_turn_wait', { phase: 'arrive', state: verified ? '进场缺简报' : '待复核' });
+        if (!verified) return refused('叩门简报等待超时，来源待复核');
+        // 无简报时只接本次核过的来源，同一角色门上的别项不借来作由头。
+        if (!offer?.source || offer.source.type !== playerKnock.source?.type || offer.source.id !== playerKnock.source?.id) offer = null;
+    } else if (working) {
         store.setMeta(`arrival_brief:${chatKey}`, JSON.stringify({ who, avatar, fp: briefTip?.fp ?? '', mode, way, origin, handoff, sourceVersion:version, got, ...(knock ? { knock: true, pos: tip?.pos ?? 0 } : {}) }));
     }
-    if (!handoffValid() || sourceVersion(store, chatKey, briefTip?.pos ?? -1) !== version) return { ok: false, why: '进场来源已改变，请重新核对' };
     if (prepare) { log(`arrive ${chatKey} ${who}: prepared ${got ? 'brief' : 'no brief'}`); return { ok: true, prepared: true }; }
     const at = (msgs.at(-1)?.pos ?? -1) + 1;   // 他从下一条起在场（叩门的：就是他那条）
     // 交接已经确定的方式双向锁定；候着与回应后进场仍由原叩门链推进。
@@ -2213,17 +2239,22 @@ function refreshVectors() {
 }
 // ---------- 自动进离场与调度（core/auto.mjs，方案 1b；D-201）----------
 // 便宜模型（去复读那档）判"玩家这句是不是在回他"：叩门状态机认不出的那几句才问，一句一次
-async function judgeKnock({ chatKey, who, way, knock, text }) {
+async function judgeKnock({ chatKey, who, way, knock, text, signal = null }) {
+    signal?.throwIfAborted();
     const cfg = getConfig(), a0 = cfg.stages.fresh;
     if (!a0?.baseUrl || !a0.apiKey || !a0.model || records.spentToday() >= cfg.extractor.dailyBudgetUsd) return null;
+    const step = AbortSignal.timeout(TURN_WAIT_MS.knock);
+    const deadline = signal ? AbortSignal.any([signal, step]) : step;
     const started = Date.now();
     try {
-        const r = await createModelClient({ ...a0, maxOutputTokens: 20 }).complete({ system: renderPronouns(KNOCK_JUDGE_SYSTEM, { ...playerContext(store, chatKey), person: who }), user: knockJudgePrompt({ who, way, knock, text }) });
+        const r = await createModelClient({ ...a0, maxOutputTokens: 20 }).complete({ system: renderPronouns(KNOCK_JUDGE_SYSTEM, { ...playerContext(store, chatKey), person: who }), user: knockJudgePrompt({ who, way, knock, text }) }, { signal: deadline });
+        deadline.throwIfAborted();
         const costUsd = ((r.usage?.input ?? 0) * a0.priceInPerM + (r.usage?.output ?? 0) * a0.priceOutPerM) / 1e6;
         records.logAssemble({ chatKey, speaker: '(叩门回应)', model: a0.model, servedModel: r.servedModel, status: 'done', usage: r.usage, costUsd, ms: Date.now() - started, raw: r.text });
         return parseKnockJudge(r.text);
     } catch (error) {
         records.logAssemble({ chatKey, speaker: '(叩门回应)', model: a0.model, status: 'failed', usage: error.usage ?? null, ms: Date.now() - started, error: error.message });
+        if (deadline.aborted) throw deadline.reason;
         return null;
     }
 }
@@ -2232,11 +2263,16 @@ async function judgeContact(prompt, snapshot) {
     const cfg = getConfig(), stage = cfg.stages.judge;
     if (!stage?.baseUrl || !stage.apiKey || !stage.model) throw new Error('未配置联系判定快速路线');
     if (records.spentToday() >= cfg.extractor.dailyBudgetUsd) throw new Error('联系判定预算不足');
+    const signal = AbortSignal.timeout(TURN_WAIT_MS.contact);
     const started = Date.now(); let telemetry = null, result, failure;
     try {
-        result = await createModelClient({ ...stage, extraBody: null, maxOutputTokens: 512, maxCap: 1024 }).complete(prompt, { onMeta: value => { telemetry = value; } });
+        result = await createModelClient({ ...stage, extraBody: null, maxOutputTokens: 512, maxCap: 1024 }).complete(prompt, { signal, onMeta: value => { telemetry = value; } });
+        signal.throwIfAborted();
         return result;
-    } catch (error) { failure = error; throw error; }
+    } catch (error) {
+        failure = signal.aborted ? Object.assign(new Error('联系判定等待超时', { cause: error }), { usage: error.usage }) : error;
+        throw failure;
+    }
     finally {
         const usage = result?.usage ?? failure?.usage ?? null;
         const costUsd = usage ? ((usage.input ?? 0) * stage.priceInPerM + (usage.output ?? 0) * stage.priceOutPerM) / 1e6 : null;
@@ -2250,12 +2286,12 @@ const contactVerifier = createContactVerifier({ store, complete: judgeContact })
 // 同步之后：候着的那条写出来了没有、每次叩门走到哪一步（进场／作废）
 const pendingLeftLog = new Map();
 const autoBusy = new Map();   // chatKey → 正在跑的那一次（同步钩子起的；扩展问"谁接"时先等它跑完，别拿到作废前的旧账）
+const autoReview = new Set();   // 尚未完成的叩门核对，下一次 sync 或 turn 再核
 async function autoRun({ chatKey }) {
     const cfg = getConfig();
-    const confirmation = contactVerifier.ensure(chatKey);
     if (!cfg.auto?.enabled) {
         // sync 已提交稿本后后台理好手动进场那份；不把这次工作串到发送前。
-        await confirmation;
+        await contactVerifier.ensure(chatKey);
         // 关着也把人送到门那一栏（T149i）：只写 settled_contact，不叩门、不进场；没有队列，present 用空（在场看稿本里的 board）
         if (Number(cfg.auto?.fallbackTurns) > 0) fallbackTick({ chatKey });
         const handoff = narratorHandoff(store, chatKey);
@@ -2265,14 +2301,26 @@ async function autoRun({ chatKey }) {
         return arrive({ chatKey, who: c.who, avatar: c.avatar, mode: c.mode, way: c.way, prepare: true, handoff: c.handoff });
     }
     if (autoBusy.has(chatKey)) return autoBusy.get(chatKey);
-    const work = autoRunNow({ chatKey, cfg });
+    const work = trackModelWaits(() => autoRunNow({ chatKey, cfg }));
     autoBusy.set(chatKey, work);
     try { return await work; } finally { autoBusy.delete(chatKey); }
 }
 async function autoRunNow({ chatKey, cfg }) {
     try {
-        await contactVerifier.ensure(chatKey);
-        const r = await knockAdvance(store, records, chatKey, { arrive, judge: judgeKnock, config: cfg });
+        const budget = createTurnBudget();
+        await budget.wait('turn.contact', signal => waitForShared(contactVerifier.ensure(chatKey), signal))
+            .catch(error => { if (error?.name !== 'TimeoutError') throw error; });
+        const r = await knockAdvance(store, records, chatKey, {
+            arrive: args => budget.wait('turn.arrive', signal => arrive({ ...args, signal })),
+            judge: args => budget.wait('turn.knockJudge', signal => judgeKnock({ ...args, signal })),
+            config: cfg,
+        });
+        if (r.review) {
+            autoReview.add(chatKey);
+            store.logEvent?.(chatKey, 'auto_turn_wait', { phase: 'knockAdvance', state: '待复核', reason: r.review });
+            return { ok: true, ...r };
+        }
+        autoReview.delete(chatKey);
         if (r.finalized || r.entered.length || r.lapsed.length) log(`auto ${chatKey}: ${[r.finalized ? `${r.finalized.who} 叩门（${r.finalized.way}）` : '', ...r.entered.map(k => `${k.who} 进场`), ...r.lapsed.map(k => `${k.who} 作废（${k.lapsed.why}）`)].filter(Boolean).join('、')}`);
         // 门上到时候了的那一位：进场那份先理好（几条内理过的不重理），时机到了直接叩、不用等几十秒
         if (cfg.auto.knock && !pendingKnock(store, chatKey) && !waitingKnock(store, records, chatKey)) {
@@ -2285,7 +2333,11 @@ async function autoRunNow({ chatKey, cfg }) {
             }
         }
         return { ok: true, ...r };
-    } catch (error) { log(`auto ${chatKey} failed: ${error.message}`); return { ok: false }; }
+    } catch (error) {
+        autoReview.add(chatKey);
+        log(`auto ${chatKey} failed: ${error.message}`);
+        return { ok: false, review: '叩门核对未完成，待复核' };
+    }
 }
 // 扩展问"谁接"：排好的队；没人该说、时机到了就叩门（候着的一条先理进场那份，扩展叫他写）；候着的那一个；谁走了（记去向，扩展关区间、静音）
 // peek：只看开没开、谁候着、谁刚作废（扩展打开窗口、每条之后先问一下），不排队、不叩门、不记谁走了
@@ -2297,34 +2349,74 @@ async function autoTurn({ chatKey, present = [], recentUser = '', peek = false }
     const remoteNow = () => { try { return boardFor(store, records, chatKey, { present, timeline: timelineFor(store, records, chatKey, store.currentMessages(chatKey)) }).people.filter(p => p.status === 'remote' || p.pending?.kind === 'enter' && p.pending.way).map(p => ({ who: p.name, avatar: p.avatar ?? null, way: p.way ?? p.pending?.way ?? '消息' })); } catch { return []; } };
     const tail = () => ({ enabled: true, turnEnabled:cfg.auto.turn!==false, buttons:cfg.auto.buttons!==false, waiting: waitingKnock(store, records, chatKey), lapsed: recentLapsed(store, chatKey), remote: remoteNow() });
     if (peek) return { ...off, ...tail(), left:takePendingLeft(store,chatKey) };
-    if (autoBusy.has(chatKey)) await autoBusy.get(chatKey).catch(() => {});   // 同步那一下还在理叩门：等它
-    await contactVerifier.ensure(chatKey);
     const source=sourceVersion(store,chatKey);
-    const found = autoLeave(store,records,chatKey,{present,config:cfg});
-    if(found.length) markLeft(store,chatKey,found);
-    for(const l of found) leave({chatKey,who:l.who,avatar:l.avatar,anchor:l,how:l.how}).catch(error=>log(`leave plan failed: ${error.message}`));
-    const left=takePendingLeft(store,chatKey);
-    const old=left.filter(e=>!found.some(f=>store.historyOf(chatKey).sameSource({pos:f.at,fp:f.fp},{pos:e.at,fp:e.fp})&&f.avatar===e.avatar));
-    const pendingState=old.map(e=>`${e.id}:${e.version}:${e.action}:${e.state}`).sort().join('|');
-    if(pendingLeftLog.get(chatKey)!==pendingState){pendingLeftLog.set(chatKey,pendingState);if(old.length)log(`auto ${chatKey}: 旧待落实 ${old.length} 件`);}
-    const t = turnFor(store, records, chatKey, { present, recentUser, config: cfg });
+    const current = () => sourceVersion(store, chatKey) === source;
+    const budget = createTurnBudget();
+    const review = (phase, why) => measure('turn.queue', () => {
+        store.logEvent?.(chatKey, 'auto_turn_wait', { phase, state: '待复核', reason: why });
+        return { queue: [], complete: false, knock: null, left: takePendingLeft(store, chatKey), why, ...tail() };
+    });
+    let advanced;
+    try {
+        advanced = await budget.wait('turn.autoBusy', signal => {
+            signal.throwIfAborted();
+            if (!autoBusy.has(chatKey) && autoReview.has(chatKey)) autoRun({ chatKey }).catch(() => {});
+            const work = autoBusy.get(chatKey);
+            return work ? waitForShared(work, signal) : null;
+        });
+    } catch (error) {
+        if (error?.name !== 'TimeoutError') throw error;
+        return review('autoBusy', '叩门核对等待超时，待复核');
+    }
+    if (advanced?.review) return review('autoBusy', advanced.review);
+    try {
+        await budget.wait('turn.contact', signal => {
+            signal.throwIfAborted();
+            return waitForShared(contactVerifier.ensure(chatKey), signal);
+        });
+    } catch (error) {
+        if (error?.name !== 'TimeoutError') throw error;
+        store.logEvent?.(chatKey, 'auto_turn_wait', { phase: 'contact', state: '未确认' });
+    }
+    if (!current()) return review('source', '来源已改变，停下重新核对');
+    const { found, left, t } = measure('turn.queue', () => {
+        const found = autoLeave(store,records,chatKey,{present,config:cfg});
+        if(found.length) markLeft(store,chatKey,found);
+        for(const l of found) leave({chatKey,who:l.who,avatar:l.avatar,anchor:l,how:l.how}).catch(error=>log(`leave plan failed: ${error.message}`));
+        const left=takePendingLeft(store,chatKey);
+        const old=left.filter(e=>!found.some(f=>store.historyOf(chatKey).sameSource({pos:f.at,fp:f.fp},{pos:e.at,fp:e.fp})&&f.avatar===e.avatar));
+        const pendingState=old.map(e=>`${e.id}:${e.version}:${e.action}:${e.state}`).sort().join('|');
+        if(pendingLeftLog.get(chatKey)!==pendingState){pendingLeftLog.set(chatKey,pendingState);if(old.length)log(`auto ${chatKey}: 旧待落实 ${old.length} 件`);}
+        return { found, left, t: turnFor(store, records, chatKey, { present, recentUser, config: cfg }) };
+    });
     let knock = pendingKnock(store, chatKey);
     // 叩门的时机（空当：承接的一句、刚换时段、旁白刚写完、身边没人）到了就先叩，屋里的人"顺着接一手"那类弱由头让位；玩家点了名的那一句照样先答
     if (!knock && !t.queue.some(q => q.role === '答')) {
-        const k = knockNow(store, records, chatKey, { present, config: cfg, pausedAvatar: t.pausedAvatar });
+        const k = measure('turn.queue', () => knockNow(store, records, chatKey, { present, config: cfg, pausedAvatar: t.pausedAvatar }));
         if (k.ok) {
             t.queue = [];
-            knock = beginKnock(store, chatKey, k);
+            knock = measure('turn.queue', () => beginKnock(store, chatKey, { ...k, needsBrief: true }));
             log(`auto ${chatKey}: ${k.who} 该来了（${k.way}，${k.label}）`);
-            // 进场那份按叩门那条接上（提前理过的几秒就回；没理过的这里等模型几十秒）：他那条写出来时怎么来的、为什么来已经在他那一格里
-            try {
-                const result = await arrive({ chatKey, who: k.who, avatar: k.avatar, mode: k.mode, way: k.way, anchor: { at: k.at, fp: k.fp }, knock: true, handoff: k.handoff ?? null });
-                if (!result.ok) { knock = null; t.complete = false; t.why = result.why; }
+        } else t.why = t.why ? `${t.why}；${k.why}` : k.why;
+    }
+    if (knock?.needsBrief) {
+        const k = knock;
+        // 上一轮未取得简报或另一请求还在准备时，先核对同一个 pending，再交付执行单。
+        try {
+            const result = await budget.wait('turn.arrive', signal => arrive({ chatKey, who: k.who, avatar: k.avatar, mode: k.mode, way: k.way,
+                anchor: { at: k.at, fp: k.fp }, knock: true, handoff: k.handoff ?? null, signal, current }));
+            if (!result.ok) {
+                if (result.review) return { ...review('arrive', result.why), ...(t.pendingContact ? { pendingContact: t.pendingContact } : {}) };
+                knock = null; t.complete = false; t.why = result.why;
+            }
+            else {
+                knock = measure('turn.queue', () => confirmKnockBrief(store, chatKey, k));
+                if (!knock) { t.complete = false; t.why = '叩门来源已改变，待复核'; }
                 else if (t.pendingContact?.avatar === k.avatar && store.historyOf(chatKey).sameText(k.playerRequest?.fp, t.pendingContact.request.fp)) {
                     t.pendingContact = null; t.complete = true; t.why = '';
                 }
-            } catch (error) { knock = null; t.complete = false; t.why = `建立联系失败：${error.message}`; log(`auto ${chatKey}: arrive for knock failed ${error.message}`); }
-        } else t.why = t.why ? `${t.why}；${k.why}` : k.why;
+            }
+        } catch (error) { knock = null; t.complete = false; t.why = `建立联系失败：${error.message}`; log(`auto ${chatKey}: arrive for knock failed ${error.message}`); }
     }
     // 门上长期没人（T149b，G1）：玩家连着 auto.fallbackTurns 句门上都没有到时候的人，就替和她最有牵连、不在场的那一位跑一次时间结算，
     // 让他照自己的处境定联系、上门还是放下；结算写下的联系照旧挂门上（settled_contact，挂在结算那条上，删了跟着撤）。
@@ -2335,7 +2427,7 @@ async function autoTurn({ chatKey, present = [], recentUser = '', peek = false }
     if(sourceVersion(store,chatKey)!==source)return {queue:[],complete:false,knock:null,left,why:'来源已改变，停下重新核对',...tail()};
     const first = t.queue.find(q => q.avatar);
     if (first && recentUser) try { prefetchFor(store, records, { assembler, keyMaker }, { chatKey, recentUser, present, only: [first.avatar] }); } catch {}
-    const out = { queue: t.queue.map(q=>executionFor(store,chatKey,q)), complete:t.complete, why: t.why, ...(t.pendingContact ? { pendingContact: t.pendingContact } : {}), knock: knock ? executionFor(store,chatKey,{ who: knock.who, avatar: knock.avatar, way: knock.way, at: knock.at, fp: knock.fp, label: knock.label ?? '', ...(knock.handoff ? { handoff: knock.handoff } : {}) },'knock') : null, left, ...tail() };
+    const out = measure('turn.queue', () => ({ queue: t.queue.map(q=>executionFor(store,chatKey,q)), complete:t.complete, why: t.why, ...(t.pendingContact ? { pendingContact: t.pendingContact } : {}), knock: knock ? executionFor(store,chatKey,{ who: knock.who, avatar: knock.avatar, way: knock.way, at: knock.at, fp: knock.fp, label: knock.label ?? '', ...(knock.handoff ? { handoff: knock.handoff } : {}) },'knock') : null, left, ...tail() }));
     log(`turn ${chatKey}: [${out.queue.map(q => `${q.who}·${q.role}${q.back ? '·叫回来' : ''}`).join(' ')}]${out.knock ? ` 叩门 ${out.knock.who}（${out.knock.way}）` : ''}${out.waiting ? ` 候着 ${out.waiting.who}` : ''}${out.lapsed.length ? ` 作废 ${out.lapsed.map(l => l.who).join(' ')}` : ''}${found.length ? ` 新判定走了 ${found.map(l => l.who).join(' ')}` : ''}${!out.queue.length ? ` — ${out.why}` : ''}`);
     return out;
 }

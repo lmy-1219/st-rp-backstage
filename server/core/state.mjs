@@ -4,13 +4,32 @@
 // 时段（章程 I1）：正文写到了几点、什么时段、过了一夜、第二天，顺带报一条（此地｜时段｜第二天·早上），剧情日期按它走（timeline.noteMarks）；
 // 不另加调用，词表是这一局的时段表（timescale.scaleOf(开局单).parts）。
 // 题材无关：方面是通用的，人名、地名都来自聊天。
-import { scaleOf } from './timescale.mjs';
+import { cnCount, scaleOf } from './timescale.mjs';
+import { numericStatusSkip, vagueStatusSkip } from '../extension/sync.mjs';
 import { bodyTalk } from './body.mjs';
 import { personWord } from './pronoun.mjs';
 
 export const ASPECTS = ['穿着', '位置', '带着', '身体', '天气', '周围', '地方', '时段'];
 const SCENE_ASPECTS = new Set(['天气', '周围', '地方', '时段']);   // 场面上的：谁写"此地"
 export const HERE = '此地';
+
+export function statusStateNotes({ part, place, overnight, skip }, { remote = false } = {}) {
+    const notes = [];
+    if (place !== '不明' && !remote && !stateCleared(place)) notes.push({ who: HERE, aspect: '地方', text: place, source: 'status' });
+    const reported = part === '凌晨' ? '深夜' : part === '不明' ? '' : part;
+    const vague = vagueStatusSkip.test(skip) ? skip.replace(/\s/g, '') : null;
+    const number = numericStatusSkip.exec(skip);
+    const count = number && cnCount(number[1]);
+    const elapsed = count > 0 ? `过了${count}${number[2]}` : '';
+    const crossedOvernight = overnight === '是';
+    const statusCross = elapsed || crossedOvernight ? 'advance' : vague ? 'vague' : overnight === '无' && skip === '无' ? 'same' : null;
+    if (reported || statusCross) notes.push({
+        who: HERE, aspect: '时段', text: [elapsed, reported].filter(Boolean).join('·'), source: 'status',
+        statusPart: reported, statusCross, ...(vague ? { statusVague: vague } : {}),
+        ...(crossedOvernight && !elapsed ? { statusOvernight: true } : {}),
+    });
+    return notes;
+}
 const GONE = /^(没了|没有了|已经没了|无)$/;
 export const stateCleared = text => GONE.test(String(text ?? '').trim());
 
@@ -133,6 +152,8 @@ export function foldState(notes, same0 = (a, b) => a === b, { lastPos = null } =
     const same = (a, b) => { const k = `${a}\u0001${b}`; let v = seen.get(k); if (v === undefined) { v = same0(a, b); seen.set(k, v); } return v; };
     const out = [];
     for (const n0 of [...notes].sort((a, b) => a.pos - b.pos || (a.id ?? 0) - (b.id ?? 0))) {
+        // 前台时段由 timeline 按相邻楼核对；看一眼的备料只沿用它自己已核过的原句。
+        if (n0.source === 'status' && n0.aspect === '时段') continue;
         const n = movedAway(n0, notes, same);
         if (!n) continue;
         const i = out.findIndex(o => o.aspect === n.aspect && same(o.who, n.who));

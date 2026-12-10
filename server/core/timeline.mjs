@@ -3,7 +3,7 @@
 // （存在那条消息的附加字段 extra.rp_day 里，跟着聊天文件走；同步时带过来，见 store.sync）。
 // 拿不准的（记账标了"拿不准"、叙述里有强线索但没记成跨天、天黑以后又写到了早上）不推进，挂问号等用户点。
 // 时段是软信息：开局单写的开场时段 → 跨天那句写的 → 记账写的"时段" → 此刻的样子报的时段（state.mjs）→ 叙述里写到的（只认叙述、只往后走）。
-// 认跨天的权威（章程 I1）：用户手点 > 记账"时间"记录（写明了的）> 此刻的样子报的"第二天·早上"（noteMarks）> 叙述硬词（timeSkipIn）。
+// 认跨格：用户手点 > 明确的记账时间 > 前台状态板 > 看一眼及叙述线索。
 // 天气：开局单"时间"那一格给的几种、各占几成，每天由程序掷——同一局同一天怎么重来都一样，连着几天多半一样；聊天里写到了天气，以聊天为准。
 // 题材无关：日期、天气、时段都来自开局单和聊天。
 // 时间尺度（章程 G2）：开局单"时间"那一格写了"尺度"（按年、按月、按小时走，一格里分哪几段）的，"第几天"就是第几年／第几个月，
@@ -176,22 +176,41 @@ export function noteTime(text, timeScale = null) {
 
 // "时间"记录写明了过了多久（不是"不明""拿不准"）
 const UNCLEAR = /不明|不清|不详|未知|拿不准|说不准|不确定|看不出/;
+const VAGUE_ELAPSED = /若干|[数几](?:天|日|年|载|个?月|旬|个?星期|周|个?小时)/;
 const explicitRec = r => !r.cancel && !r.provisional && !r.manual && !r.absence
     && (Array.isArray(r.clock?.evidence) || (!r.clock?.unsure && String(r.elapsed ?? '').trim() !== '' && !UNCLEAR.test(String(r.elapsed))));
+const hasLedgerAt = (timeRecs, pos) => timeRecs.some(r => explicitRec(r) && Math.abs(r.pos - pos) <= 3);
 
 // 此刻的样子报了"跨了几格"的那几条，折成跨天的记号（marks 里的一种，fromNote）。权威排在记账"时间"记录之后、叙述硬词之前：
 //   · 前后三条以内有记账写明了过了多久的，以记账为准（对得上不动，对不上照记账；note 的时段照旧在 timeline 里用）；
 //   · 挨着的上一条时段报的也是同一个"第二天"、时段没往回走的：还是同一格（模型照抄了前一条的天数），不再算一次。
 // notes：stateNotesOf 给的（带 pos）；timeRecs：看得见的"时间"记录。
+const statusTimes = notes => notes.filter(n => n?.source === 'status' && n.aspect === '时段');
+const statusCrossings = status => new Set(status.filter(n => n.statusCross).map(n => n.pos));
+
+export function timeRecordsWithStatus(timeRecs, notes) {
+    const vagueAt = new Set(statusTimes(notes).filter(n => n.statusVague).map(n => n.pos));
+    return vagueAt.size ? timeRecs.filter(r => !vagueAt.has(r.pos) || Array.isArray(r.clock?.evidence)
+        || !VAGUE_ELAPSED.test(String(r.elapsed ?? '')) || r.manual || r.cancel || r.absence) : timeRecs;
+}
+
 export function noteMarks(notes = [], timeRecs = [], timeScale = null, isDone = () => false) {
     const ts = scaleOf(timeScale), rank = p => ts.parts.indexOf(p);
-    const list = (notes ?? []).filter(n => n?.aspect === '时段' && n.text && Number.isFinite(n.pos)).sort((a, b) => a.pos - b.pos || (a.id ?? 0) - (b.id ?? 0));
+    const status = statusTimes(notes ?? []);
+    const covered = statusCrossings(status);
+    const list = (notes ?? []).filter(n => n?.aspect === '时段' && n.text && Number.isFinite(n.pos) && n.source !== 'status').sort((a, b) => a.pos - b.pos || (a.id ?? 0) - (b.id ?? 0));
     const out = [];
+    // 状态板报的是这条相对上一条的跳时，每一条单独算；看一眼可能复述已记的跨度。
+    for (const n of status) {
+        if (n.statusCross !== 'advance' || hasLedgerAt(timeRecs, n.pos)) continue;
+        const part = ts.parts.includes(n.statusPart) ? n.statusPart : null;
+        out.push({ pos: n.pos, units: 1, part, elapsed: n.text, fromNote: true, fromStatus: true, provisional: false });
+    }
     let prev = null;
     for (const n of list) {
         const nt = noteTime(n.text, ts);
         const dup = nt.units > 0 && prev?.word && prev.word === nt.word && (nt.part == null || prev.part == null || rank(nt.part) >= rank(prev.part));
-        if (nt.units > 0 && !dup && !timeRecs.some(r => explicitRec(r) && Math.abs(r.pos - n.pos) <= 3))
+        if (nt.units > 0 && !dup && !hasLedgerAt(timeRecs, n.pos) && !covered.has(n.pos))
             out.push({ pos: n.pos, units: nt.units, part: nt.part, elapsed: n.text, fromNote: true, provisional: !isDone(n.pos) });
         prev = nt;
     }
@@ -199,14 +218,18 @@ export function noteMarks(notes = [], timeRecs = [], timeScale = null, isDone = 
 }
 // marks 里换上这几条（可以重复调，先去掉旧的 fromNote）；note 跨了天的，三条以内叙述硬词临时认的跳转让给 note。
 export function withNoteMarks(marks = [], notes = [], timeRecs = [], timeScale = null, isDone = () => false) {
-    const heads = (marks ?? []).filter(m => m.fromHeader && !timeRecs.some(r => explicitRec(r) && Math.abs(r.pos - m.pos) <= 3));
-    const nm = noteMarks(notes, timeRecs, timeScale, isDone).filter(n => !heads.some(h => Math.abs(h.pos - n.pos) <= 3 && h.units > 0));
+    const covered = statusCrossings(statusTimes(notes ?? []));
+    const heads = (marks ?? []).filter(m => m.fromHeader && !(m.units > 0 && covered.has(m.pos))
+        && !timeRecs.some(r => explicitRec(r) && Math.abs(r.pos - m.pos) <= 3));
+    // 先保留明确的记账证据。状态板直接随回复落地，比另一次读正文更贴近原场景。
+    const nm = noteMarks(notes, timeRecs, timeScale, isDone).filter(n => n.fromStatus || !heads.some(h => Math.abs(h.pos - n.pos) <= 3 && h.units > 0));
     const base = (marks ?? []).filter(m => !m.fromNote && (!m.fromHeader || heads.includes(m))
-        && !(m.provisional && !m.manual && !m.absence && !m.fromHeader && [...nm, ...heads.filter(h => h.units > 0)].some(x => Math.abs(x.pos - m.pos) <= 3)));
+        && !(m.provisional && !m.manual && !m.absence && !m.fromHeader
+            && (covered.has(m.pos) || [...nm, ...heads.filter(h => h.units > 0)].some(x => Math.abs(x.pos - m.pos) <= 3))));
     return [...base, ...nm];
 }
 // 一条消息上报的时段（取最晚记下的那笔）
-const notePartAt = (notes, pos, ts) => { const n = (notes ?? []).filter(x => x?.aspect === '时段' && x.pos === pos).at(-1); return n ? noteTime(n.text, ts).part : null; };
+const notePartAt = (notes, pos, ts) => { const n = (notes ?? []).findLast(x => x?.aspect === '时段' && x.pos === pos && x.source !== 'status'); return n ? noteTime(n.text, ts).part : null; };
 
 // 日期：开局单写的开场日期（YYYY-MM-DD）往后数 day 天。认不出就 null。
 export const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
@@ -293,11 +316,13 @@ export function timeline({ messages = [], timeRecs = [], marks = [], notes = [],
     const partOf_ = t => partOf(t, ts), canonicalPart_ = t => canonicalPart(t, ts);
     const lastPos = messages.at(-1)?.pos ?? 0;
     const doneAt = new Map(messages.map(m => [m.pos, isDone(m)]));
-    const inputs = [...timeRecs, ...(noteDays ? withNoteMarks(marks, notes, timeRecs, ts, pos => doneAt.get(pos) === true) : marks)];
+    timeRecs = timeRecordsWithStatus(timeRecs, notes);
+    const statusByPos = new Map(statusTimes(notes).map(n => [n.pos, n]));
+    const inputs = [...(base ? [] : timeRecs), ...(noteDays ? withNoteMarks(marks, notes, timeRecs, ts, pos => doneAt.get(pos) === true) : marks)];
     const delta = dayIndex(inputs, lastPos, ts, { start });
     // 暂定视图只折未确认线索；已确认日期和时段直接采用同一次确认折叠。
     const resets = base?.rows.filter(r => /^(?:d:|day|same)/.test(String(r.mark ?? ''))) ?? [];
-    const dayOf = !base ? delta : pos => {
+    let dayOf = !base ? delta : pos => {
         const reset = resets.filter(r => r.pos <= pos).at(-1)?.pos;
         return base.dayOf(pos) + delta(pos) - (reset == null ? 0 : delta(reset));
     };
@@ -306,18 +331,37 @@ export function timeline({ messages = [], timeRecs = [], marks = [], notes = [],
     let part = canonicalPart_(start?.时段), coarsePart = /^(?:大)?白天$/.test(start?.时段 ?? '') ? '白天' : null, prev = 0;
     const rows = [];
     for (const m of messages) {
-        const day = dayOf(m.pos);
-        const crossed = day !== prev;   // 用户把第几天往回改了也算换了一天
-        if (crossed) coarsePart = null;
+        let day = dayOf(m.pos);
         const previousPart = part;
         const recs = timeRecs.filter(r => r.pos === m.pos);
+        const status = statusByPos.get(m.pos);
+        const frontPart = ts.parts.includes(status?.statusPart) ? status.statusPart : null;
+        const saidJump = status?.statusCross === 'advance' || status?.statusCross === 'vague';
+        const recordPart = canonicalPart_(recs.find(r => r.clock?.part)?.clock.part) ?? recs.map(r => partOf_(r.elapsed)).find(Boolean);
+        const confirmedRow = base?.rows.find(r => r.pos === m.pos);
+        const manualDay = /^(?:day|same|d:\d+)(?:@|$)/.test(m.mark ?? '');
+        let statusRollover = confirmedRow?.statusRollover;
+        const previousStatusPart = previousPart === '凌晨' ? '深夜' : previousPart;
+        if (!base && ts.unit === '天' && day === prev && frontPart && rank(frontPart) < rank(previousStatusPart)
+            && !saidJump && !recordPart && !manualDay && !hasLedgerAt(timeRecs, m.pos)) {
+            // 让推断也经过日序主件，手动取消和后面指定的日期仍然能改回去。
+            const rollover = { pos: m.pos, units: 1, part: frontPart };
+            const next = dayIndex([...inputs, rollover], lastPos, ts, { start });
+            if (next(m.pos) > prev) {
+                inputs.push(rollover);
+                dayOf = next;
+                day = next(m.pos);
+                statusRollover = { previous: previousPart, reported: frontPart };
+            }
+        }
+        const crossed = day !== prev;   // 用户把第几天往回改了也算换了一天
+        if (crossed) coarsePart = null;
         if (crossed) {
             // 跨天那句写了时段的照它；"一夜过去""天亮了""醒来"这种算早上；"三天后"这种不知道几点
             const said = inputs.filter(r => !r.cancel && Math.abs(r.pos - m.pos) <= 3)
                 .map(r => r.clock?.part || r.part || partOf_(r.elapsed) || partOf_(r.text)).find(Boolean);
             part = canonicalPart_(said) ?? (ts.isDay && day - prev === 1 && /一夜|天亮|醒|次日|第二天|翌日|隔天/.test(inputs.filter(r => Math.abs(r.pos - m.pos) <= 3).map(r => `${r.elapsed ?? ''}${r.text ?? ''}`).join('')) ? '早上' : null);
         }
-        const confirmedRow = base?.rows.find(r => r.pos === m.pos);
         const priorConfirmed = base?.rows.filter(r => r.pos < m.pos).at(-1);
         if (confirmedRow && (!crossed || confirmedRow.crossed) && (!priorConfirmed || confirmedRow.crossed
             || confirmedRow.part !== priorConfirmed.part || confirmedRow.coarsePart !== priorConfirmed.coarsePart)) {
@@ -326,11 +370,10 @@ export function timeline({ messages = [], timeRecs = [], marks = [], notes = [],
         let unsure = dayOf.pending.find(x => x.pos === m.pos)?.reason ?? null;
         // 这条上记账写的时段 → 记账"过了多久"里写到的（"次日上午十点"）→ 此刻的样子报的时段 → 叙述里写到的
         const header = inputs.find(r => r.fromHeader && r.pos === m.pos)?.part;
-        const recordPart = canonicalPart_(recs.find(r => r.clock?.part)?.clock.part) ?? recs.map(r => partOf_(r.elapsed)).find(Boolean);
-        const firm = recordPart ?? header ?? notePartAt(notes, m.pos, ts);
+        const firm = recordPart ?? frontPart ?? header ?? notePartAt(notes, m.pos, ts);
         const cue = firm ?? clockCue(m.text, ts);
         if (cue) {
-            if ((header && !recordPart) || part == null || rank(cue) >= rank(part)) part = cue;
+            if ((!recordPart && (frontPart || header)) || part == null || rank(cue) >= rank(part)) part = cue;
             // 天黑以后又写到了早上、上午，又没算跨天：多半漏了一天
             else if (!crossed && ts.isDay && rank(part) >= rank('晚上') && rank(cue) <= rank('上午') && !m.mark) unsure = '天黑以后又写到了早上';
             else if (!crossed && ts.isDay && firm) unsure = '同日时段向前冲突，待确认';
@@ -341,8 +384,8 @@ export function timeline({ messages = [], timeRecs = [], marks = [], notes = [],
         const later = unsure || firm ? null : laterCue(m.text, part, ts);
         if (later) part = later;
         const coarse = recs.some(r => /^(?:大)?白天$/.test(r.clock?.part ?? ''))
-            || /^(?:大)?白天$/.test((notes.filter(n => n.pos === m.pos && n.aspect === '时段').at(-1)?.text ?? ''))
-            || /(?:^|[（(。！？，,])(?:此刻是|现在是|已是)?大白天/.test(narrationOf(m.text));
+            || (!frontPart && (/^(?:大)?白天$/.test(notes.findLast(n => n.pos === m.pos && n.aspect === '时段' && n.source !== 'status')?.text ?? '')
+                || /(?:^|[（(。！？，,])(?:此刻是|现在是|已是)?大白天/.test(narrationOf(m.text))));
         if (coarse) {
             if (part && ['晚上', '深夜', '凌晨'].includes(part) && !crossed) unsure = '白天与夜间证据冲突，待确认';
             part = null; coarsePart = '白天';
@@ -351,10 +394,13 @@ export function timeline({ messages = [], timeRecs = [], marks = [], notes = [],
         const manual = canonicalPart_(String(m.mark ?? '').split('@')[1] ?? '');
         if (manual) { part = manual; coarsePart = null; unsure = null; }
         if (!m.mark && recs.some(r => r.clock?.unsure)) unsure = '记账拿不准时间是不是往前走了';
-        if (!m.mark && !crossed && !unsure && isDone(m)
+        if (!m.mark && !crossed && !unsure && !status?.statusCross && isDone(m)
             && timeSkipIn(m.text, { previousPart })
             && !counted(m.pos)) unsure = `写着时间往前走了，没算成新的一${ts.word}`;
-        rows.push({ pos: m.pos, fp: m.fp, ...(m.sent_at != null ? { sentAt: m.sent_at } : {}), day, part, coarsePart, crossed, unsure, provisional: !isDone(m) || inputs.some(r => r.pos === m.pos && r.provisional) || !!(confirmedRow && (day !== confirmedRow.day || part !== confirmedRow.part || coarsePart !== confirmedRow.coarsePart)), mark: m.mark ?? null });
+        const statusHint = statusRollover ? `第 ${m.pos + 1} 楼时段往回走，按过了一夜算；不对的话在改日期那里改回来`
+            : status?.statusVague && !manualDay ? `正文跳过了${status.statusVague}，请在改日期那里补上具体数` : null;
+        rows.push({ pos: m.pos, fp: m.fp, ...(m.sent_at != null ? { sentAt: m.sent_at } : {}), day, part, coarsePart, crossed, unsure, provisional: !isDone(m) || inputs.some(r => r.pos === m.pos && r.provisional) || !!(confirmedRow && (day !== confirmedRow.day || part !== confirmedRow.part || coarsePart !== confirmedRow.coarsePart)), mark: m.mark ?? null,
+            ...(statusHint ? { statusHint } : {}), ...(statusRollover ? { statusRollover } : {}) });
         prev = day;
     }
     const today = dayOf(lastPos + 0.5);
@@ -455,6 +501,7 @@ export function labelsOf(tl, start = null, { seed = '', notes = [] } = {}) {
         if (first || r.crossed) out.push({ pos: r.pos, fp: r.fp, label: `${join(week, brief)}${r.provisional ? '（暂定）' : ''}`, kind: 'day', mark: r.mark, unsure: r.unsure, full });
         else if (r.unsure) out.push({ pos: r.pos, fp: r.fp, label: `${short} ？`, kind: 'unsure', mark: r.mark, unsure: r.unsure, full });
         else out.push({ pos: r.pos, fp: r.fp, label: `${short}${r.provisional ? '（暂定）' : ''}`, kind: r.mark ? 'mark' : r.part && r.part !== lastPart ? 'part' : 'plain', mark: r.mark, full });
+        if (r.statusHint) out.at(-1).statusHint = r.statusHint;
         lastPart = r.part;
     });
     return out;

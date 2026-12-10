@@ -1,5 +1,6 @@
 // 联系候选不是实施事实；模型只回编号，身份及证据版本由程序核验。
 import { createHash } from 'node:crypto';
+import { trackModelWaits } from './request-timing.mjs';
 import { contactCandidates } from './arrival.mjs';
 import { resolveIdentity, identityRoster } from './cast.mjs';
 import { normalizeRelations, personOf } from './relations.mjs';
@@ -273,7 +274,7 @@ export function createContactVerifier({ store, complete }) {
         const key = keyOf(snapshot), saved = read(store, key);
         if (saved?.version === snapshot.version) return Promise.resolve(saved);
         if (busy.has(key)) return busy.get(key);
-        const work = Promise.resolve().then(async () => {
+        const work = trackModelWaits(() => Promise.resolve().then(async () => {
             let results, reason = null;
             try {
                 if (snapshot.text.length > 12000 || snapshot.candidates.length > 24) throw new Error('判定材料超出短任务预算');
@@ -294,7 +295,7 @@ export function createContactVerifier({ store, complete }) {
             }
             store.logEvent?.(chatKey, 'contact_verdict', value);
             return previous?.results?.some(r => r.state === '成立') ? previous : value;
-        }).finally(() => busy.delete(key));
+        }).finally(() => busy.delete(key)));
         busy.set(key, work);
         return work;
     }

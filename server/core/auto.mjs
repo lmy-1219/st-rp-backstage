@@ -561,7 +561,7 @@ export function knockNow(store, records, chatKey, { present = [], timeline = nul
 }
 
 // 叩门时已经按叩门那条接了进场（main.autoTurn：进场那份理好了就先记，他那条写出来时记录已经在）
-const knockEntry = (store, chatKey, k) => read(store, `arrivals:${chatKey}`, []).find(e => e?.knock && sameFor(store,chatKey,e, k) && sameSource({ pos: num(e.at), fp: e.fp }, { pos: num(k.at), fp: k.fp })) ?? null;
+export const knockEntry = (store, chatKey, k) => read(store, `arrivals:${chatKey}`, []).find(e => e?.knock && sameFor(store,chatKey,e, k) && sameSource({ pos: num(e.at), fp: e.fp }, { pos: num(k.at), fp: k.fp })) ?? null;
 // 候着的那条没写出来（挂的那条没了、那儿换成了别人在说）：叩门时记的那次进场撤掉
 function dropKnockArrival(store, chatKey, k) {
     const list = readRaw(store, `arrivals:${chatKey}`, []);
@@ -589,6 +589,7 @@ export function beginKnock(store, chatKey, k) {
     const basisDay = k.basisDay ?? store.confirmedDayAt?.(chatKey, k.at - 1) ?? timelineFor(store, null, chatKey).firmToday;
     const pending = { who: k.who, avatar: k.avatar ?? null, way: k.way, mode: k.mode ?? modeOf(k.way), at: k.at, fp: k.fp, through:k.at-1, sourceVersion:sourceVersion(store,chatKey,k.at-1), basisDay, source: k.source ?? null, sourceStep: sourceStep(store, chatKey, k), label: k.label ?? '', since: Date.now() };
     if (k.handoff) pending.handoff = k.handoff;
+    if (k.needsBrief) pending.needsBrief = true;
     const chat = store.requireChat(chatKey), raw = store.relationsOf?.(setupKeyOfChat(store, chat));
     const names = (store.getCast(setupKeyOfChat(store, chat)) ?? []).map(p => p.name);
     // 联系候选可能排在 named 前面；进场会消费 arrival_request，先把可核实的请求随这次叩门留下。
@@ -599,6 +600,19 @@ export function beginKnock(store, chatKey, k) {
     if(['contact','pocket'].includes(k.source?.type))pending.sourceBasis={version:sourceVersion(store,chatKey,-1),rows:store.currentMessages(chatKey).filter(m=>m.pos<k.at).map(m=>({pos:m.pos,fp:m.fp,...(m.sid?{sid:m.sid}:{}),hidden:!!m.hidden,mark:m.boardMark??null}))};
     write(store, PENDING(chatKey), pending);
     return pending;
+}
+
+export function confirmKnockBrief(store, chatKey, expected) {
+    const current = pendingKnock(store, chatKey);
+    if (!current || current.since !== expected.since || current.avatar !== expected.avatar
+        || current.sourceVersion !== expected.sourceVersion
+        || !sameSource({ pos: current.at, fp: current.fp }, { pos: expected.at, fp: expected.fp })) return null;
+    if (current.needsBrief) {
+        const { needsBrief, ...ready } = current;
+        write(store, PENDING(chatKey), ready);
+        return ready;
+    }
+    return current;
 }
 
 // 快捷按钮（方案第二节第 3 条）：接／让他进来＝进场，不理＝作废；写在他这次叩门上，状态机先看它
@@ -661,20 +675,33 @@ export async function knockAdvance(store, records, chatKey, { arrive = null, jud
     let knocks = knocksOf(store, chatKey);
     // 1. 候着的那条写出来了没有：写出来了就记成叩门、进场那份接上（他从那条起远程、或在门口候着）；挂的那条没了、或者那儿换成了别人在说，就没发生过
     const pending = pendingKnock(store, chatKey);
+    const raw = store.getRawMeta ?? store.getMeta;
+    const version = sourceVersion(store, chatKey);
+    let savedPending = raw(PENDING(chatKey)), savedKnocks = raw(KNOCKS(chatKey));
+    const current = () => sourceVersion(store, chatKey) === version
+        && raw(PENDING(chatKey)) === savedPending && raw(KNOCKS(chatKey)) === savedKnocks;
+    const stale = () => ({ ...out, entered: [], lapsed: [], gone: [], review: '叩门核对来源已改变，待复核' });
     if (pending) {
         const anchored = sameText(messages.find(m => m.pos === pending.at - 1)?.fp, pending.fp);
         const his = isHis(messages.find(m => m.pos === pending.at), pending);
         if (!anchored || (messages.some(m => m.pos >= pending.at) && !his)) { write(store, PENDING(chatKey), null); dropKnockArrival(store, chatKey, pending); }
         else if (his) {
             const k = { who: pending.who, avatar: pending.avatar ?? null, way: pending.way, at: pending.at, fp: pending.fp, basisDay: pending.basisDay, source: pending.source ?? null, sourceStep: pending.sourceStep ?? null, ...(pending.playerRequest ? { playerRequest: pending.playerRequest } : {}), verdicts: {} };
+            // 缺进场记录时先补。限时未能复核的继续留在原候叩，供下一次重试。
+            if (arrive && !knockEntry(store, chatKey, k)) {
+                let result;
+                try { result = await arrive({ chatKey, who: k.who, avatar: k.avatar, mode: pending.mode ?? modeOf(k.way), way: k.way, anchor: { at: k.at, fp: k.fp }, knock: true, current }); }
+                catch { result = { ok: false, why: '叩门进场核对未完成，待复核' }; }
+                if (!current()) return stale();
+                if (result?.ok === false) return { ...out, review: result.why };
+            }
             knocks = [...knocks, k];
             writeKnocks(store, chatKey, knocks);
             write(store, PENDING(chatKey), null);
             out.finalized = k;
-            // 叩门时没来得及接进场的（没有挂在这条上的进场记录）这时接：他从这条起远程、或在门口候着
-            if (arrive && !knockEntry(store, chatKey, k)) try { await arrive({ chatKey, who: k.who, avatar: k.avatar, mode: pending.mode ?? modeOf(k.way), way: k.way, anchor: { at: k.at, fp: k.fp }, knock: true }); } catch {}
         }
     }
+    savedPending = raw(PENDING(chatKey)); savedKnocks = raw(KNOCKS(chatKey));
     if (!knocks.length) return out;
     const opts = { messages, knocks, userName, roster, relations, rowAt, parts: tl.parts, maxTurns: auto.maxTurns };
     const stateOf = k => (k.forced ? { state: k.forced, why: '玩家点了按钮', decided: k.forcedAt ?? { pos: messages.at(-1)?.pos, fp: messages.at(-1)?.fp }, asks: [] } : knockState(k, { ...opts, sourceLive: store.knockLiveFor?.(chatKey) }));
@@ -686,27 +713,35 @@ export async function knockAdvance(store, records, chatKey, { arrive = null, jud
         // 两句没回里有认不出的，也先问：第二句其实是在回他，就该进场不该作废
         if (['候着', '作废'].includes(s.state) && s.asks?.length && judge) {
             const knockText = String(messages.find(m => m.pos === s.message?.pos)?.text ?? '');
-            let changed = false;
+            let changed = false, deferred = false;
             for (const a of s.asks) {
                 const key = `${a.pos}:${a.fp}`;
                 if (k.verdicts && Object.prototype.hasOwnProperty.call(k.verdicts, key)) continue;
                 let v = null;
-                try { v = await judge({ chatKey, who: k.who, way: k.way, knock: knockText, text: a.text }); } catch {}
+                try { v = await judge({ chatKey, who: k.who, way: k.way, knock: knockText, text: a.text }); }
+                catch (error) { deferred = error?.name === 'TimeoutError'; }
+                if (!current()) return stale();
+                if (deferred) break;
                 if (v === true || v === false) { k.verdicts = { ...(k.verdicts ?? {}), [key]: v }; changed = true; }
+            }
+            if (deferred) {
+                out.review = '叩门回应核对未完成，待复核';
+                keep.push(k);
+                continue;
             }
             if (changed) s = stateOf(k);
         }
         if (s.state === '进场') {
             k.entered = { pos: s.decided?.pos ?? null, fp: s.decided?.fp ?? null, why: s.why };
-            if (k.way === '上门') dropAwayPlan(store, chatKey, k.who, { at: k.at, fp: k.fp, who: k.who, avatar: k.avatar }, k.avatar ?? null);
             out.entered.push(k);
         } else if (s.state === '作废') {
             k.lapsed = { pos: s.decided?.pos ?? null, fp: s.decided?.fp ?? null, why: s.why };
-            lapseKnock(store, records, chatKey, k, ctx);
             out.lapsed.push(k);
         } else if (s.state === '没发生') { out.gone.push(k); continue; }
         keep.push(k);
     }
+    for (const k of out.entered) if (k.way === '上门') dropAwayPlan(store, chatKey, k.who, { at: k.at, fp: k.fp, who: k.who, avatar: k.avatar }, k.avatar ?? null);
+    for (const k of out.lapsed) lapseKnock(store, records, chatKey, k, ctx);
     writeKnocks(store, chatKey, keep);
     return out;
 }

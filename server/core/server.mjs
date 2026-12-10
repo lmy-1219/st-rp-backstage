@@ -74,6 +74,7 @@ function readSeq(seq) {
             ...(Number.isInteger(x.w) && x.w >= 0 && x.w < 10000 ? { w: x.w } : {}),
             ...(Object.hasOwn(x, 'swipes') ? { swipes: x.swipes } : {}), ...(validMark(x.k) ? { k: x.k } : {}),
             ...(typeof x.b === 'string' && x.b.length <= 4000 ? { b: x.b } : {}),
+            ...(typeof x.status?.raw === 'string' && x.status.raw.length <= 220 ? { status: { raw: x.status.raw, fp: x.status.fp } } : {}),
             ...(v1 ? { v: Object.hasOwn(x, 'v') ? visibilityTag(x.v) : false } : {}),
             // i：这一楼的 rpeSourceId（T168，「来源有效」主件按它认楼；版号就是 w）
             ...(typeof x.i === 'string' && x.i.trim() && x.i.length <= 128 ? { i: x.i } : {}),
@@ -271,6 +272,13 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
                 anchors: b.anchors && typeof b.anchors === 'object' ? b.anchors : null,
                 confirmFloor: Number.isSafeInteger(b.confirmFloor) && b.confirmFloor >= 0 ? b.confirmFloor : null,
             }));
+            if (result.statusChanged?.length) try {
+                const changed = new Set(result.statusChanged);
+                const clock = timelineFor(store, records, chatKey);
+                for (const row of clock.rows) if (changed.has(row.pos) && row.statusRollover) {
+                    store.logEvent(chatKey, 'status_part_rollover', { pos: row.pos, ...row.statusRollover });
+                }
+            } catch (error) { log('status_part_check_failed', { chatKey, message: error.message }); }
             if (result.committed) syncDoorHandoffs(store, records, chatKey, b.doorHandoffs);
             // 开局单"人物开场状态"里要记成记录的那几类（约定、欠账、名声、手头的事）落到第一条消息上；开局单没变就不动（opening.mjs）
             if (result.committed && records) try { ensureOpening(store, records, b.chatKey); } catch {}

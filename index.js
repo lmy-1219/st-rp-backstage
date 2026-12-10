@@ -4,7 +4,7 @@
 // ③ 设置面板里的开关与状态。后台连不上时什么都不做，ST 照常。
 import { visibleTo, filterVisible, knockHtml, autoDoorHtml, guideHtml, guideStaleOn, guideClosed, freshDoorNotices, soloDoorToast, createArrivalBatcher, sealArrival, sealedHolds, unsealArrival, sortArrivals, arrivalToastLines, unmutedMembers, autoTurnEnabled, playerTyping, automodeHintDue, applyLeaveEvent, classify, openSegment, closeSegment, residentFromStart, ensureCameraPresence, repairResidentSegment, restoreSegment, runLeaveAttempt, leaveRetryView } from './sync.mjs';   // 自动进离场与调度（1c）：谁看得见、候着那一行
 import { removedMembers, speakerOf, fingerprintMessage, buildSequence, batches, keepRecentRounds, olderReplies, filterLore, planPlacement, SLOT_MACROS, CAMERA_FLAG, cameraPromptPlan, cameraBookPlan, cardNamedInGroup, isCamera, setCamera, loreHash, narratorSaysI, namedIn, doorMark, captureDoorHandoff, doorHandoffs, doorHtml, cameraJoinPoint, addedMembers, arriveOpts, personaPayload, createPersonaWatch } from './sync.mjs';
-import { observeManualLeaveCommand, visibilityTag, inUse, activeRoster, CALL_AUDIENCES } from './sync.mjs';
+import { observeManualLeaveCommand, visibilityTag, inUse, activeRoster, CALL_AUDIENCES, presetSlots, statusPrompt, captureStatusBoard } from './sync.mjs';
 import { cutByPresence, storyTimeAt, windowAnchors, registerBoardOverlay, registerPreparationOverlay, ledgerFrozen, cutFuture, claimBranch, unclaimedBranch, presentAt, openingSpeakers } from './presence.mjs';
 import { importLegacyPresence } from './presence-import.mjs';
 import { confirmedSync, presentAvatars, historyAnchors as pickHistoryAnchors, writeManual, verifyManual, muteAlignment, groupMuteAlignment, confirmedFloor, confirmFloorCheck, previewRows, confirmPanelModel, confirmLineHtml, writeConfirm, captureConfirm, verifyConfirm, revertConfirm } from './presence-confirm.mjs';
@@ -14,7 +14,7 @@ import { failureView, setStage, stageHtml, cardChoiceHtml } from './lifecycle.mj
 import { fillIds, needsIds, uniqueIds, sameText } from './source-valid.mjs';
 
 const MODULE = 'rp_emergence';
-const KEYS = { rule: 'rp_emergence_rule', slot: 'rp_emergence_slot', mid: 'rp_emergence_mid', recall: 'rp_emergence_recall', world: 'rp_emergence_world' };
+const KEYS = { rule: 'rp_emergence_rule', slot: 'rp_emergence_slot', mid: 'rp_emergence_mid', recall: 'rp_emergence_recall', world: 'rp_emergence_world', status: 'rp_emergence_status' };
 const INJECT_TYPES = new Set(['normal', 'swipe', 'regenerate', 'continue']);
 const hostWrites = new Set(['saveChat', 'saveMetadata', 'saveChatConditional', 'saveChatDebounced', 'saveMetadataDebounced', 'saveGroupChat']);
 function writeST(apply, group) {
@@ -30,11 +30,11 @@ const ctx = () => new Proxy(SillyTavern.getContext(), { get(target, name) {
 } });
 
 // ---------- 那一格的几块在提示词里放哪（D-116） ----------
-// 每一块是一个宏（{{rpe_rule}} {{rpe_base}} {{rpe_mid}} {{rpe_recall}} {{rpe_now}}），值在每次生成前由拦截器填、生成完就清。
+// 后台材料的宏在每次生成前由拦截器填、生成完就清；状态板从当前窗口直接取。
 // 用户把写着这些宏的条目放进 ST 的"提示词管理"（面板上一键加），就能像别的条目一样拖拽、改深度、在外面加自己的话；
 // 当前预设里没有的那几块，按面板"提示词位置"里设的位置用扩展提示放。
 const live = Object.fromEntries(SLOT_MACROS.map(k => [k, '']));
-const readMacro = k => () => live[k] && state.livePermission?.() ? live[k] : '';
+const readMacro = k => k === 'status' ? () => statusContent(ctx()) : () => live[k] && state.livePermission?.() ? live[k] : '';
 for (const k of SLOT_MACROS) { try { ctx().registerMacro?.(`rpe_${k}`, readMacro(k), '后台那一格（RP：幕后）'); } catch { /* 兼容旧版 ST */ } }
 // {{rpe_soft}}：展开成空。开：身体决定权与防贬低提醒；关：只按本人状态照常相处；无标记：兼容开。
 try { ctx().registerMacro?.('rpe_soft', () => '', '记号：收着点开时提醒身体决定权与防贬低；关时照常相处；无标记兼容开（RP：幕后）'); } catch { /* 老版本 ST 没有宏 */ }
@@ -55,6 +55,7 @@ export const BLOCKS = [
     { id: 'rpe_recall', name: 'RP：幕后·想起的', content: '{{rpe_recall}}', position: 0, before: 'chatHistory', help: '和眼下有关、想起来的：那几场经过、旧事、现状、惦记着的、眼下让他想起的以前那一回、行情和账（放在聊天记录之前）' },
     { id: 'rpe_mid', name: 'RP：幕后·口袋', content: '{{rpe_mid}}', position: 1, depth: 4, help: '后台排的、由他挑时候的事（幕后口袋）：放在最近两轮之前' },
     { id: 'rpe_now', name: 'RP：幕后·这一轮', content: '{{rpe_now}}', position: 1, depth: 4, help: '这一轮的事：今天说好的、玩家伸手接了的、兴头、有人来找、回来那一段、怎么接的提醒' },
+    { id: 'rpe_status', name: 'RP：幕后·状态板', content: '{{rpe_status}}', position: 1, depth: 0, help: '让模型在正文末尾报时段、玩家地点、睡醒和跳时，供幕后更新日期与镜头' },
 ];
 // 当前预设里开着的、写着我们的宏的条目 → 哪几块交给预设
 function coveredByPreset(identifiers = false) {
@@ -62,10 +63,10 @@ function coveredByPreset(identifiers = false) {
     if (!m?.serviceSettings || !m.activeCharacter) return out;
     const order = m.getPromptOrderForCharacter(m.activeCharacter);
     for (const p of m.serviceSettings.prompts ?? []) {
-        const found = String(p.content ?? '').match(/\{\{rpe_(rule|world|base|mid|recall|now)\}\}/g);
-        if (!found || !order.some(e => e.identifier === p.identifier && e.enabled)) continue;
+        const found = presetSlots(p.content);
+        if (!found.length || !order.some(e => e.identifier === p.identifier && e.enabled)) continue;
         if (identifiers) out.add(p.identifier);
-        else for (const x of found) out.add(x.slice(6, -2));
+        else for (const x of found) out.add(x);
     }
     return out;
 }
@@ -1547,7 +1548,7 @@ async function openPlaces() {
         }
         const fallback = BLOCKS.filter(b => !covered.has(b.id.slice(4)));
         box.innerHTML = `<h3>提示词位置</h3>
-            <p><small>后台每一轮给角色的材料分五块。把它们加进预设以后，就和预设里别的条目一样：在 ST 的提示词管理里拖拽定次序、改"插在聊天里"的深度、改角色，还可以在条目里宏的前后加自己的话。每个预设各存各的；换了没加过的预设，就按下面设的位置放。</small></p>
+            <p><small>把幕后提示词加进预设以后，可以在 ST 的提示词管理里拖拽定次序、改深度和角色，也可以在宏的前后加自己的话。每个预设各存各的；换了没加过的预设，就按下面设的位置放。</small></p>
             ${listHtml}
             <h4>旁白</h4>
             <p><small>旁白这一轮默认只保留聊天记录、世界书和后台场记。下面勾选的预设条目也会保留。</small></p>
@@ -1556,7 +1557,7 @@ async function openPlaces() {
             ${cameraBookRows}
             <p><small>如果 ST 关闭了“优先角色提示词／优先角色后历史指令”，或预设条目勾选了“禁止覆盖”，卡里的镜头定义不能替掉预设主提示词。</small></p>
             <div style="display:flex;gap:.4em;flex-wrap:wrap;margin:.5em 0"><button class="menu_button" data-p="camera-fill" type="button" title="补旁白主提示词，建议先备份原卡。">旁白卡补主提示词</button><button class="menu_button" data-p="camera-last" type="button" title="查看旁白请求，建议排错时用。">看旁白这一轮发了什么</button></div>
-            <h4>后台的五块</h4>
+            <h4>幕后提示词</h4>
             ${BLOCKS.map(b => {
                 const inPreset = covered.has(b.id.slice(4));
                 const d = places[b.id.slice(4)];
@@ -1604,11 +1605,12 @@ async function openPlaces() {
                 await c.getCharacters(); globalThis.toastr?.success('旁白卡的主提示词和后历史指令已补好。'); return;
             }
             if (act === 'add' && m?.activeCharacter) {
-                const ok = await c.callGenericPopup(`在当前预设里加这几个条目（已经有的不重复加）：${BLOCKS.map(b => `「${escapeHtml(b.name)}」`).join('、')}。背景放在主提示词后面（角色定义之前）；底子、想起的放在聊天记录之前（角色定义之后）；口袋、这一轮插在聊天里倒数第 4 条之前（最后四条消息连着给）。你的条目一个不动。加完可以在 ST 的提示词管理里随意拖、改。`, c.POPUP_TYPE.CONFIRM);
+                const addable = BLOCKS.filter(b => b.id !== 'rpe_status' || !covered.has('status'));
+                const ok = await c.callGenericPopup(`在当前预设里加这些条目（已经有的不重复加）：${addable.map(b => `「${escapeHtml(b.name)}」`).join('、')}。背景放在主提示词后面，底子、想起的放在聊天记录之前，口袋、这一轮插在倒数第 4 条之前，状态板放在聊天记录之后。加完可以在 ST 的提示词管理里调整。`, c.POPUP_TYPE.CONFIRM);
                 if (!ok) return;
                 const order = m.getPromptOrderForCharacter(m.activeCharacter);
                 let after = null;   // 插在聊天里的三块依次排在聊天记录后面
-                for (const b of BLOCKS) {
+                for (const b of addable) {
                     if (!m.serviceSettings.prompts.some(p => p.identifier === b.id)) {
                         m.addPrompt({ name: b.name, role: 'system', content: b.content, injection_position: b.position, injection_depth: b.depth ?? 4, injection_order: 100, forbid_overrides: false }, b.id);
                     }
@@ -2058,6 +2060,13 @@ function localTarget(c, window = state.loadedWindow, { requireHead = false } = {
         && ids.stChatId === window.ids.stChatId && (ids.groupId == null ? null : String(ids.groupId)) === window.ids.groupId
         && (ids.groupId == null ? now.characters?.[now.characterId]?.avatar === window.avatar : currentGroup(now)?.chat_id === ids.stChatId);
 }
+function statusActive(c) {
+    return !!state.chatKey && settings().enabled && state.opened && state.openedWindow === state.loadedWindow && state.status?.enabled !== false && localTarget(c);
+}
+function statusContent(c) {
+    // ST 的旧宏引擎可能先展开 user，再读扩展宏。这里直接用 ST 的当前玩家名。
+    return statusPrompt({ active: statusActive(c), user: c.name1 });
+}
 export function importCurrentPresence({ through, materials } = {}) {
     const c = ctx(), window = state.loadedWindow;
     if (!localTarget(c, window)) return null;
@@ -2282,7 +2291,7 @@ function permissionView(c, select = value => value) {
     const fallback = fallbackAvatar(c), meta = c.chatMetadata;
     const rows = c.chat.map(m => [speakerOf(m, fallback), !!m.is_user, m.name, String(m.mes ?? ''), m.send_date?.toString(),
         !!m.is_system, !!m.hidden, m.swipe_id ?? 0, m.swipes, visibilityTag(m.extra?.rp_vis), m.extra?.rp_board,
-        m.extra?.rp_day, m.extra?.rp_door, m.extra?.rpeArrival, m.extra?.rp_call_audience]);
+        m.extra?.rp_day, m.extra?.rp_door, m.extra?.rpeArrival, m.extra?.rp_call_audience, m.extra?.rp_status]);
     const cast = c.chat.some(m => m.extra?.rp_door) ? (state.boardCast ?? []).map(({ avatar, name, role }) => [avatar, name, role]) : null;
     return JSON.stringify(select([rows, members(c), cast, anchorMap(c), meta?.rpeBoardApplied]), (_, v) =>
         v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v);
@@ -3102,6 +3111,12 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
         isolateCameraPrompts(character);
         state.cameraGenerating = true;
     }
+    if (state.openedWindow && state.openedWindow === loadedWindow) {
+        const { puts } = planPlacement({ status: statusContent(c), covered: coveredByPreset(), places: settings().places ?? {} });
+        for (const [key, text, position, depth] of puts) {
+            c.setExtensionPrompt(KEYS[key], text, position, depth, false, 0, () => !windowChanged() && statusActive(ctx()) && !coveredByPreset().has('status'));
+        }
+    }
     // 组格前先让后台认得锚点那条（T080）：anchor 是你刚发的那句的指纹，后台不认得它就只能退回上一条，
     // "接住"这类交给谁的判定会记在上一轮的回复上，那句同步进来以后判定就失效。
     // 返工：锚点那条（连同它前面的）后台上次同步已经认得时不同步（左滑、续写、同一句下的第二个人）；
@@ -3351,7 +3366,7 @@ export function pendingTasks({ status = null, release = null, planStatus = null 
 export function pendingTasksHtml(rows) {
     return rows.map(r => `<div class="rpe-task"><span>${escapeHtml(r.text)}${r.note ? `<small>${escapeHtml(r.note)}</small>` : ''}</span><button type="button" class="menu_button" data-action="${escapeHtml(r.action)}"${r.action === 'plan-reroll' ? ' data-source="pending-reroll"' : ''} title="打开这项待办，建议看清原因再处理。">${escapeHtml(r.label)}</button></div>`).join('');
 }
-export function sceneCardHtml(board, roster = [], date = null, stale = false) {
+export function sceneCardHtml(board, roster = [], date = null, stale = false, timeHint = date?.statusHint) {
     if (!board) return '<p>场面尚未读取，请查看接入与读取状态。</p>';
     const labels = (date?.full || date?.label || '').split(' · ').filter(Boolean);
     // 有日历的标签依次是日期、日序、时段和天气，场面卡只显示日期、时段和天气。
@@ -3376,7 +3391,8 @@ export function sceneCardHtml(board, roster = [], date = null, stale = false) {
     // T166 前端破例（主窗批准）：后台场面表带 pending（正在进场／在门口／正在离开，区间还没写进去）时只显示一句说明；只读、只显示，不参与任何在场判断
     const PENDING_NOTE = { enter: '正在进场', door: '在门口等着', leave: '正在离开' };
     const notes = (board.people ?? []).filter(p => PENDING_NOTE[p.pending?.kind]).map(p => `${escapeHtml(p.name)}${PENDING_NOTE[p.pending.kind]}`).join('；');
-    return `${stale ? '<small>可能不是最新：场面读取失败，保留上次快照。</small>' : ''}<div class="rpe-scene-head"><b>镜头：${escapeHtml(board.place ?? '？')}</b><small>${escapeHtml(time)}</small></div><div class="rpe-people">${people || '<small>没有在场的人</small>'}</div>${notes ? `<small class="rpe-pending">${notes}（还没落定）</small>` : ''}`;
+    const hint = timeHint ? `<small class="rpe-pending">${escapeHtml(timeHint)}</small>` : '';
+    return `${stale ? '<small>可能不是最新：场面读取失败，保留上次快照。</small>' : ''}<div class="rpe-scene-head"><b>镜头：${escapeHtml(board.place ?? '？')}</b><small>${escapeHtml(time)}</small></div>${hint}<div class="rpe-people">${people || '<small>没有在场的人</small>'}</div>${notes ? `<small class="rpe-pending">${notes}（还没落定）</small>` : ''}`;
 }
 async function chooseCallAudience(avatar, mode) {
     if (!CALL_AUDIENCES.includes(mode)) return;
@@ -3785,7 +3801,7 @@ function mountPanel() {
             who.innerHTML = [...list.map(m => `<option value="${escapeHtml(m.avatar)}">${escapeHtml(m.name)}</option>`), ...(camIn ? [`<option value="${CAMERA_PICK}">旁白（镜头）</option>`] : [])].join('');
             if (list.some(m => m.avatar === keep) || (camIn && keep === CAMERA_PICK)) who.value = keep;
         }
-        $('[data-role="board-row"]').innerHTML = sceneCardHtml(boardLabels.at(-1), state.boardCast ?? [], dayLabels.at(-1), state.boardsStale);
+        $('[data-role="board-row"]').innerHTML = sceneCardHtml(boardLabels.at(-1), state.boardCast ?? [], dayLabels.at(-1), state.boardsStale, dayLabels.findLast(l => l.statusHint)?.statusHint);
         const confirmRow = panel.querySelector('[data-role="presence-confirm"]');
         if (confirmRow && typeof confirmModel === 'function' && typeof confirmLineHtml === 'function') confirmRow.innerHTML = confirmLineHtml(confirmModel(ctx(), s.enabled), escapeHtml);
         $('[data-role="schedule-status"]').innerHTML = scheduledStatusHtml();
@@ -5339,10 +5355,15 @@ async function pickPresence() {
 }
 // ---------- 事件 ----------
 
-async function stripDoorMark(id, event = 'read') {
+async function stripReplyMarks(id, event = 'read') {
     const c = ctx(), m = c.chat?.[id];
-    if (!m || m.is_user || speakerOf(m, fallbackAvatar(c)) !== 'narrator' || !localTarget(c)) return;
-    if (!captureDoorHandoff(m, 'narrator', event)) return;
+    if (!m || m.is_user || !localTarget(c)) return;
+    const speaker = speakerOf(m, fallbackAvatar(c));
+    const status = captureStatusBoard(m, speaker, event, statusActive(c));
+    const door = captureDoorHandoff(m, speaker, event);
+    if (!door && !status) return;
+    const draft = m.extra?.rp_status?.[m.swipe_id ?? 0];
+    if (door && status && draft) draft.fp = fingerprintMessage(m, speaker);
     c.updateMessageBlock(id, m);
     await c.saveChat();
 }
@@ -5411,7 +5432,7 @@ for (const name of ['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_EDITED', 'MESSA
             render();
         }
         if (name === 'MESSAGE_EDITED' || name === 'MESSAGE_SWIPED' || name === 'MESSAGE_RECEIVED') {
-            stripDoorMark(id, name === 'MESSAGE_EDITED' ? 'edit' : 'read').catch(() => {});
+            stripReplyMarks(id, name === 'MESSAGE_EDITED' ? 'edit' : 'read').catch(() => {});
         }
         if (name === 'GROUP_UPDATED') { state.permissionChanges = (state.permissionChanges ?? 0) + 1; watchMembers(); }
         scheduleSync();
@@ -5447,7 +5468,7 @@ on('MESSAGE_RECEIVED', () => {
     }
     if (who !== 'narrator') return;
     // 同步部分在第一个 await 之前完成；第一人称提醒也不能让内部记号漏进正文。
-    stripDoorMark(c.chat.length - 1).catch(() => {});
+    stripReplyMarks(c.chat.length - 1).catch(() => {});
     if (narratorSaysI(last.mes)) {
         globalThis.toastr?.warning('旁白这段的叙述用了"我"，写成了某个人的口吻。点这里重写这一段（原来那段留在左边）。', 'RP：幕后', { timeOut: 20000, onclick: () => writeST(() => $('#chat .last_mes .swipe_right').first().trigger('click')) });
         return;
@@ -6605,7 +6626,7 @@ function drawDays() {
         const tag = document.createElement('small');
         tag.className = 'rpe_daylabel';
         tag.textContent = `${l.label}${l.mark ? ' ✎' : ''}`;
-        tag.title = [l.unsure ? `拿不准：${l.unsure}` : '', l.full && l.full !== l.label ? l.full : '', l.mark ? '你点过这条' : '', '点一下改'].filter(Boolean).join('\n');
+        tag.title = [l.statusHint, l.unsure ? `拿不准：${l.unsure}` : '', l.full && l.full !== l.label ? l.full : '', l.mark ? '你点过这条' : '', '点一下改'].filter(Boolean).join('\n');
         tag.style.cssText = `margin-left:.6em;opacity:${l.kind === 'plain' ? '.5' : '.85'};cursor:pointer;white-space:nowrap;${l.unsure ? 'color:var(--warning,orange);font-weight:bold' : l.kind === 'day' ? 'font-weight:bold' : ''}`;
         at.after(tag);
     }
@@ -6616,7 +6637,7 @@ function drawBoards() {
     // 面板"这一局"里的一行：最新那条的场面
     const row = document.querySelector('[data-role="board-row"]');
     if (row) {
-        row.innerHTML = sceneCardHtml(boardLabels.at(-1), state.boardCast ?? [], dayLabels.at(-1), state.boardsStale);
+        row.innerHTML = sceneCardHtml(boardLabels.at(-1), state.boardCast ?? [], dayLabels.at(-1), state.boardsStale, dayLabels.findLast(l => l.statusHint)?.statusHint);
     }
     for (const l of boardLabels) {
         const m = c.chat?.[l.pos];
@@ -6999,7 +7020,7 @@ async function pickDay(id) {
     const fingerprint = fingerprintMessage(m, speakerOf(m, fallbackAvatar(c)));
     const l = dayLabels.find(x => x.pos === id);
     const [myDay = '', myPart = ''] = String(m.extra?.rp_day ?? '').split('@');
-    const seen = l ? `系统现在认的：${escapeHtml(l.full ?? l.label)}${l.unsure ? `<br><small>拿不准：${escapeHtml(l.unsure)}</small>` : ''}` : '这条还没同步到后台。';
+    const seen = l ? `系统现在认的：${escapeHtml(l.full ?? l.label)}${l.unsure ? `<br><small>拿不准：${escapeHtml(l.unsure)}</small>` : ''}${l.statusHint ? `<br><small>${escapeHtml(l.statusHint)}</small>` : ''}` : '这条还没同步到后台。';
     const dayNo = /^d:(\d+)$/.exec(myDay)?.[1] ?? '';
     // 按年、按月走的局：说"新的一年"、时段是开局单写的那几段（章程 G2）
     const byDay = !dayScale || dayScale.unit === '天';
