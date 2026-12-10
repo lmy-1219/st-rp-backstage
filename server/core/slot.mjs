@@ -712,13 +712,14 @@ async function prepareSlot(store, records, args, opts, valid, deliver, finishSlo
     const guard = bodyGuardFor(store, records, chatKey, { anchor: args.anchor ?? null, recentUser: args.recentUser ?? '', knower: camera ? userName : speakerName || speaker, userName,
         speaker: args.speaker, absence: opts.absence ?? null, camera, carry: (opts.mood ?? {}).carry !== false });
     const scene = slotScene(store, records, args);
+    const earlierTerms = (!camera && pendingLedger) ? earlierTermsFor(store, records, eyes, guard, pendingLedger, promised) : null;
     const groups = store.cachedDeclarations ? declarationGroupsOf(store, setupKeyOfChat(store, chat)) : [];
     const withoutKnowledge = camera && groups.length ? {} : null;
     const protectAfter = groups.length === 0 ? false : declaredCard(groups, speaker);
     const base = await memorySlot(store, records, eyes, { ...opts, skipOpen: promised?.shownIds ?? null, pendingLedger, scale: fit.s, episodes: store.episodesOf?.(chatKey) ?? [], guard, valid }, withoutKnowledge, protectAfter);
     if (!base || !valid()) return null;
     const backstoryPick = await backstorySense(store, chatKey, args.recentUser, opts.vectors);
-    return settle(() => finishSlot(store, records, args, opts, { chat, messages, camera, eyes, userName, pending, pendingLedger, promised, fit, guard, scene, protectAfter, base, backstoryPick, withoutKnowledge }));
+    return settle(() => finishSlot(store, records, args, { ...opts, earlierTerms }, { chat, messages, camera, eyes, userName, pending, pendingLedger, promised, fit, guard, scene, protectAfter, base, backstoryPick, withoutKnowledge }));
 },
 function finishSlot(store, records, args, opts, { chat, messages, camera, eyes, userName, pending, pendingLedger, promised, fit, guard, scene, protectAfter, base, backstoryPick, withoutKnowledge }) {
     const { chatKey, speaker, speakerName } = args;
@@ -1398,7 +1399,7 @@ export function skipOpenLines({ name = '', span = '', parted = '', leaving = '' 
     const facts = [span ? `这一别过了${span}` : '', parted ? `上一回分开是${parted}` : '', leaving ? `走前：${leaving}` : ''].filter(Boolean).join('，');
     return [`（${who}跳时间后头一回开口。${facts}${facts ? '。' : ''}结合${who}的性子和这世界里这段时间算长算短，推${who}此刻的心思，化成表现；别把上面这些时间再复述一遍。）`];
 }
-function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = null, recent = [], recentUser = '', present = [], camera = false }, { economy = null, contacts = null, absence = null, planner = null, world = null, factions = null, situation = null, pendingAway = false, pendingLedger = null, slot = null, backstoryPick = null, drift = null, promised = null, pace = null, mood = null, guard: given = null, scene = null, protectAfter = false }, base) {
+function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = null, recent = [], recentUser = '', present = [], camera = false }, { economy = null, contacts = null, absence = null, planner = null, world = null, factions = null, situation = null, pendingAway = false, pendingLedger = null, slot = null, backstoryPick = null, drift = null, promised = null, pace = null, mood = null, guard: given = null, scene = null, protectAfter = false, earlierTerms = null }, base) {
     const drama = fullPlay(store, chatKey);
     const ts = scaleFor(store, chatKey);   // 这一局的时间尺度（章程 G2）
     // 她的身子她说了算（bodyGuardFor）：记账来的几块（规矩、心里没过去的、生活现状、碰上了／来意、还想知道的）拿 fed，不拿 visible
@@ -1848,8 +1849,9 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
         const closedPromises = new Set((pendingLedger?.items ?? []).filter(x => x.kind === '约定' && ['办了', '改了', '黄了', '失效'].includes(x.status)).map(x => String(x.source?.id)).filter(Boolean));
         const dueFilter = ({ p, stage }) => !closedPromises.has(String(p.r?.id ?? p.id)) && !(stage === 'lapse' && p.due?.soon) && !(lateral && NUDGE.has(stage) && (liveGiven[p.id] ?? []).length >= 2 && lastPos - (givenPos(liveGiven[p.id].at(-1)) ?? -Infinity) < 6);
         const due = promised.stages.filter(dueFilter);
-        const seenDue = promised.seenStages.filter(dueFilter);
-        add(0, promiseLines(seenDue, { name, userName: userName ?? '对方', seenToday, when: ago, same: promised.same, hold }), 'now', 'person');
+        const plan = hold ? null : earlierTerms;
+        const seenDue = promised.seenStages.filter(row => dueFilter(row) && !plan?.shown?.has(row.p.id));
+        add(0, promiseLines(seenDue, { name, userName: userName ?? '对方', seenToday, when: ago, same: promised.same, hold, earlierTerms: plan?.line }), 'now', 'person');
         if (planner?.record !== false) {
             let marked = false;
             for (const { p, stage } of due) if (NUDGE.has(stage) && partyOf(p, name, promised.same)) { (given[p.id] ??= []).push({ pos: lastPos, fp: messages.at(-1)?.fp, basisDay: today }); given[p.id] = given[p.id].slice(-8); marked = true; }
@@ -3255,6 +3257,94 @@ export function promiseBrief(store, records, chatKey, s) {
         open.push(`· [约${r.id}] ${who}：${retime(r.text, p.saidDay, s.today, s.ts)}（约在：${p.when || '没说'}，${relativeDay(s.today - p.saidDay, s.ts)}说的；${p.kind}；眼下：${word}）`);
     }
     return [...open, ...done.sort((a, b) => a.resultDay - b.resultDay || a.pos - b.pos).slice(-8).map(row => row.line)];
+}
+
+const EARLIER_TERMS_HEADING = '这一单早先交代的：';
+const EARLIER_TERMS_SEPARATOR = '；';
+const EARLIER_TERMS_CHARS = 220;
+const earlierTerm = (text, name, pos) => `${text}（${name}，第 ${pos} 楼）`;
+const TERM_TYPES = new Set(['协议', '说', '想法']);
+const TERM_LINKS = new Set(['回答', '接下', '改掉']);
+const OPEN_TERMS = new Set(['排着', '到了', '过了时候', '办了']);
+const HANDOFF = /交货|交付|送交|送达|交给|验货|签收|结单/;
+const HANDED_OVER = /(?:已|已经)(?:交货(?!点)|交付|送交|送达|验货|签收|结单)|交了货|交到.{1,16}手[里中]|送到了|验货通过|签收了|结单了|结清了/;
+const EXPECTED_HANDOFF = /尚未|还没|没有|未能|准备|打算|等到|如果|只要|预计|答应|就能|[?？]/;
+// 只认逐字相同的完整编号或带编号的物件词。人名、地点、泛称和局部重合都不能作证。
+const termObjects = r => (r.keys ?? []).filter(key => /^(?:[A-Z]{0,4}\d{3,}[A-Z0-9-]*\p{Script=Han}*|[一二三四五六七八九十百\d]+号\p{Script=Han}{2,})$/u.test(key));
+
+function earlierTermsFor(store, records, { chatKey, speaker, speakerName, through, recent, recentUser }, guard, pending, promised) {
+    if (!promised || through < 0) return null;
+    const name = speakerName || speaker;
+    const seeds = pending.items.filter(x => x.kind === '约定' && OPEN_TERMS.has(x.status)
+        && [...x.who, ...x.with].some(who => promised.same(who, name))).sort((a, b) => b.since - a.since);
+    if (!seeds.length) return null;
+    const knows = slotKnows(store, { chatKey, speaker, name, through });
+    if (!knows) return null;
+    const messages = store.currentMessages(chatKey).filter(m => m.pos <= through);
+    const nearby = new Set([...recent.slice(-3), recentUser].filter(Boolean));
+    const near = new Set(messages.filter(m => nearby.has(String(m.text ?? '').slice(-4000)) && !m.hidden).map(m => m.pos));
+    const rows = records.visible(chatKey, { all: true, through }).filter(r => r.raw_text && !r.guess && !r.fabricated && !r.source_unknown);
+    const byId = new Map(rows.map(r => [r.id, r]));
+    const readable = rows.filter(r => guard.keep(r) && knows(r));
+    const replaced = new Set();
+    for (const r of rows) {
+        const replace = id => { if (id !== r.id && r.pos >= (byId.get(id)?.pos ?? Infinity)) replaced.add(id); };
+        if (r.type === '了结' && r.outcome === '改了') replace(r.idea_ref);
+        for (const link of r.record_links ?? []) if (link.kind === '改掉') replace(link.to);
+    }
+    const tl = timelineFor(store, records, chatKey, messages);
+    const parts = new Map(tl.rows.map(r => [r.pos, r.part]));
+    const parse = { dayOf: tl.dayOf, partAt: pos => parts.get(pos), weekdayOf: day => weekdayIndex(tl.start, day), timeScale: tl.scale };
+    const time = { today: tl.today, part: tl.part, timeScale: tl.scale };
+    const byReadableId = new Map(readable.map(r => [r.id, r]));
+    const relations = new Map();
+    const attach = (a, b) => {
+        if (!byReadableId.has(b)) return;
+        for (const [from, to] of [[a, b], [b, a]]) {
+            if (!relations.has(from)) relations.set(from, new Set());
+            relations.get(from).add(to);
+        }
+    };
+    const pocketRefs = new Map(pending.items.filter(x => x.kind === '口袋' && x.with.length === 1)
+        .map(x => [x.source?.id, Number(x.with[0].slice('promise:'.length))]));
+    for (const r of readable) {
+        if (r.idea_ref != null) attach(r.id, r.idea_ref);
+        if (r.matter?.menu != null) attach(r.id, pocketRefs.get(r.matter.menu));
+        for (const link of r.record_links ?? []) if (TERM_LINKS.has(link.kind)) attach(r.id, link.to);
+    }
+    const objects = new Map(readable.map(r => [r.id, termObjects(r)]));
+    const sharesObject = (a, b) => objects.get(a.id).some(key => objects.get(b.id).includes(key));
+    const ended = readable.filter(r => (r.type === '做' || r.type === '了结' && r.outcome === '做了')
+        && HANDED_OVER.test(r.raw_text) && !EXPECTED_HANDOFF.test(r.raw_text));
+    for (const item of seeds) {
+        const seed = byReadableId.get(item.source.id);
+        if (!seed || replaced.has(seed.id)) continue;
+        const p = promiseOf(seed, parse);
+        if (!p || p.kind === '畅想' || promiseProgress(p, time).stage === 'report') continue;
+        const ids = new Set([seed.id]);
+        for (const r of readable) if (TERM_TYPES.has(r.type) && sharesObject(seed, r)) ids.add(r.id);
+        for (const id of ids) for (const other of relations.get(id) ?? []) ids.add(other);
+        if (ids.size === 1) continue;
+        if (ended.some(r => {
+            const target = byReadableId.get(r.idea_ref);
+            return r.pos > seed.pos && target && (target === seed
+                || ids.has(target.id) && target.promise && HANDOFF.test(seed.raw_text) && HANDOFF.test(target.raw_text) && sharesObject(seed, target));
+        })) continue;
+        const phrases = [], shown = new Set();
+        let length = EARLIER_TERMS_HEADING.length;
+        for (const r of readable) {
+            if (!ids.has(r.id) || near.has(r.pos) || replaced.has(r.id) || !r.holder_name || !TERM_TYPES.has(r.type)) continue;
+            if (r.type === '想法' && !r.promise || r.type === '协议' && !['说定', '在办'].includes(r.faction?.stage)) continue;
+            const phrase = earlierTerm(bareText(r.raw_text).replace(/[。．.]+$/, ''), r.holder_name, r.pos);
+            const size = phrase.length + (phrases.length ? EARLIER_TERMS_SEPARATOR.length : 0);
+            if (length + size > EARLIER_TERMS_CHARS) continue;
+            phrases.push(phrase);
+            shown.add(r.id);
+            length += size;
+        }
+        if (phrases.length) return { line: EARLIER_TERMS_HEADING + phrases.join(EARLIER_TERMS_SEPARATOR), shown };
+    }
+    return null;
 }
 
 // 开口的人这一轮的约定（composeSlot 先算一次）：shownIds＝"今天说好的"那一块会给他的，"惦记着"里就不重复。
