@@ -9,7 +9,7 @@
 import { entryOf, afterBlocked, entryProjection, nearPlace as exactPlace } from './planner.mjs';
 import { leadReady, focusLine } from './eventlead.mjs';
 import { stillThere, movedTo } from './scene.mjs';
-import { occasionOf, heartToHeart, closeCountsByMessage, tenseStrict } from './occasion.mjs';
+import { latestScene, occasionOf, heartToHeart, closeCountsByMessage, tenseStrict } from './occasion.mjs';
 import { narrationOf } from './timeline.mjs';
 import { scaleOf, DAY } from './timescale.mjs';
 import { sameName } from './setup.mjs';
@@ -69,6 +69,8 @@ export function closeStrict(messages = [], people = {}) {
 // 紧张只认强信号；弱信号凑数（日常的撞、退后、拔出）不算。
 export { tenseStrict };
 export function immersive(messages, people = {}) {
+    const reported = latestScene(messages);
+    if (reported === '亲密' || reported === '紧张') return reported;
     const occ = occasionOf(messages, people);
     if (occ === '紧张' && !tenseStrict(messages)) return heartToHeart(messages) ? '交心' : null;
     if (occ === '亲密' && !closeStrict(messages, people)) return heartToHeart(messages) ? '交心' : null;
