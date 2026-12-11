@@ -13,7 +13,7 @@ export const ASPECTS = ['穿着', '位置', '带着', '身体', '天气', '周�
 const SCENE_ASPECTS = new Set(['天气', '周围', '地方', '时段']);   // 场面上的：谁写"此地"
 export const HERE = '此地';
 
-export function statusStateNotes({ part, place, overnight, skip }, { remote = false } = {}) {
+export function statusStateNotes({ part, place, overnight, skip, scene }, { remote = false } = {}) {
     const notes = [];
     if (place !== '不明' && !remote && !stateCleared(place)) notes.push({ who: HERE, aspect: '地方', text: place, source: 'status' });
     const reported = part === '凌晨' ? '深夜' : part === '不明' ? '' : part;
@@ -28,6 +28,7 @@ export function statusStateNotes({ part, place, overnight, skip }, { remote = fa
         statusPart: reported, statusCross, ...(vague ? { statusVague: vague } : {}),
         ...(crossedOvernight && !elapsed ? { statusOvernight: true } : {}),
     });
+    if (scene !== undefined) notes.push({ who: HERE, aspect: '场面', text: scene, source: 'status' });
     return notes;
 }
 const GONE = /^(没了|没有了|已经没了|无)$/;
@@ -160,7 +161,8 @@ export function foldState(notes, same0 = (a, b) => a === b, { lastPos = null } =
     const out = [];
     for (const n0 of [...notes].sort((a, b) => a.pos - b.pos || (a.id ?? 0) - (b.id ?? 0))) {
         // 前台时段由 timeline 按相邻楼核对；看一眼的备料只沿用它自己已核过的原句。
-        if (n0.source === 'status' && n0.aspect === '时段') continue;
+        // 前台场面只给场合判定用，随当前稿重新读取。
+        if (n0.source === 'status' && ['时段', '场面'].includes(n0.aspect)) continue;
         const n = movedAway(n0, notes, same);
         if (!n) continue;
         const i = out.findIndex(o => o.aspect === n.aspect && same(o.who, n.who));

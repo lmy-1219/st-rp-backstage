@@ -1,5 +1,5 @@
 // 场合（用户 10/16："之前在亲密戏中，回不了场外消息"）：眼下这几条正写着亲密戏、或者正打着、逃着——外头的人这会儿别来叩门，
-// 候着的人那几句也不算玩家没回他。纯程序，只看最近几条叙述里的字眼：亲密认一类样子（吻、床、解衣、喘、交缠……），紧张认一类（枪、刀、血、追、逃、炸……）；
+// 候着的人那几句也不算玩家没回他。先读最新 AI 回复的状态板，没有明确场面时看最近几条叙述里的字眼。
 // 一个重的字眼就算，轻的要凑够几个。旁白的环境描写、引号里说的话不算（说"别开枪"不等于在打）。题材无关（D-37）。
 import { narrationOf } from './timeline.mjs';
 import { normalizeRelations, personOf } from './relations.mjs';
@@ -105,11 +105,19 @@ function tenseOfRows(rows, alone, { strongOnly = false } = {}) {
     return { strong: strong + (othersAny ? narStrong : 0), soft };
 }
 
+// 只读当前稿。玩家接话沿用场面，下一条 AI 回复有自己的判定。
+export function latestScene(messages = []) {
+    return messages.findLast(m => m && !m.is_user && !m.hidden)?.scene ?? null;
+}
+
 /**
  * 眼下是什么场合：'亲密' | '紧张' | null。messages：到此刻为止（最后几条就够）；opts.except：不算谁写的（候着的那位自己那条）
  * 只看叙述（括号、星号里的），引号里的话不算；旁白的不算亲密（环境描写里的"床"不是在床上）但算紧张（旁白写了交火）
  */
 export function occasionOf(messages = [], { except = null, window = WINDOW, scene, ...people } = {}) {
+    const reported = latestScene(messages);
+    if (reported === '日常') return null;
+    if (reported === '亲密' || reported === '紧张') return reported;
     const alone = aloneNow(scene, people.userName);
     const rows = messages.filter(m => m && !(except && (m.name === except || m.speaker === except))).slice(-window);
     const together = bedTogether(messages, people);
@@ -128,6 +136,9 @@ export function occasionOf(messages = [], { except = null, window = WINDOW, scen
 }
 // 叩门用的严口径：亲密的弱信号须在同一条里凑够三个；紧张只认强信号。
 export function occasionStrict(messages = [], { except = null, window = WINDOW, scene, ...people } = {}) {
+    const reported = latestScene(messages);
+    if (reported === '日常') return null;
+    if (reported === '亲密' || reported === '紧张') return reported;
     const alone = aloneNow(scene, people.userName);
     const rows = messages.filter(m => m && !(except && (m.name === except || m.speaker === except))).slice(-window);
     const together = bedTogether(messages, people);

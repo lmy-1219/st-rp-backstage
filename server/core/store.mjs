@@ -1077,11 +1077,13 @@ export function openStore(file) {
     function readMessages(chatKey) {
         const meta = q('select (select value from meta where key = ?) drafts, (select value from meta where key = ?) revision').get(`door_handoffs:${chatKey}`, `sync_rev:${chatKey}`);
         const drafts = fromJson(meta.drafts) ?? [];
-        const rows = q(`select s.pos, s.fp, s.sid, s.hidden, s.sent_at, s.mark, s.sw, s.swipes, s.board_mark as boardMark,
+        const rows = q(`select s.pos, s.fp, s.sid, s.hidden, s.sent_at, s.mark, s.sw, s.swipes, s.board_mark as boardMark, s.status_notes as statusNotes,
                   m.is_user, m.speaker, m.name, m.text, m.lore, nullif(coalesce(s.vis, m.vis), 'null') as vis
                   from chat_seq s join chats c on c.key = s.chat_key
                   join messages m on m.story_id = c.story_id and m.fp = s.fp
-                  where s.chat_key = ? order by s.pos`).all(chatKey).map(r => {
+                  where s.chat_key = ? order by s.pos`).all(chatKey).map(({ statusNotes, ...r }) => {
+            const scene = fromJson(statusNotes)?.find(n => n.source === 'status' && n.aspect === '场面')?.text;
+            if (scene !== undefined) r.scene = scene;
             // 谁看得见的记号照 ST 消息的样子放回 extra.rp_vis（visibility.visOf 读这儿）
             r.doorRevision = drafts.find(d => sameSource(d, r))?.revision ?? null;
             if (!r.vis) return r;

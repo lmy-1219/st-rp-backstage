@@ -2301,12 +2301,17 @@ function samePermission(c, p) {
         && p.clock === permissionClock() && p.rows.length === c.chat.length && p.rows.every((m, i) => m === c.chat[i])
         && p.view === permissionView(c);
 }
-function confirmedPermission(c = ctx(), p = state.confirmed) {
+function permissionSkipReason(c) {
+    const pending = state.collapsed || state.pendingSyncEpoch === state.epoch;
+    return state.syncFlight || state.dirty ? '同步中' : pending ? '待确认' : projectionGap(c) ? '权限投影不全' : '未确认';
+}
+function confirmedPermission(c = ctx(), p = state.confirmed, generation = null) {
     const ready = settings().enabled && state.opened !== false && state.status?.enabled !== false && !state.leaveWindow?.changes;
     if (p && p === state.confirmed && (!ready || !samePermission(c, p))) invalidatePermission(!ready);
-    const pending = state.collapsed || state.pendingSyncEpoch === state.epoch;
-    const reason = state.syncFlight || state.dirty ? '同步中' : pending ? '待确认' : projectionGap(c) ? '权限投影不全' : '未确认';
-    if (reason === '未确认' && ready && p && p === state.confirmed) return p;
+    const reason = permissionSkipReason(c);
+    const prepared = generation && generation === state.generation && p === generation.permission
+        && generation.message === c.chat.at(-1) && samePermission(c, p);
+    if (reason === '未确认' && ready && p && (p === state.confirmed || prepared)) return p;
     const counts = state.materialSkips ??= {};
     counts[reason] = (counts[reason] ?? 0) + 1;
 }
@@ -2373,6 +2378,7 @@ function syncNow(force = false, light = false, preparing = null, confirmation = 
         return running.promise;
     }
     state.confirmed = null;
+    if (state.generation) state.generation.permission = null;
     const flight = state.syncOwner = { epoch: state.epoch, promise: null, full: !light, preparing, confirmation };
     state.syncFlight = flight;
     flight.promise = syncOnce(force, light);
@@ -2385,7 +2391,7 @@ async function syncOnce(force = false, light = false) {
     clearTimeout(state.timer);   // 这就同步了：排着的那一次不用再来（一轮里同步四次，一半是重复的）
     const { epoch, chatKey, loadedWindow: window, syncFlight: flight } = state, active = () => epoch === state.epoch && settings().enabled;
     const here = () => active() && chatKey === state.chatKey && window === state.loadedWindow && flight === state.syncFlight;
-    let candidate;
+    let candidate, generatingForSlot;
     const tStart = performance.now();
     let changed = force;
     setStage(state, 'sync', '进行中', '核对人设与撤销');
@@ -2443,22 +2449,39 @@ async function syncOnce(force = false, light = false) {
             const frozen = typeof ledgerFrozen === 'function' ? ledgerFrozen(c) : new Set();
             if (frozen.size) for (const m of readBoardMarks(c, state, currentGroup(c) ?? { members: [] }, fallbackAvatar(c)).values())
                 if (frozen.has(m.avatar) && !m.decision) (ignoredMarks.get(m.pos) ?? ignoredMarks.set(m.pos, new Set()).get(m.pos)).add(m.markKey);
-            const { seq, bodies, pending, doorHandoffs } = buildSequence(c.chat, fallbackAvatar(c), generating, state.boardCast ?? [], ignoredMarks);
+            const fallback = fallbackAvatar(c), roster = state.boardCast ?? [];
+            let rows = c.chat;
+            // 左滑和续写只为取当前场记借用已提交的旧稿，保持楼数，不提交空稿或半稿。
+            const last = rows.at(-1), previous = state.synced, saved = previous?.seq.at(-1);
+            if (preparing && ['swipe', 'continue'].includes(generating.type) && last && !last.is_user && !last.is_system
+                && last === generating.message && last === state.syncedTail?.row && previous?.seq === state.syncedTail.seq
+                && previous.epoch === epoch && previous.chatKey === chatKey
+                && previous.seq.length === rows.length && buildSequence([last], fallback, generating).pending) {
+                const mes = last.swipes?.[saved.w], swipes = saved.swipes && last.swipes?.slice(0, saved.swipes.length);
+                if (typeof mes === 'string' && mes.trim()) {
+                    rows = [...rows.slice(0, -1), { ...last, mes, swipe_id: saved.w, swipes }];
+                }
+            }
+            const { seq, bodies, pending, doorHandoffs } = buildSequence(rows, fallback, generating, roster, ignoredMarks);
+            const slotOnly = rows !== c.chat;
+            generatingForSlot = slotOnly ? flight.preparing : null;
             tick('同步:算指纹', performance.now() - tb, `${seq.length} 条`);
-            if (pending) { state.pendingSyncEpoch = epoch; setStage(state, 'sync', '等待', '消息或生成状态尚未稳定'); return false; }
+            if (pending || slotOnly && JSON.stringify(seq.at(-1)) !== JSON.stringify(saved)) {
+                state.pendingSyncEpoch = epoch; setStage(state, 'sync', '等待', '消息或生成状态尚未稳定'); return false;
+            }
             const confirmed = typeof confirmedView === 'function' ? confirmedView(c) : null;
             const payload = {
                 chatKey: state.chatKey, seq, force, members: members(c),
                 anchors: confirmed ? confirmed.anchors : anchorMap(c) ?? undefined,
                 ...(confirmed ? { confirmFloor: confirmed.floor } : {}),
                 // 历史交接稿本也同步；执行亮门仍使用后台原有四楼窗口。
-                doorHandoffs: c.chat.flatMap((m, pos) => (buildSequence([m], fallbackAvatar(c), null, state.boardCast ?? []).doorHandoffs ?? []).map(d => ({ ...d, pos }))),
+                doorHandoffs: c.chat.flatMap((_, pos) => (buildSequence([rows[pos]], fallback, null, roster).doorHandoffs ?? []).map(d => ({ ...d, pos }))),
                 arrivalReceipts: c.chat.flatMap((m, pos) => m.extra?.rpeArrival ? [{ ...m.extra.rpeArrival, pos }] : []),
             };
             const intent = state.cameraIntent;
-            candidate = { epoch, chatKey, window, clock: permissionClock(), rows: c.chat.slice(), view: permissionView(c), packet: JSON.stringify(payload) };
+            candidate = { epoch, chatKey, window, clock: permissionClock(), rows: c.chat.slice(), view: permissionView(c), packet: JSON.stringify(payload), slotOnly };
             if (state.returnIntent && here() && !currentReturn(c, state.returnIntent)) settleReturn(state.returnIntent);
-            if (window && state.openedWindow === window) candidate.returning = returnOrigin(c, candidate);
+            if (!slotOnly && window && state.openedWindow === window) candidate.returning = returnOrigin(c, candidate);
             setStage(state, 'sync', '进行中', '提交消息');
             let result = await api('sync', JSON.parse(candidate.packet));
             if (result.need?.length) {
@@ -2489,7 +2512,11 @@ async function syncOnce(force = false, light = false) {
             if (state.pendingSyncEpoch === epoch) state.pendingSyncEpoch = null;
             // 记下后台这次认得的序列：生成前用它判断锚点那条是不是已经同步过（anchorCovered）
             state.synced = { chatKey, epoch, seq, hasAnchorProjection: result.hasAnchorProjection };
-            state.callAudience = { chat: c.chat, rows: new Map(result.callAudience ?? []), current: now => samePermission(now, candidate) };
+            state.syncedTail = { seq, row: seq.length === candidate.rows.length ? candidate.rows.at(-1) : null };
+            if (!slotOnly) {
+                const projection = candidate;
+                state.callAudience = { chat: c.chat, rows: new Map(result.callAudience ?? []), current: now => samePermission(now, projection) };
+            }
             // 首次接入或截断后用已提交的场面对齐群静音。
             if (result.added || result.removed || result.edited || result.repaired) changed = true;
             if (claimed) { force = false; continue; }
@@ -2574,6 +2601,10 @@ async function syncOnce(force = false, light = false) {
         if (here() && state.dirty) scheduleSync(0);
         if (flight.full && here() && !state.leaveWindow?.changes && state.status?.enabled !== false
             && !state.dirty && !projectionGap(ctx()) && samePermission(ctx(), candidate)) {
+            if (candidate.slotOnly) {
+                if (generatingForSlot && generatingForSlot === state.generation) generatingForSlot.permission = candidate;
+                return true;
+            }
             state.confirmed = candidate;
             const resume = state.resumeAuto;
             const confirmation = flight.confirmation;
@@ -2995,6 +3026,19 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     let decision = decide();
     const origins = new WeakMap(), history = new WeakMap();
     const { epoch, chatKey, loadedWindow } = state, { chat } = c, avatar = character?.avatar;
+    const wantsSlot = settings().enabled && chatKey && INJECT_TYPES.has(type ?? 'normal');
+    const generation = state.generation, slotStart = performance.now(), floor = chat.at(-1) ?? chat;
+    const draft = floor.swipe_id ?? 0;
+    const slotSkipText = '这一条没拿到后台的料，角色只看聊天记录写。';
+    const skipSlot = note => {
+        tick('那一格:跳过', performance.now() - slotStart, note);
+        const notices = state.slotSkipNotices ??= new WeakMap();
+        if (!notices.has(floor)) notices.set(floor, new Set());
+        const shown = notices.get(floor), key = JSON.stringify([draft, avatar]);
+        if (shown.has(key)) return;
+        shown.add(key);
+        globalThis.toastr?.warning(slotSkipText, 'RP：幕后', { timeOut: 6000 });
+    };
     const rowKey = m => JSON.stringify([m.mes, m.send_date?.toString(), m.name, m.original_avatar, !!m.is_user, m.swipe_id ?? 0]);
     const originals = Map.groupBy(chat, rowKey);
     for (const row of _chat) {
@@ -3045,9 +3089,12 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
         }
     };
     // 删改、撤回复后的 undo 和重投影必须先落实；生成数组只按最新区间裁剪。
-    if (settings().enabled && state.chatKey && INJECT_TYPES.has(type ?? 'normal') && !(state.generation && confirmedPermission(c))) {
-        await syncNow(false, false, state.generation);
-        if (windowChanged() || reader()?.avatar !== avatar) { recut(); if (decision) _abort?.(true); return; }
+    if (wantsSlot && !(generation && confirmedPermission(c))) {
+        await syncNow(false, false, generation);
+        if (windowChanged() || reader()?.avatar !== avatar) {
+            recut(); if (decision) _abort?.(true);
+            return skipSlot(windowChanged() ? '窗口变了' : '开口人变了');
+        }
     }
     anchors = readAnchors();
     decision = decide();
@@ -3095,14 +3142,20 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
             state.restoreHistoryMemory = () => { if (memory.filter === hide) memory.filter = filter; };
         }
     }
-    if (!settings().enabled || !state.chatKey || decision && state.opened === false || !INJECT_TYPES.has(type ?? 'normal')) { recut(); return; }
+    if (!settings().enabled || !state.chatKey || decision && state.opened === false || !INJECT_TYPES.has(type ?? 'normal')) {
+        recut(); if (wantsSlot) skipSlot('未确认'); return;
+    }
     keepRecentRounds(_chat, Number(settings().historyRounds) || 0);
-    const p = confirmedPermission(c), viewer = camera ? '旁白' : character;
-    const stillHere = () => canAdopt(p) && reader()?.avatar === avatar && !windowChanged();
+    const speaker = camera ? 'narrator' : character?.avatar;
+    const replacesTail = ['swipe', 'continue'].includes(type) && !floor.is_user && speakerOf(floor, fallbackAvatar(c)) === speaker;
+    const prepared = replacesTail && generation?.type === type ? generation.permission : undefined;
+    const p = confirmedPermission(c, prepared ?? undefined, generation), viewer = camera ? '旁白' : character;
+    const stillHere = () => (p?.slotOnly ? confirmedPermission(ctx(), p, generation) : canAdopt(p)) && reader()?.avatar === avatar && !windowChanged();
+    const skipPermission = () => skipSlot(windowChanged() ? '窗口变了' : reader()?.avatar !== avatar ? '开口人变了' : permissionSkipReason(ctx()));
     const original = (text, copy) => !windowChanged() && copy?.sources && !lost(copy, visibleNow()) ? text : '';
     if (p && !decision && settings().digestOld) await digestOld(_chat, p, history, stillHere, original).catch(() => {});
     recut();
-    if (!character) return;
+    if (!character) return skipSlot('没有开口人');
     cameraOf(c);
     filterVisible(_chat, viewer, c.name1, c.characters,
         () => globalThis.toastr?.warning('有旧私信的身份未能唯一确认，已暂时隔离。请按卡文件核对发送者或收件人。'), callReader(c));
@@ -3120,7 +3173,6 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     // 组格前先让后台认得锚点那条（T080）：anchor 是你刚发的那句的指纹，后台不认得它就只能退回上一条，
     // "接住"这类交给谁的判定会记在上一轮的回复上，那句同步进来以后判定就失效。
     // 返工：锚点那条（连同它前面的）后台上次同步已经认得时不同步（左滑、续写、同一句下的第二个人）；
-    const speaker = camera ? 'narrator' : character.avatar;
     // 左滑重生成/续写时，被替换的那条不算上文 ⇒ 和第一次生成拿到同一格。
     let rows = c.chat;
     const last = rows.at(-1);
@@ -3131,13 +3183,16 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     const anchor = before ? `${visibleEnd + 1}:${fingerprintMessage(before, speakerOf(before, fallbackAvatar(c)))}` : 'start';
     const tip = rows.at(-1);
     const callAnchor = decision && tip && tip !== before ? `${rows.length}:${fingerprintMessage(tip, speakerOf(tip, fallbackAvatar(c)))}` : undefined;
-    if (!stillHere()) return;
-    if (!anchorSynced(rows, c)) await syncNow(false, true).catch(() => {});
+    if (!stillHere()) return skipPermission();
+    if (!p?.slotOnly) {
+        if (!anchorSynced(rows, c)) await syncNow(false, true).catch(() => {});
+    }
     const tSlot = performance.now();
     const stale = () => (decision || decide()) && (epoch !== state.epoch || chatKey !== state.chatKey || ctx().chat !== c.chat
         || ctx().characters?.[ctx().characterId]?.avatar !== speaker || decide()?.version !== decision?.version);
     const stop = () => { if (!stale()) return false; _abort?.(true); return true; };
-    if (stop() || !stillHere()) { recut(); return; }
+    if (stop()) { recut(); return skipSlot('场面已变'); }
+    if (!stillHere()) { recut(); return skipPermission(); }
     // 最近几句正文（后台拿来找相关的旧事；你刚发的那句可能还没同步过去）和此刻在场的人。
     const recentBase = rows.slice(-3), user = rows.slice(-6).findLast(m => m.is_user), eligible = other ? [] : _chat;
     const recent = (decision ? eligible.filter(m => recentBase.includes(source(m))) : recentBase).map(m => String(m.mes ?? ''));
@@ -3148,7 +3203,8 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
         const materials = state.presenceMaterials;
         await digestOld(_chat, p, history, () => stillHere() && state.presenceMaterials === materials,
             () => '', row => source(row)?.mes === row.mes).catch(() => {});
-        if (stop() || !stillHere()) { recut(); return; }
+        if (stop()) { recut(); return skipSlot('场面已变'); }
+        if (!stillHere()) { recut(); return skipPermission(); }
     }
     // 开了叙事组装时后台要先调一次模型（它自己 40 秒超时就退回纯程序那一格），这里多等一会儿。
     let slot, usable;
@@ -3158,12 +3214,23 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     const ask = () => api('slot', { chatKey, speaker, speakerName: camera ? '旁白' : character.name, anchor, ...(callAnchor && { callAnchor }), recent, recentUser, present, room, soft: softFlag(), frontModel: stPrompts?.getChatCompletionModel?.() ?? null }, 60000);
     try { slot = await ask(); }
     catch (error) {
-        if (stop() || error?.name === 'TimeoutError' || error.code === 'window-mismatch' || epoch !== state.epoch) return;
+        if (stop()) return skipSlot('场面已变');
+        if (error?.name === 'TimeoutError') return skipSlot('请求超时');
+        if (error?.code === 'window-mismatch' || epoch !== state.epoch) return skipSlot('窗口变了');
         await new Promise(resolve => setTimeout(resolve, 1500));
-        if (stop() || !stillHere()) return;
-        try { slot = await ask(); } catch { if (!stop()) globalThis.toastr?.warning('这一条没拿到后台的料，角色只看聊天记录写。', 'RP：幕后', { timeOut: 6000 }); return; }
+        if (stop()) return skipSlot('场面已变');
+        if (!stillHere()) return skipPermission();
+        try { slot = await ask(); } catch (retryError) {
+            if (stop()) return skipSlot('场面已变');
+            if (retryError?.name === 'TimeoutError') return skipSlot('请求超时');
+            if (retryError?.code === 'window-mismatch') return skipSlot('窗口变了');
+            return skipSlot('请求失败');
+        }
     } finally { usable = stillHere(); if (!usable) recut(); }
-    if (stop() || !slot || !usable || (decision && visibleEnd < 0 && !slot.callGap)) return;
+    if (stop()) return skipSlot('场面已变');
+    if (!usable) return skipPermission();
+    if (!slot) return skipSlot('场记为空');
+    if (decision && visibleEnd < 0 && !slot.callGap) return skipSlot('无可见锚点');
     if (decision && (other || visibleEnd < 0)) slot = { rule: slot.rule, text: slot.callGap };
     // 当前预设里有条目的几块交给宏（位置由预设定）；没有的按面板设的位置放：0＝跟在主提示词后面，1＝插进聊天里、倒数第几条之前。
     // 调度排的第二个人起（noRepeat）：这一格末尾带一句，前一条已经答了的不重复、只接自己的那一截
@@ -6407,7 +6474,7 @@ on('GENERATION_STARTED', async (type, _options, dryRun) => {
     if (dryRun) return;
     state.genType = type ?? 'normal'; state.genAt = performance.now();
     const c = ctx();
-    state.generation = { epoch: state.epoch, chatKey: state.chatKey, message: ['swipe', 'continue'].includes(type) ? c.chat?.at(-1) : null, active: true };
+    state.generation = { epoch: state.epoch, chatKey: state.chatKey, message: ['swipe', 'continue'].includes(type) ? c.chat?.at(-1) : null, active: true, type };
     await sendPersona();
 });
 on('WORLD_INFO_ACTIVATED', entries => {

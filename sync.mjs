@@ -318,28 +318,30 @@ export function planPlacement({ rule = '', text = '', parts = null, status = '',
 
 const STATUS_PROMPT = `<status_board>
 [状态板] 正文写完以后，最后单独起一行写状态板，格式照下面这行，一个字都不改：
-【状态｜时段｜地点｜过夜：无/是｜跳过：无/具体多久】
+【状态｜时段｜地点｜过夜：无/是｜跳过：无/具体多久｜场面：日常/亲密/紧张】
 - 时段：早上、上午、中午、下午、傍晚、晚上、深夜，选一个。后半夜、天还没亮也写深夜。
 - 地点：{{user}} 此刻在哪，或者正往哪去；隔着电话、消息的人在哪不写。
 - 过夜：这一条里有人睡过了一夜、天亮了写「是」；午睡、打盹、睡下还没醒都写「无」。
 - 跳过：这一条和上一条之间跳过了一段时间，就写多久（「3 天」「2 年」）；正文里只说「若干年后」就写「若干年」；没跳写「无」。
+- 场面看这一条正在写什么。正在写和 {{user}} 的亲热、床戏，写「亲密」。正在打、逃、追，或写到正在发生的枪火、刀光，写「紧张」。其余写「日常」，拿不准写「不明」。
 - 拿不准的那一栏写「不明」。这一行只给后台看，不算正文，不计字数。
 </status_board>`;
-export const statusPrompt = ({ active, user }) => active ? STATUS_PROMPT.replace('{{user}}', () => user || '玩家') : '';
+export const statusPrompt = ({ active, user }) => active ? STATUS_PROMPT.replaceAll('{{user}}', () => user || '玩家') : '';
 
 const STATUS_UNIT = '(?:天|日|年|载|个?月|旬|个?星期|个?礼拜|周|个?小时|个?钟头)';
 export const vagueStatusSkip = new RegExp(`^(?:若干|数|几)\\s*${STATUS_UNIT}$`);
 export const numericStatusSkip = new RegExp(`^((?=[0-9０-９]*[1-9１-９])[0-9０-９]{1,6}|[一二两三四五六七八九十百千万][零〇一二两三四五六七八九十百千万]{0,7})\\s*(${STATUS_UNIT})$`);
-const STATUS_LINE = /^【状态｜(早上|上午|中午|下午|傍晚|晚上|深夜|凌晨|不明)｜([^｜【】\r\n]{1,160})｜过夜：(无|是|不明)｜跳过：([^｜【】\r\n]{1,24})】$/;
+const STATUS_LINE = /^【状态｜(早上|上午|中午|下午|傍晚|晚上|深夜|凌晨|不明)｜([^｜【】\r\n]{1,160})｜过夜：(无|是|不明)｜跳过：([^｜【】\r\n]{1,24})(?:｜场面：([^｜【】\r\n]*))?】$/;
 export function statusMark(line, { legacy = false } = {}) {
     if (typeof line !== 'string' || line.length > 220 || /[\r\n\u2028\u2029]/.test(line)) return null;
     // 已经剥离过的旧状态行保留地点、时段和跳时，睡下或醒来无法证明过了一夜。
     if (legacy) line = line.replace(/｜睡醒：(无|睡下|醒来|不明)｜跳过：/, (_, sleep) => `｜过夜：${sleep === '无' ? '无' : '不明'}｜跳过：`);
     const match = STATUS_LINE.exec(line);
     if (!match) return null;
-    const [, part, place, overnight, skip] = match;
+    const [, part, place, overnight, skip, scene] = match;
     if (!place.trim() || !(['无', '不明'].includes(skip) || vagueStatusSkip.test(skip) || numericStatusSkip.test(skip))) return null;
-    return { part, place: place.trim(), overnight, skip, raw: line };
+    return { part, place: place.trim(), overnight, skip, raw: line,
+        ...(scene === undefined ? {} : { scene: ['日常', '亲密', '紧张'].includes(scene) ? scene : '不明' }) };
 }
 
 export function captureStatusBoard(message, speaker, event = 'read', active = true) {
