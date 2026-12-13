@@ -338,11 +338,24 @@ export function settledByDoing(list, records, { dayOf = () => 0, same = (a, b) =
 }
 
 // 同一件约定记了好几条（试玩 10/5：四条"明天去老维那儿"，诊所看完了结了一条，另外三条一直挂着"今天要办"）：
-// 只连带完成结果之前说的、执行人有交集、字面很像且物件词集合相同的约定。
+// 只连带完成结果之前说的、执行人有交集、字面很像且物件词和检索词都对得上的约定。
 // settled：约定编号 → 了结记录。旧调用只给消息位置时按默认完成处理。
 export function settledTwins(list, settled, matched = null) {
     const of = r => { let p = r.promise; if (typeof p === 'string') { try { p = JSON.parse(p); } catch { p = null; } } return p; };
     const doersOf = r => (Array.isArray(of(r)?.doers) && of(r).doers.length ? of(r).doers : [r.holder_name ?? r.holder]);
+    const sameKeys = (a, b) => {
+        if (!a.keys?.length && !b.keys?.length) return true;
+        const names = new Set([...doersOf(a), ...doersOf(b)]);
+        for (const r of [a, b]) {
+            const others = of(r)?.with;
+            if (Array.isArray(others)) for (const name of others) names.add(name);
+        }
+        const keysOf = r => (r.keys ?? []).filter(key => key.length >= 2 && !names.has(key));
+        const aKeys = keysOf(a), bKeys = keysOf(b);
+        const aText = a.raw_text ?? a.text ?? '', bText = b.raw_text ?? b.text ?? '';
+        return aKeys.every(key => bKeys.includes(key) || bText.includes(key))
+            && bKeys.every(key => aKeys.includes(key) || aText.includes(key));
+    };
     const done = [];
     for (const r of list) {
         const close = settled.get(r.id);
@@ -358,7 +371,7 @@ export function settledTwins(list, settled, matched = null) {
         const objects = new Set(termObjects(r));
         const twin = done.find(c => c.pos > (r.pos ?? 0) && c.objects.size === objects.size
             && [...objects].every(key => c.objects.has(key)) && doersOf(c.r).some(d => doersOf(r).includes(d))
-            && overlap(plainOf(c.r.text), plainOf(r.text)) >= 0.4);
+            && overlap(plainOf(c.r.text), plainOf(r.text)) >= 0.4 && sameKeys(c.r, r));
         if (twin) { out.add(r.id); matched?.set(r.id, twin.r.id); }
     }
     return out;

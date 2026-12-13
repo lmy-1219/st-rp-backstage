@@ -2743,7 +2743,7 @@ export function beatBrief(store, records, chatKey, input = planningInput(store, 
             线: node.线, 假设: node.假设, 往后: node.往后, 已说出的心事: node.已说出的心事 })] : []),
         ...(intimate ? ['【本节点已排的亲密件与当前进度】', ...lines(menu.filter(m => m.plan_id === snapshot.planId && m.purpose === '亲密').map(m => JSON.stringify(m))),
             ...currentIntimateProgress(store, chatKey).map(r => JSON.stringify(r))] : []),
-        '【还挂着的事】', ...lines(context.visible.filter(r => r.type === '想法' || r.promise).slice(-12).map(record)),
+        '【还挂着的事】', ...lines(context.visible.filter(r => !r.closed_by && (r.type === '想法' || r.promise)).slice(-12).map(record)),
         ...lines(menu.map(m => `[事${m.id}] ${JSON.stringify({ 谁: m.who, 题: m.title, 状态: m.status, 核验: m.verification?.state, 前提: m.premise, 收尾: m.closeText, 来源: m.sourceAt })}`)),
         ...lines([...(node?.心事 ?? []), ...(node?.已说出的心事 ?? [])].map(h => JSON.stringify(h))),
         '【相关人物及各自知情】', ...lines(context.roster.filter(p => scene.here.includes(p.name) || menu.some(m => m.who === p.name)).map(p => JSON.stringify({ 谁: p.name, 是谁: p.hook, 档位: p.role }))),
@@ -2866,8 +2866,25 @@ export function situationMaterial(store, records, sit, chatKey, { day, net = nul
     const STATUS = { shown: '拿出来了', used: '接了、用上了', sunk: '一直没人接，沉了', void: '不成立了，撤了' };
     const results = [
         ...store.menuOf(chatKey).filter(m => m.settled_pos != null && m.settled_pos > from && STATUS[m.status === 'sunk_told' ? 'sunk' : m.status])
-            // 沉了的带上"没接会怎样"（外头会有什么动静从这句长）；接了的带上"往后会落下什么"（章程 F2）
-            .map(m => ({ id: `事${m.id}`, sourceIds: s.visible.filter(r => r.matter?.menu === m.id).flatMap(r => [r.id, r.closed_by?.id]).filter(Number.isSafeInteger), line: `${m.who}「${m.title}」：${m.surface} → ${/sunk/.test(m.status) && m.why === SKIP_MISSED ? `${SKIP_MISSED}，沉了` : STATUS[m.status === 'sunk_told' ? 'sunk' : m.status]}${/sunk/.test(m.status) && ifSunkOf(m) ? `（没接会怎样：${ifSunkOf(m)}）` : takenOf(m, s.messages) && ifTakenOf(m) ? `（接了往后：${ifTakenOf(m)}）` : ''}` })),
+            .map(m => {
+                // 和完整规划一样，有效的「推掉」优先于关键词命中和回应材料交付。
+                const refused = refusedOf(m, s.visible);
+                const sunk = /sunk/.test(m.status);
+                let result = refused ? '拿出来了，被推掉了' : STATUS[m.status === 'sunk_told' ? 'sunk' : m.status];
+                if (sunk && m.why === SKIP_MISSED) result = `${SKIP_MISSED}，沉了`;
+                if (refused || sunk) {
+                    const consequence = ifSunkOf(m);
+                    if (consequence) result += `（没接会怎样：${consequence}）`;
+                } else if (takenOf(m, s.messages)) {
+                    const consequence = ifTakenOf(m);
+                    if (consequence) result += `（接了往后：${consequence}）`;
+                }
+                return {
+                    id: `事${m.id}`,
+                    sourceIds: s.visible.filter(r => r.matter?.menu === m.id).flatMap(r => [r.id, r.closed_by?.id]).filter(Number.isSafeInteger),
+                    line: `${m.who}「${m.title}」：${m.surface} → ${result}`,
+                };
+            }),
         ...promised.filter(p => closedBy.get(p.id)?.pos > from).map(p => ({ id: `约${p.id}`, sourceIds: [p.id, closedBy.get(p.id)?.id].filter(Number.isSafeInteger), line: `${[...new Set([...p.doers, ...p.with])].join('和')}说好的：${p.r.text}（约在：${p.when || '没说'}）→ ${closedBy.get(p.id).outcome}：${closedBy.get(p.id).text}` })),
         ...promised.filter(p => !closedBy.has(p.id) && p.due && !p.due.soon && (skip ? p.due.end < day && p.due.end >= day - (skip.lumped ? skip.of : 1) : s.today - p.due.end === 1) && [...p.doers, ...p.with].some(x => !onStage(x)))
             .map(p => ({ id: `约${p.id}`, sourceIds: [p.id, closedBy.get(p.id)?.id].filter(Number.isSafeInteger), line: `${[...new Set([...p.doers, ...p.with])].join('和')}说好的：${p.r.text}（约在：${p.when || '没说'}）→ 到日子没办，${[...p.doers, ...p.with].filter(x => !onStage(x)).join('、')}在镜头外等着` })),
