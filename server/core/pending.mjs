@@ -54,7 +54,7 @@ function promiseItems(records, timeline, same) {
     const timeScale = scaleOf(timeline?.scale);
     const settled = settledBy(records, { dayOf, partAt: part, weekdayOf, timeScale });
     const twinIds = new Map();
-    const twins = settledTwins(visible, new Map([...settled].map(([id, r]) => [id, r.pos])), twinIds);
+    const twins = settledTwins(visible, settled, twinIds);
     // 办了没人记了结的（用户 10/8）：办的人名下有一条说的是同一件的"做"
     const doing = settledByDoing(visible.filter(r => !settled.has(r.id) && !twins.has(r.id)), records, { dayOf, same });
     const open = [], done = [];

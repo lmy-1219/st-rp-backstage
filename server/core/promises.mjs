@@ -338,17 +338,28 @@ export function settledByDoing(list, records, { dayOf = () => 0, same = (a, b) =
 }
 
 // 同一件约定记了好几条（试玩 10/5：四条"明天去老维那儿"，诊所看完了结了一条，另外三条一直挂着"今天要办"）：
-// 了结的那条之前说的、同一拨人、字面很像的，跟着算了结。closedAt：被了结的约定编号 → 了结记在哪条消息上。
-export function settledTwins(list, closedAt, matched = null) {
+// 只连带完成结果之前说的、执行人有交集、字面很像且物件词集合相同的约定。
+// settled：约定编号 → 了结记录。旧调用只给消息位置时按默认完成处理。
+export function settledTwins(list, settled, matched = null) {
     const of = r => { let p = r.promise; if (typeof p === 'string') { try { p = JSON.parse(p); } catch { p = null; } } return p; };
     const doersOf = r => (Array.isArray(of(r)?.doers) && of(r).doers.length ? of(r).doers : [r.holder_name ?? r.holder]);
-    const done = list.filter(r => closedAt.has(r.id));
+    const done = [];
+    for (const r of list) {
+        const close = settled.get(r.id);
+        if (close == null) continue;
+        const { pos, outcome } = typeof close === 'number' ? { pos: close } : close;
+        if (outcome == null || outcome === '' || outcome === '做了') {
+            done.push({ r, pos, objects: new Set(termObjects(r)) });
+        }
+    }
     const out = new Set();
     for (const r of list) {
-        if (closedAt.has(r.id) || !of(r)) continue;
-        const twin = done.find(c => closedAt.get(c.id) > (r.pos ?? 0) && doersOf(c).some(d => doersOf(r).includes(d))
-            && overlap(plainOf(c.text), plainOf(r.text)) >= 0.4);
-        if (twin) { out.add(r.id); matched?.set(r.id, twin.id); }
+        if (settled.has(r.id) || !of(r)) continue;
+        const objects = new Set(termObjects(r));
+        const twin = done.find(c => c.pos > (r.pos ?? 0) && c.objects.size === objects.size
+            && [...objects].every(key => c.objects.has(key)) && doersOf(c.r).some(d => doersOf(r).includes(d))
+            && overlap(plainOf(c.r.text), plainOf(r.text)) >= 0.4);
+        if (twin) { out.add(r.id); matched?.set(r.id, twin.r.id); }
     }
     return out;
 }

@@ -3529,11 +3529,11 @@ const ONCE = p => s => s === 'eve' || s === 'met' || s === 'lapse' || (s === 'la
 export function promisesNow(store, records, chatKey, { visible, messages, dayOf, today, present = [], rosterNames = [], rel = null, setup = null, tl = timelineFor(store, records, chatKey, messages) }) {
     const rows = new Map(tl.rows.map(r => [r.pos, r.part]));
     const weekdayOf = d => weekdayIndex(tl.start, d);
-    const closedAt = new Map([...settledBy(visible, { dayOf, partAt: pos => rows.get(pos) ?? null, weekdayOf, timeScale: tl.scale })].map(([k, r]) => [k, r.pos]));
+    const settled = settledBy(visible, { dayOf, partAt: pos => rows.get(pos) ?? null, weekdayOf, timeScale: tl.scale });
     const same = (a, b) => a === b || sameName(a, b, rosterNames) || (!!rel && !!personOf(rel, a, rosterNames) && personOf(rel, a, rosterNames) === personOf(rel, b, rosterNames));
-    const twins = settledTwins(visible.filter(r => r.promise), closedAt);
+    const twins = settledTwins(visible.filter(r => r.promise), settled);
     // 办了没人记了结的（用户 10/8）：办的人名下有一条说的是同一件的"做"，也算关上
-    const closed = new Set([...closedAt.keys(), ...twins, ...settledByDoing(visible.filter(r => r.promise && !closedAt.has(r.id) && !twins.has(r.id)), visible, { dayOf, same }).keys()]);
+    const closed = new Set([...settled.keys(), ...twins, ...settledByDoing(visible.filter(r => r.promise && !settled.has(r.id) && !twins.has(r.id)), visible, { dayOf, same }).keys()]);
     const start = setup?.钱 ?? [];
     const cast = store.getCast?.(setupKeyFor(store, chatKey)) ?? [], history = store.historyOf?.(chatKey);
     const balance = who => balances(visible, { start, people: [who], roster: rosterNames, cast, relation: rel, messages, history }).find(x => same(x.name, who))?.now ?? null;
