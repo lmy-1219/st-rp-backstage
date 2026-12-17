@@ -364,7 +364,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
                 return { ...contentView(chatKey), saved: result.id, warnings: result.warnings ?? [] };
             } else if (b.action === 'preview') {
                 const config = options.config, model = config.stages?.plan?.model ?? config.planner?.model ?? null;
-                return { system: renderPronouns(withIntimate(withTaste(paceCap(planSystem(options), paceFor(store, chatKey)), { ...options, kind: 'plan', model }), intimateSetup(store, chatKey), options), playerContext(store, chatKey)) };
+                return { system: renderPronouns(withIntimate(withTaste(paceCap(planSystem({ ...options, accessContract: true }), paceFor(store, chatKey)), { ...options, kind: 'plan', model }), intimateSetup(store, chatKey), options), playerContext(store, chatKey)) };
             } else if (b.action && b.action !== 'view') bad('没有这个口味操作');
             if (b.action === 'settings' || b.action === 'select' || b.action === 'progress') settings().refreshPlanPackets?.();
             return contentView(chatKey);
@@ -960,7 +960,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             try {
             store.updatePlanAttempt(attempt, { stage: '解析', outputChars: typeof b.text === 'string' ? b.text.length : 0 });
             const chat = store.requireChat(plan.chat_key);
-            const parsed = parsePlan(str(b.text, 'text', { max: 100000 }), { ...intimatePlanOptions(store, plan.chat_key, planRoster(store, setupKeyOfChat(store, chat), { chatKey: plan.chat_key })), sourceIds: records ? verifiedPlanSourceIds(store, records, plan.chat_key, plan.brief, plan.anchor_pos) : { records: new Set(), menuResults: new Set() } });
+            const parsed = parsePlan(str(b.text, 'text', { max: 100000 }), { ...intimatePlanOptions(store, plan.chat_key, planRoster(store, setupKeyOfChat(store, chat), { chatKey: plan.chat_key })), sourceIds: verifiedPlanSourceIds(store, records, plan.chat_key, plan.brief, plan.anchor_pos) });
             if (!parsed.items.length) bad(`菜单一条都没过：${parsed.dropped.map(d => d.reason).join('；')}`);
             const anchors = withPack(plan.chat_key).world.anchors;
             const years = anchors ? (setup => planYearFlags(parsed, anchors, storyYear(setup), { setup }))(store.setupOf(setupKeyOfChat(store, chat))?.data).map(yearFlagText) : [];

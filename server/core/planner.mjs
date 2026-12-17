@@ -22,6 +22,7 @@ import { scaleOf, scaleNote, DAY, cnCount } from './timescale.mjs';
 import { paceOf, paceNote, spreadLine } from './tempo.mjs';
 import { dateIn, dayNumber, internalDayOf, internalDayOfDate } from './timeline.mjs';
 import { sameName } from './setup.mjs';
+import { contactTargetFor, entryPlayerAt, parsePlayerEntry, playerEntryAction } from './player-entry.mjs';
 import { MENU_EVIDENCE_PROTOCOL, OFFER_HOLD_SPAN, menuEvidenceVersion, menuRecordVersion, menuBoundaryEvidence, citedMenuProof, menuLinkedRecords } from './menu-evidence.mjs';
 import { sameText, messageIn } from '../extension/source-valid.mjs';
 
@@ -542,25 +543,31 @@ export function exhaustedSupply(agenda, state = {}, { at = null, span = OFFER_HO
 }
 export function classifySupply(menu, ctx) {
     const waitingGate = pocketGate(menu, ctx);
+    const allocation = menu.some(hasPocketAccess) ? pocketAvailability(menu, ctx) : null;
+    const allocatingTriggered = allocation && [...allocation.values()].some(row => row.entry === 'triggered');
     return menu.map(m => {
         let kind, reason;
+        const place = allocation?.get(m.id);
         const verdict = m.status === 'shown' ? null : supplyVerdict(m, { exhausted: ctx.exhausted });
         if (['void', 'expired', 'used', 'sunk', 'sunk_told'].includes(m.status)) kind = '退出';
         else if (m.purpose === '亲密' && ctx.allowIntimate?.(m) !== true) { kind = '未核'; reason = '核心亲密资格未通过'; }
         else if (m.status === 'shown') kind = '待应答';
         else if (verdict.state === '否决') { kind = '退出'; reason = verdict.reason; }
+        else if (place?.entry === 'waiting') { kind = '待玩家发起'; reason = place.reason; }
+        else if (place?.entry === 'unverified') { kind = '未核'; reason = place.reason; }
+        else if (place?.entry === 'triggered' && !place.allowed) { kind = '让路'; reason = place.reason; }
         else if (!entryOf(m) || (entryOf(m) === '到现场' && !m.place)) { kind = '未核'; reason = '还没写清怎么露面'; }
-        else if (ctx.today < m.ready_day || !triggerTimeReady(m, ctx.part, ctx) || afterBlocked(m, menu, x => x.status, ctx)) kind = '未到';
+        else if ((ctx.today < m.ready_day && !(place?.entry === 'triggered' && impulsePocket(m))) || !triggerTimeReady(m, ctx.part, ctx) || afterBlocked(m, menu, x => x.status, ctx)) kind = '未到';
         else if (entryOf(m) === '到现场' && !ctx.place) { kind = '未核'; reason = '还不知道镜头在哪儿'; }
         else if (entryOf(m) === '到现场' && !nearPlace(m, ctx.place)) { kind = '不适用'; reason = '还没到这件事发生的地方'; }
         else if (entryOf(m) === '镜头外') { kind = '不适用'; reason = '这件事在镜头外发生'; }
         else {
             const gate = m.status === 'pocket' ? pocketGate(menu, { ...ctx, statusOf: x => x.id === m.id ? 'waiting' : x.status }) : waitingGate;
-            reason = gate.blockedBy(m.id);
+            reason = place?.entry === 'triggered' || (allocatingTriggered && m.status === 'waiting') ? place?.reason : gate.blockedBy(m.id);
             kind = reason ? '让路' : '可用';
-            if (kind === '可用' && m.status === 'waiting') waitingGate.take(m);
+            if (!allocatingTriggered && kind === '可用' && m.status === 'waiting') waitingGate.take(m);
         }
-        return { id: m.id, kind, ...(reason ? { reason } : {}) };
+        return { id: m.id, kind, ...(reason ? { reason } : {}), ...(place?.review ? { followup: place.followup, review: place.review } : {}) };
     });
 }
 export function planningDecision({ snapshot, menu = snapshot.menu, scene, state = {}, lastPlan, verdict = null, running = false, nowMs = Date.now(), exhausted = null }) {
@@ -780,9 +787,15 @@ const lineOf = r => `· [${r.id}] ${r.when} ${r.holder_name ?? r.holder}：${r.t
 
 // 规划简报：本局此刻的账（只给已经确立的事实和候选状态，给规划者看的幕后材料）。
 // s.ts：这一局的时间尺度（章程 G2）；按年、按月走的局，开头先说一句"天"按什么读，"第几天"写成第几年。
+const PLAYER_ENTRY_NOTE = [
+    '【起步】一件事确实只有等玩家自己行动才会开始时，在该件加可选的「起步」。看看玩家照自己的打算行动时，是否还有人或眼前变化能让这件事开始，有就照常写。',
+    '例如 {"起步":{"唯一入口":"玩家主动","主动行动":[{"谁":"玩家","对象":"角色甲","方式":"电话","目的":"联系"}]}}。谁、对象、方式和目的都写清。若目的为联系，方式只填电话、消息或上门，后续留给实际联系之后。',
+].join('\n');
+
 export function planSystem(options = {}) {
     const base = options.mode === 'beat' ? [BEAT_INTRO, ...PLAN_TASTE, EVENT_FIELDS, BEAT_EXAMPLE].join('\n') : PLAN_SYSTEM;
-    return ['plan.dare', 'plan.shape', 'plan.alive'].reduce((text, id, i) => text.replace(tasteBlocks[i], promptText(id, options)), base);
+    const system = options.accessContract ? base.replace(EVENT_CONTRACT_NOTE, EVENT_CONTRACT_NOTE + '\n\n' + PLAYER_ENTRY_NOTE) : base;
+    return ['plan.dare', 'plan.shape', 'plan.alive'].reduce((text, id, i) => text.replace(tasteBlocks[i], promptText(id, options)), system);
 }
 
 // 上一份心思只供规划接着排事。输入顺序是主角团在前、要紧的人在后，超预算从末尾删。
@@ -1469,12 +1482,14 @@ export function sourceIdsFromBrief(brief = '') {
 }
 export function verifiedPlanSourceIds(store, records, chatKey, brief, through = null) {
     const ids = sourceIdsFromBrief(brief);
-    const visible = records.visible(chatKey).filter(r => through == null || r.pos <= through);
+    const visible = (records?.visible(chatKey) ?? []).filter(r => through == null || r.pos <= through);
     const recordIds = new Set(visible.map(r => r.id));
     const matters = new Map(visible.filter(r => r.type === '做' && r.matter?.menu != null && !r.matter.kind).map(r => [r.id, r.matter.menu]));
     const results = new Set(visible.filter(r => r.type === '了结' && r.outcome && matters.has(r.idea_ref)).map(r => matters.get(r.idea_ref)));
     const node = effectivePlanNode(store, chatKey, store.lastReadyPlan(chatKey));
     return { records: new Set([...ids.records].filter(id => recordIds.has(id))), menuResults: new Set([...ids.menuResults].filter(id => results.has(id))),
+        contactTarget: contactTargetFor(store, chatKey),
+        sourcePlayer: () => entryPlayerAt(store.currentMessages(chatKey), through ?? Infinity),
         promises: new Set(visible.filter(r => r.promise && ids.records.has(r.id)).map(r => r.id)),
         assumptions: new Set((node?.假设 ?? []).filter(h => String(brief).includes(h.编号)).map(h => h.编号)),
         minds: new Set([...(node?.心事 ?? []), ...(node?.已说出的心事 ?? [])].filter(h => String(brief).includes(h.编号)).map(h => h.编号)) };
@@ -1636,6 +1651,11 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
             item.premise = m.前提.trim(); item.closeText = m.收尾.trim();
             item.conditions = m.持续条件.map(row => ({ condition: row.条件.trim(), ...(row.依据 ? { basis: referenceOf(row.依据, sourceIds) } : {}) }));
             if (m.入戏依据 !== null && !item.entryBasis) item.entryBasis = null;   // 引用对不上（T173）：去掉这条依据照收，basisOf 已记一笔
+        }
+        const access = parsePlayerEntry(given.起步, { player, contactTarget: sourceIds?.contactTarget, sourcePlayer: sourceIds?.sourcePlayer });
+        if (access) {
+            item.access = access;
+            if (access.actionUnverified) warnings.push(`「${item.title}」玩家主动行动的起步条件未核实`);
         }
         // 用意写成了归不出来的话：记成氛围，照收；收下了在 dropped 里记一句（kept：这件收下了）
         const guessed = !item.purpose && str(m['用意'], 40);
@@ -2015,7 +2035,8 @@ export const NOW_MOTIF = '后续·当下';
 // timeScale：这一局的尺度；时间主件答不出两端的时段时，兜底照旧比较剧情日和条数。
 // pace：这局的节奏（章程 H2，tempo.paceOf）——份数、沉底的时段数和条数、氛围意外各几件、一场戏叠几件；不给就是中档。
 // stacked：此刻这场戏里已经拿出来、还没下文的有几件（stackedHere）；到了这一档的上限，别的先不进口袋（镜头外的、局势排的"当下"、跟着约定的不算）。
-export function stepPocket(menu, { today, start = null, part = null, dayOf = null, at = 0, firm = null, hold = null, keep = () => false, gone = null, timeScale = DAY, pace = null, stacked = 0, contentTier = null, visible = [], messages = [], notHere = () => false, verified = false, exhausted = () => false }) {
+export function stepPocket(menu, ctx) {
+    const { today, dayOf = null, at = 0, firm = null, hold = null, keep = () => false, gone = null, timeScale = DAY, pace = null, contentTier = null } = ctx;
     const ts = scaleOf(timeScale);
     const basePace = paceOf(pace, ts);
     const intimateFirst = contentTier === '纯NSFW';
@@ -2049,51 +2070,99 @@ export function stepPocket(menu, { today, start = null, part = null, dayOf = nul
     for (const m of menu.filter(m => m.status === 'pocket' && !out(m) && !held(m) && !expiryHeld.has(m.id) && (!keep(m) || worn(m)))) {
         const basis = staleBy(m);
         if (!basis) continue;
-        const change = { id: m.id, status: 'sunk', ...(keep(m) ? { why: `递了 ${m.offered_n} 次没人接，不再等说好的那件事` } : {}) };
+        const entry = capacityEntry(m, ctx).entry;
+        const change = entry === 'normal'
+            ? { id: m.id, status: 'sunk', ...(keep(m) ? { why: `递了 ${m.offered_n} 次没人接，不再等说好的那件事` } : {}) }
+            : { id: m.id, status: 'expired', why: entry === 'waiting' ? '等玩家主动行动的期限已过' : '复查期限已过，尚未交付后续' };
         if (Number.isFinite(basis.day)) Object.defineProperty(change, 'basisDay', { value: basis.day });
         if (basis.part) Object.defineProperty(change, 'basisPart', { value: basis.part });
         changes.push(change);
     }
-    const gate = pocketGate(menu, { today: sink.today, start, part, at, hold, pace: p, stacked, contentTier, timeScale, gone, verified, exhausted,
-        statusOf: m => changes.find(c => c.id === m.id)?.status ?? m.status, visible, messages, notHere });
-    let full = false;
-    for (const m of gate.ready) {
-        const entry = entryOf(m);
-        if (full && entry !== '眼前') continue;
-        if (!gate.canEnter(m.id)) continue;
-        changes.push({ id: m.id, status: 'pocket', pocket_day: sink.today });
-        gate.take(m);
-        // 外头的候选照旧在满袋时停，眼前件仍可进袋。
-        if (entry !== '眼前' && entry !== '镜头外' && !hold && !now(m) && gate.full()) full = true;
+    const statusOf = m => changes.find(c => c.id === m.id)?.status ?? m.status;
+    for (const { item, allowed } of pocketAvailability(menu, { ...ctx, today: sink.today, statusOf }).values()) {
+        if (allowed && statusOf(item) === 'waiting') changes.push({ id: item.id, status: 'pocket', pocket_day: sink.today });
     }
     return changes;
+}
+
+export const hasPocketAccess = m => m?.access?.onlyPlayer === true || m?.access?.actionUnverified === true;
+const impulsePocket = m => m.status === 'pocket' && m.pocket_by === '兴头';
+
+function capacityEntry(m, ctx) {
+    if (!hasPocketAccess(m) || !['waiting', 'pocket'].includes(m.status)
+        || (m.status === 'pocket' && m.promise_ref != null && ctx.hold?.related(m))) return { entry: 'normal' };
+    if (m.access.actionUnverified || !m.access.action?.actor || !m.access.action?.target || !m.access.action?.way || !m.access.action?.purpose)
+        return { entry: 'unverified' };
+    const action = playerEntryAction(m, ctx);
+    if (!action) return { entry: 'waiting' };
+    const reply = m.held_reply;
+    const adopted = reply && messageIn(ctx.messages, reply);
+    const deliveredAction = adopted && !adopted.hidden
+        && (action.pos <= reply.offerPos ? action : playerEntryAction(m, ctx, reply.offerPos));
+    return { entry: 'triggered', action: deliveredAction || action, ...(deliveredAction ? { retained: true } : {}) };
+}
+
+export function pocketAvailability(menu, ctx = {}) {
+    return pocketGate(menu, ctx).allocate();
 }
 
 // 普通入袋和兴头提前共用；唯一可免的是候选件的 ready_day。
 // statusOf 让普通步进看见本轮先过期／沉底的结果；提前按写入前的最新菜单重建。
 // 核验：问 supplyVerdict（T173 1b）。开着核验或合同件，只有核验否决的不进袋；没核过、拿不准、调用失败、耗尽都按可供，
 // 进袋、占容量和类别份额都和别的件一样。exhausted 参数还收着（调用方照传），只交给读口写原因，不再拦。
-export function pocketGate(menu, { today, start = null, part = null, at = 0, hold = null, gone = null, pace = null, stacked = 0, contentTier = null, timeScale = DAY, statusOf = m => m.status, visible = [], messages = [], notHere = () => false, verified = false, exhausted = () => false } = {}) {
+export function pocketGate(menu, ctx = {}) {
+    const { today, start = null, part = null, at = 0, hold = null, gone = null, pace = null, stacked = 0, contentTier = null, timeScale = DAY,
+        statusOf = m => m.status, visible = [], messages = [], notHere = () => false, verified = false, exhausted = () => false } = ctx;
     const base = paceOf(pace, scaleOf(timeScale)), intimateFirst = contentTier === '纯NSFW';
     const p = intimateFirst ? { ...base, mix: { ...base.mix, 亲密: base.name === '慢' ? 1 : 2 } } : base;
     const now = m => m.motif === NOW_MOTIF;
     const blocked = m => afterBlocked(m, menu, statusOf, { visible, messages });
+    const entries = new Map(menu.map(m => [m.id, capacityEntry(m, ctx)]));
+    const entry = m => entries.get(m.id).entry;
+    const retained = m => statusOf(m) === 'pocket' && entries.get(m.id).retained === true;
+    const applies = m => statusOf(m) === 'waiting' || (statusOf(m) === 'pocket' && entry(m) === 'triggered' && !retained(m));
+    const byId = new Map(menu.map(m => [m.id, m]));
+    const expiries = new Map();
+    const expiryOf = m => {
+        if (!expiries.has(m.id)) expiries.set(m.id, gone?.(m));
+        return expiries.get(m.id);
+    };
     const valid = m => {
-        if (statusOf(m) !== 'waiting' || ((verified || m.contract === 1) && vetoed(m, { exhausted }))) return false;
-        const expiry = gone?.(m);
+        if (!applies(m) || ['waiting', 'unverified'].includes(entry(m))
+            || ((verified || m.contract === 1 || entry(m) === 'triggered') && vetoed(m, { exhausted }))) return false;
+        if (entry(m) === 'triggered' && m.purpose === '亲密' && ctx.allowIntimate && !ctx.allowIntimate(m)) return false;
+        const expiry = expiryOf(m);
         return !expiry?.status && !expiry?.pendingExpiry && !blocked(m);
     };
+    const readyDay = m => today >= m.ready_day || (entry(m) === 'triggered' && impulsePocket(m));
     const time = { today, start };
-    const ready = menu.filter(m => valid(m) && today >= m.ready_day && triggerTimeReady(m, part, time))
-        .sort((a, b) => rankOf(a, intimateFirst) - rankOf(b, intimateFirst) || a.ready_day - b.ready_day || a.id - b.id);
-    const stillIn = menu.filter(m => statusOf(m) === 'pocket' && entryOf(m) !== '眼前');
-    const budget = pocketBudget(menu, ready.filter(m => entryOf(m) !== '眼前').length, p);
+    const hasTriggered = [...entries.values()].some(e => e.entry === 'triggered');
+    const order = m => hold?.related(m) ? 0 : 1;
+    const ready = menu.filter(m => valid(m) && (readyDay(m) || m.id === ctx.earlyId) && triggerTimeReady(m, part, time))
+        .sort((a, b) => (hasTriggered ? order(a) - order(b) : 0) || rankOf(a, intimateFirst) - rankOf(b, intimateFirst) || a.ready_day - b.ready_day || a.id - b.id);
+    const stillIn = menu.filter(m => statusOf(m) === 'pocket' && entryOf(m) !== '眼前'
+        && (retained(m) || ['normal', 'unverified'].includes(entry(m))));
+    // 同锚点重取时，本轮已正常入袋的件仍计入本轮扩容量尺。
+    const newlyAdmitted = hasTriggered ? stillIn.filter(m => m.pocket_pos === at && !m.pocket_by && entry(m) === 'normal').length : 0;
+    const budget = pocketBudget(menu, ready.filter(m => entryOf(m) !== '眼前' && today >= m.ready_day).length + newlyAdmitted, p);
     const countsForBudget = m => entryOf(m) !== '镜头外' && !(entryOf(m) === '到现场' && notHere(m));
     let used = stillIn.filter(countsForBudget).reduce((sum, m) => sum + units(m), 0);
     const kinds = new Map(Object.keys(p.mix).map(k => [k, stillIn.filter(m => m.purpose === k).length]));
     const blockedBy = (id, { ignoreReadyDay = false } = {}) => {
-        const m = menu.find(m => m.id === id);
-        if (!m || !valid(m) || !triggerTimeReady(m, part, time) || (!ignoreReadyDay && !(today >= m.ready_day))) return '还没到出场的时候';
+        const m = byId.get(id);
+        if (m && entry(m) === 'waiting') return '待玩家发起';
+        if (m && entry(m) === 'unverified') return '玩家主动行动的起步条件未核实';
+        if (m && entry(m) === 'triggered') {
+            const expiry = expiryOf(m);
+            if (expiry?.status) return expiry.why || '事件期限已经过了';
+            if (expiry?.pendingExpiry) return '在等核实事件期限';
+            const verdict = supplyVerdict(m, { exhausted });
+            if (verdict.state === '否决') return verdict.reason;
+            if (blocked(m)) return '在等前置事件办成';
+        }
+        if (m && retained(m)) return null;
+        if (!m || !valid(m) || !triggerTimeReady(m, part, time) || (!ignoreReadyDay && !readyDay(m))) return '还没到出场的时候';
+        if (entry(m) === 'triggered' && entryOf(m) === '到现场' && notHere(m)) return '还没到这件事发生的地方';
         if (entryOf(m) === '眼前' || entryOf(m) === '镜头外') return null;
         if (hold && !hold.related(m) && !now(m)) return '在等今天这件约';
         if (!now(m) && kinds.has(m.purpose) && kinds.get(m.purpose) >= p.mix[m.purpose]) return '同类的事已经排满';
@@ -2101,17 +2170,36 @@ export function pocketGate(menu, { today, start = null, part = null, at = 0, hol
         if (hold || now(m) || !used || used + units(m) <= budget) return null;
         return '口袋已经排满';
     };
-    return {
-        ready,
-        blockedBy,
-        canEnter: (id, options) => !blockedBy(id, options),
-        take(m) {
-            if (entryOf(m) === '眼前' || entryOf(m) === '镜头外') return;
-            if (countsForBudget(m)) used += units(m);
-            if (kinds.has(m.purpose)) kinds.set(m.purpose, kinds.get(m.purpose) + 1);
-        },
-        full: () => used >= budget,
+    const take = m => {
+        if (entryOf(m) === '眼前' || entryOf(m) === '镜头外') return;
+        if (countsForBudget(m)) used += units(m);
+        if (kinds.has(m.purpose)) kinds.set(m.purpose, kinds.get(m.purpose) + 1);
     };
+    const full = () => used >= budget;
+    const row = (m, reason) => ({
+        item: m, allowed: !reason, reason, ...entries.get(m.id),
+        ...(entry(m) === 'triggered' && reason ? {
+            followup: '只交付尚未发生的后续', review: { ttl: ttlOf(m), pocketPos: m.pocket_pos ?? null,
+                when: '原期限内下一次符合时点、场景和人物权限的回复' },
+        } : {}),
+    });
+    const allocate = () => {
+        const results = new Map();
+        let stop = false;
+        for (const m of ready) {
+            const e = entryOf(m);
+            const stops = stop && e !== '眼前';
+            const reason = stops ? '口袋已经排满' : blockedBy(m.id, { ignoreReadyDay: m.id === ctx.earlyId });
+            results.set(m.id, row(m, reason));
+            if (reason) continue;
+            take(m);
+            if (e !== '眼前' && e !== '镜头外' && !hold && !now(m) && full()) stop = true;
+        }
+        for (const m of menu) if (!results.has(m.id)) results.set(m.id, row(m,
+            applies(m) || retained(m) || ['waiting', 'unverified'].includes(entry(m)) ? blockedBy(m.id) : null));
+        return results;
+    };
+    return { ready, blockedBy, canEnter: (id, options) => !blockedBy(id, options), take, full, allocate };
 }
 
 const RANK = { 主线: 0, 关系: 1, 亲密: 1.75, 意外: 2, 氛围: 3 };

@@ -6,14 +6,14 @@ import { wayOf, partsBetween } from './arrival.mjs';
 import { confirmedContacts } from './contact-verdict.mjs';
 import { boardFor } from './board.mjs';
 import { pendingFor } from './pending.mjs';
-import { entryOf, awaitingExtract, afterBlocked, supplyVerdict } from './planner.mjs';
+import { entryOf, awaitingExtract, afterBlocked, supplyVerdict, hasPocketAccess } from './planner.mjs';
 import { sameName } from './setup.mjs';
 import { normalizeRelations, personOf, leaderOf } from './relations.mjs';
 import { absentPeople, pickContact } from './contacts.mjs';
 import { sharedMatter } from './matters.mjs';
 import { narrationOf, canonicalPart, PARTS } from './timeline.mjs';
 // slot.mjs 也 import 这里（旁白那一格读名单）：两边都只在调用时用对方，循环引用没事
-import { timelineFor, playModeOf, menuDays, paceFor, supplyEligibility, pocketTime, candidateProjection } from './slot.mjs';
+import { timelineFor, playModeOf, menuDays, paceFor, supplyEligibility, pocketTime, candidateProjection, pocketAvailabilityFor, playerEntryMenuAt } from './slot.mjs';
 import { enteredSince, emptySegment, arrivalState, confirmFloorOf } from './landing.mjs';
 import { leadReady } from './eventlead.mjs';
 import { PER_PART } from './knock.mjs';
@@ -170,9 +170,10 @@ export function doorAt(input = {}) {
         const pocketAt = m => (m.status === 'shown' ? m.settled_pos ?? m.pocket_pos : m.pocket_pos);
         // 口袋件挂不挂在门上：各条照原样拆成具名判断，仍按原顺序短路求值
         const notVetoed = m => m.status === 'shown' || supplyVerdict(m).state !== '否决';
-        const inPocket = m => m.status === 'pocket' || m.status === 'shown';
+        const inPocket = m => m.status === 'shown' || (m.status === 'pocket' && (!hasPocketAccess(m) || m.playerEntry?.allowed === true));
         const notBlocked = m => m.status === 'shown' || !afterBlocked(m, menu, x => x.status, { visible: input.visible, messages });
-        const comesToDoor = m => entryOf(m) === '找上门' || ['消息', '电话'].includes(m.entry);
+        const comesToDoor = m => (m.playerEntry?.entry !== 'triggered' || m.playerEntry.action?.avatar === card.avatar)
+            && (entryOf(m) === '找上门' || ['消息', '电话'].includes(m.entry));
         const notEnteredYet = m => !enteredSince(pocketAt(m), { who, avatar: card.avatar, messages, anchors: input.anchors ?? null, arrivals: input.arrivalHistory ?? input.arrivals ?? [], knockLive: input.knockLive, confirmFloor: input.confirmFloor ?? null });
         const pockets = (memory ? [] : menu).filter(m => ownIdentity(m) && notVetoed(m) && inPocket(m) && notBlocked(m) && comesToDoor(m) && notEnteredYet(m));
         const reached = !memory && reach && ownIdentity({...reach,who:reach.person ?? reach.who});
@@ -216,9 +217,17 @@ export function doorAt(input = {}) {
         const unsaid = errands.length > 0 && errands.every(e => e.status !== '排着') && person.plan?.back === '没说' && !person.plan?.backLine;
         const errandsDue = errands.every(e => e.status !== '排着') && person.plan?.back !== '不回来' && (['上门', '消息', '电话'].includes(person.plan?.back) || !!person.plan?.backLine || unsaid);
         if (errands.length) add('errand', errands[0].id, errandsDue, true, `在外头办事：${errands.map(e => e.text).join(' → ')}${errandsDue ? '，差不多办完了' : ''}`, context, unsaid ? '消息' : '');
+        const contactPockets = new Set(pockets.filter(m => m.playerEntry?.entry === 'triggered').map(m => m.id));
         for (const m of pockets) {
             const clean = project(m);
             if (!clean || (m.surface && !clean.surface) || (!clean.surface && !clean.title)) continue;
+            if (m.playerEntry?.entry === 'triggered') {
+                const { way } = m.playerEntry.action;
+                const label = '接续玩家已开始的联系';
+                add('pocket', m.id, !m.early && !m.awaiting && !earlyPart(m), false, label,
+                    [clean.title, clean.surface].filter(Boolean).join('：'), '', '', pocketAt(m), { ways: [way] });
+                continue;
+            }
             const way = m.entry === '电话' ? '打来电话' : m.entry === '消息' ? '发来消息' : wayOf(`${m.title ?? ''}${m.surface ?? ''}`);
             // 旁白已经替他把消息、来电递出来了（拿出来了、不是他自己当面拿的）：门上写"发来过消息：露面那句"，方式只给那一种；
             // 进场那份接着这条说（main.arrive 看 sent：露面原文、应答带过去，别重发一遍）（场记章程 B1）
@@ -240,7 +249,7 @@ export function doorAt(input = {}) {
         if (reached) add('reach', reach.id ?? who, true, false, reach.matter ? `可能来联系：${reach.matter}` : '可能来联系', [...new Set([reach.matterText, reach.hook, ...(reach.threads ?? []).map(r => r.text)].filter(Boolean))].join('；'));
         candidates.sort((a, b) => Number(b.ready) - Number(a.ready) || rank(a) - rank(b));
         // 在压成每人一条之前保留请求，既有来意不改来源，联系方式以玩家这次动作优先。
-        const withRequest = c => playerRequest ? { ...c, playerRequest, ...(['电话', '消息', '上门'].includes(playerRequest.way) ? { ways: [playerRequest.way] } : {}) } : c;
+        const withRequest = c => playerRequest && (c.source.type !== 'pocket' || !contactPockets.has(c.source.id) || c.ways.includes(playerRequest.way)) ? { ...c, playerRequest, ...(['电话', '消息', '上门'].includes(playerRequest.way) ? { ways: [playerRequest.way] } : {}) } : c;
         if (candidates[0]) items.push({ ...withRequest(candidates[0]), alternatives: candidates.slice(1).map(withRequest) });
     }
     // 一人一条（试玩 10/10：名册里同一个人有旧卡、现卡两张，门上挂了两条）：按关系表认成同一个人的几张卡只留一条——
@@ -331,8 +340,14 @@ export function doorFor(store, records, chatKey, { present = [], recentUser = ''
     // 核验耗尽的口袋件（T140b 第三项）：由调用方传入同一份派生资格，只做标记（exhausted）。T173 1b 起谁有资格上门只问 supplyVerdict：
     // 耗尽算未知、按可供，照样挂在门上；什么时候叩门仍由 knock 那套判。只做标记、不滤出目录（后件依赖照旧按全目录判）
     const out = exhausted ?? supplyEligibility(store, records, chatKey, planner);
-    const menu = awaitingPockets(earlyLeads(store, store.menuOf?.(chatKey) ?? [], timeline, { visible, messages }), { messages, isDone, record: planner?.record !== false, same: sameWho })
-        .map(m => out(m) ? { ...m, exhausted: true } : m);
+    const entryMessages = anchor === 'start' || (match && !matched) ? [] : messages;
+    const rawMenu = playerEntryMenuAt(store, records, chatKey, store.menuOf?.(chatKey) ?? [], entryMessages);
+    const availability = pocketAvailabilityFor(store, records, chatKey, { menu: rawMenu, messages: entryMessages, timeline, present, board, exhausted: out, planner });
+    const menu = awaitingPockets(earlyLeads(store, rawMenu, timeline, { visible, messages }), { messages, isDone, record: planner?.record !== false, same: sameWho })
+        .map(m => {
+            const entry = hasPocketAccess(m) ? availability.get(m.id) : null;
+            return entry || out(m) ? { ...m, ...(entry ? { playerEntry: { allowed: entry.allowed, entry: entry.entry, action: entry.action } } : {}), ...(out(m) ? { exhausted: true } : {}) } : m;
+        });
     const holds = read(store, `arrival_hold:${chatKey}`, []);
     const arrivals = read(store, `arrivals:${chatKey}`, []), arrivalHistory = read({ getMeta: store.getRawMeta ?? store.getMeta }, `arrivals:${chatKey}`, []);
     const knocks = read(store, `knocks:${chatKey}`, []);

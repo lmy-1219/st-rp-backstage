@@ -10,7 +10,8 @@ const text = value => String(value ?? '').trim().replace(/[。.!！]+$/, '');
 export const menuSource = m => m.sourceAt ?? m.anchorAt ?? (Number.isInteger(m.anchor_pos) ? { pos: m.anchor_pos, fp: m.anchor_fp ?? null } : null);
 // 版本只认绑定了那一版的来源（带露面条件的件）；普通件的锚点改了字不算换了一件。
 export const menuEvidenceVersion = m => hash([m.id, m.plan_id, m.sourceAt ?? null, m.who, m.surface, m.showCondition,
-    m.closeText, m.premise, m.conditions, m.entry, m.place, m.goer, m.respond, m.cause, m.entryBasis, m.origin]);
+    m.closeText, m.premise, m.conditions, m.entry, m.place, m.goer, m.respond, m.cause, m.entryBasis, m.origin,
+    ...(m.access ? [m.access] : [])]);
 // 来源、身份或结构修订，即使正文相同，也不是同一份证明。
 export const menuRecordVersion = r => hash([r.id, r.pos, r.fp, r.raw_text ?? r.text, r.type, r.tense ?? null,
     !!r.todo, r.todo_kind ?? null, r.promise ?? null, !!r.guess, !!r.fabricated, !!r.unfinished,

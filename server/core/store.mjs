@@ -1953,7 +1953,14 @@ export function openStore(file) {
         return rows.find(r => r.type === '了结' && r.outcome && happened.has(r.idea_ref)) ?? null;
     }
     function putMenuContract(id, item) {
-        if (item.contract === 1) setMeta(`menu_contract:${id}`, JSON.stringify({ version: 1, conditions: item.conditions ?? [] }));
+        if (item.contract === 1 || item.access) setMeta(`menu_contract:${id}`, JSON.stringify({ version: 1, conditions: item.conditions ?? [],
+            ...(item.contract !== 1 ? { legacy: true } : {}), ...(item.access ? { access: item.access } : {}) }));
+    }
+    function readMenuContract(m) {
+        const contract = fromJson(getMeta(`menu_contract:${m.id}`));
+        if (contract?.version !== 1) return;
+        if (!contract.legacy) { m.contract = 1; m.conditions = contract.conditions; }
+        if (contract.access?.onlyPlayer === true || contract.access?.actionUnverified === true) m.access = contract.access;
     }
     function recordEvidenceLive(chatKey, record) {
         const current = menuEvidenceRecords(chatKey).find(r => r.id === record?.id);
@@ -2179,12 +2186,12 @@ export function openStore(file) {
         for (const m of items) {
             readMenuCondition(chatKey, m, plans.find(p => p.id === m.plan_id));
             readCells(m);
-            const contract = fromJson(getMeta(`menu_contract:${m.id}`));
-            if (contract?.version === 1) { m.contract = 1; m.conditions = contract.conditions; }
+            readMenuContract(m);
             m.cause = causeFor(chatKey, fromJson(m.cause_ref)) ? fromJson(m.cause_ref) : null;
             m.entryBasis = fromJson(m.entry_basis);
         }
         const { steps, logs, proofs } = sourceMenuSteps(chatKey, items, plans, { speaker, settledOnly, logUpTo }, h, live, replaced);
+        const replyMessages = items.some(m => m.access?.onlyPlayer) ? currentMessages(chatKey) : [];
         if (appearances) {
             const uses = new Map(), shown = new Map();
             for (const s of steps) {
@@ -2216,9 +2223,16 @@ export function openStore(file) {
             // 时效核验撤回原证据时，过期与那份核验一起撤回。
             const expiryVerdict = itemSteps.some(s => s.status === 'expired' && s.by_name === EXPIRY_REVIEW) ? verify(m) : null;
             const settled = itemSteps.filter(s => s.status !== 'expired' || s.by_name !== EXPIRY_REVIEW || expiryVerdict?.state === '前提没了');
-            for (const s of settled) if (s.status === 'offered') Object.assign(m, { held_by: s.by_name, held_pos: s.pos });
+            for (const s of settled) if (s.status === 'offered') {
+                Object.assign(m, { held_by: s.by_name, held_pos: s.pos });
+                if (m.access?.onlyPlayer) {
+                    const reply = replyMessages[s.pos + 1];
+                    if (s.pending && reply && !reply.hidden && hisReply(reply, s.by_name))
+                        m.held_reply = { pos: reply.pos, fp: reply.fp, offerPos: s.pos };
+                }
+            }
             else if (s.status === KEPT) m.kept_pos = s.pos;
-            else Object.assign(m, { status: s.status, why: s.why ?? null, conditionStep: s.status === 'shown' && Object.hasOwn(proofs.get(s.id) ?? {}, 'condition') ? s.id : null }, s.status === 'waiting' ? { pocket_day: null, pocket_pos: null, pocket_step: null, pocket_by: null, held_by: null, held_pos: null, settled_step: null, settled_pos: null, settled_by: null, settled_day: null, early_why: null } : {}, s.status === 'pocket' ? { pocket_day: s.story_day, pocket_pos: s.pos, pocket_step: s.id, pocket_by: s.by_name ?? null, early_why: s.by_name === '兴头' ? s.why ?? null : m.early_why } : {}, m.settled_pos == null && ['shown', 'used', 'sunk', 'void', 'expired'].includes(s.status) ? { settled_pos: s.pos, settled_step: s.id, settled_by: s.by_name ?? null, settled_day: s.story_day } : {});
+            else Object.assign(m, { status: s.status, why: s.why ?? null, conditionStep: s.status === 'shown' && Object.hasOwn(proofs.get(s.id) ?? {}, 'condition') ? s.id : null }, s.status === 'waiting' ? { pocket_day: null, pocket_pos: null, pocket_step: null, pocket_by: null, held_by: null, held_pos: null, ...(m.held_reply ? { held_reply: null } : {}), settled_step: null, settled_pos: null, settled_by: null, settled_day: null, early_why: null } : {}, s.status === 'pocket' ? { pocket_day: s.story_day, pocket_pos: s.pos, pocket_step: s.id, pocket_by: s.by_name ?? null, early_why: s.by_name === '兴头' ? s.why ?? null : m.early_why } : {}, m.settled_pos == null && ['shown', 'used', 'sunk', 'void', 'expired'].includes(s.status) ? { settled_pos: s.pos, settled_step: s.id, settled_by: s.by_name ?? null, settled_day: s.story_day } : {});
             // offered_n（T077）：递出过几次——按不同消息位置去重（同一楼换人开口、左滑重来只算一次）；没递过的件不加这个字段
             // 退回 waiting 的那一步（/停 撤回、重新规划）把这件重新算起：撤掉的递送没成，不计
             const offeredAt = new Set();
