@@ -9,11 +9,11 @@ import { withRecommended } from './recommended.mjs';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { openStore, fingerprint, planFailure, freshAncestorIn } from './store.mjs';
-import { knowsByName, knownIn, openRecords, TEXT_PARTS, recordParts, materialSources, sliceParts, partsText, partsSources } from './records.mjs';
+import { openStore, fingerprint, planFailure, freshAncestorIn, memberReaderKind } from './store.mjs';
+import { knowsByName, knownIn, openRecords, TEXT_PARTS, recordParts, materialSources, sliceParts, partsText, partsSources, validOffstageExchange } from './records.mjs';
 import { loadConfig } from './config.mjs';
 import { createStagesAdmin } from './stages.mjs';
-import { addFaces, cardMeta } from './cast.mjs';
+import { addFaces, cardMeta, resolveIdentity, sameIdentity } from './cast.mjs';
 import { PROFILE_SYSTEM, profilePrompt, parseProfile, profileHash } from './profile.mjs';
 import { SCENE_SYSTEM, OUTING, scenePrompt, parseScene, admitImpulse, stillThere, movedTo } from './scene.mjs';
 import { periodGapOpen } from './tempo.mjs';
@@ -40,7 +40,7 @@ import { SETTLE_SYSTEM, settlePrompt, parseSettle, settlementTimes, fallbackStep
 import { crewOf, crewEntry, latestNode, crewPushDue, pushedMeta, pushKey, pushText, effectiveNode } from './crew.mjs';
 import { secretCandidates, recordSecretLeaks, activeLeaks, secretLeakLines } from './held.mjs';
 import { bodyGate, holdBodyContact, heldContactText } from './body.mjs';
-import { ASK_SYSTEM, askPrompt, parseAsk, knownFor, exchangeRecords, INFORM_SYSTEM, informPrompt, parseInform } from './offstage.mjs';
+import { ASK_SYSTEM, askPrompt, parseAsk, asksAway, askIdentityOptions, knownFor, exchangeRecords, INFORM_SYSTEM, informPrompt, parseInform } from './offstage.mjs';
 import { lifeSheet, homeChanged } from './life.mjs';
 import { boardFor, sourceVersion } from './board.mjs';
 import { confirmKnockBrief, executionFor, knockEntry, unrequestedFollower } from './auto.mjs';
@@ -81,7 +81,7 @@ import { createServer, VERSION } from './server.mjs';
 import { wantedProxy, proxyActive, proxyEnv } from './proxy.mjs';
 import { setupKeyFor, setupKeyOfChat, progressKeyOfChat } from './setup-key.mjs';
 import { activeRoster, inUse } from '../extension/sync.mjs';
-import { sameText } from '../extension/source-valid.mjs';
+import { sameText, messageIn } from '../extension/source-valid.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const arg = name => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
@@ -1114,20 +1114,35 @@ async function askAway({ chatKey, pos, fp, asker, askerAvatar, target, targetAva
     if (!cfg.offstage?.enabled || !cfg.offstage?.ask || !s?.baseUrl || !s.apiKey || !s.model || records.spentToday() >= cfg.extractor.dailyBudgetUsd) return { ok: true, skipped: true };
     const chat = store.requireChat(chatKey);
     const messages = store.currentMessages(chatKey);
-    if (!store.historyOf(chatKey).sees(chatKey, pos, fp, null, 'text')) return { ok: true, skipped: true };
-    const visible = records.visible(chatKey);
-    const head = `${asker}（${way}）问${target}：`;
-    if (visible.some(r => store.historyOf(chatKey).sameText(r.fp, fp) && String(r.text).startsWith(head))) return { ok: true, skipped: true, idempotent: true };
+    const history = store.historyOf(chatKey);
     const roster = store.getCast(setupKeyOfChat(store, chat)) ?? [], names = roster.map(e => e.name);
+    const sourceMatches = (current, currentMessages, currentRoster) => {
+        if (!store.historyOf(chatKey).sees(chatKey, pos, fp, null, 'text')) return false;
+        const source = messageIn(currentMessages, { pos, fp });
+        return !!source && asksAway([source], { roster: currentRoster, ...askIdentityOptions(store, current), absent: () => true })
+            .some(ask => ask.askerAvatar === askerAvatar && ask.targetAvatar === targetAvatar
+                && ask.asker === asker && ask.target === target && ask.way === way && ask.text === text);
+    };
+    if (!validOffstageExchange({ askerAvatar, targetAvatar, way }) || !sourceMatches(chat, messages, roster)) return { ok: true, skipped: true };
+    const through = messages.at(-1)?.pos ?? pos;
+    const visible = records.visible(chatKey, { through });
+    const head = `${asker}（${way}）问${target}：`;
+    const alreadyAsked = rows => rows.some(r => r.holder === askerAvatar && history.sameText(r.fp, fp) && String(r.text).startsWith(head));
+    if (alreadyAsked(visible)) return { ok: true, skipped: true, idempotent: true };
     const rawRel = store.relationsOf(setupKeyOfChat(store, chat));
-    const rel = rawRel ? normalizeRelations(rawRel) : null;
+    const active = activeRoster(roster);
+    const uniqueParties = resolveIdentity(active, asker).person?.avatar === askerAvatar && resolveIdentity(active, target).person?.avatar === targetAvatar;
+    const rel = rawRel && uniqueParties ? normalizeRelations(rawRel) : null;
     const tie = rel ? personOf(rel, target, names)?.关系?.find(r => sameName(r.对, asker, names))?.是 ?? '' : '';
     const profile = store.profileOf?.(targetAvatar)?.text ?? '';
     const tl = timelineFor(store, records, chatKey, messages);
     const dayOf = p => tl.rows.filter(r => r.pos <= p).at(-1)?.day ?? 0;
-    const known = knownFor(visible, { name: target, text, roster, when: r => relativeDay(tl.today - dayOf(r.pos), tl.scale) });
+    const knows = store.recordKnowledgeFor({ chatKey, avatar: targetAvatar, kind: memberReaderKind(targetAvatar) },
+        { speakerName: target, through, projected: true,
+            same: (a, b, record) => record.job_id == null && !record.source_basis ? sameName(a, b, names) : a === b });
+    const known = knownFor(visible, { knows, text, when: r => relativeDay(tl.today - dayOf(r.pos), tl.scale) });
     let where = '';
-    try { where = boardFor(store, records, chatKey, { present: [], timeline: tl }).people.find(p => sameName(p.name, target, names))?.place ?? ''; } catch {}
+    try { where = boardFor(store, records, chatKey, { present: [], timeline: tl }).people.find(p => sameIdentity(p, { name: target, avatar: targetAvatar }, active))?.place ?? ''; } catch {}
     const started = Date.now();
     try {
         const r = await createModelClient({ ...s, maxOutputTokens: 1000 }).complete({ system: renderPronouns(ASK_SYSTEM, { ...playerContext(store, chatKey), person: target }), user: askPrompt({ asker, target, way, text, tie: String(tie).slice(0, 200), profile, known, where }) });
@@ -1135,8 +1150,13 @@ async function askAway({ chatKey, pos, fp, asker, askerAvatar, target, targetAva
         records.logAssemble({ chatKey, speaker: '(镜头外回话)', model: s.model, servedModel: r.servedModel, status: 'done', usage: r.usage, costUsd, ms: Date.now() - started, raw: r.text });
         const got = parseAsk(r.text);
         if (!got) return { ok: false };
-        for (const d of exchangeRecords({ ask: { fp, asker, askerAvatar, target, targetAvatar, way, text }, reply: got.reply, aside: got.aside })) records.addDerived({ storyId: chat.story_id, ...d });
-        store.setMeta(`offstage_reply:${chatKey}:${asker}`, JSON.stringify({ pos, fp, target, way, question: text, reply: got.reply, aside: got.aside, at: messages.at(-1)?.pos ?? pos, used: false }));
+        const current = store.requireChat(chatKey);
+        const currentRoster = store.getCast(setupKeyOfChat(store, current)) ?? [];
+        if (!sourceMatches(current, store.currentMessages(chatKey), currentRoster)) return { ok: true, skipped: true };
+        if (alreadyAsked(records.visible(chatKey))) return { ok: true, skipped: true, idempotent: true };
+        const exchange = exchangeRecords({ ask: { fp, asker, askerAvatar, target, targetAvatar, way, text }, reply: got.reply, aside: got.aside });
+        for (const d of exchange) records.addDerived({ storyId: chat.story_id, ...d });
+        store.setMeta(`offstage_reply:${chatKey}:${askerAvatar}`, JSON.stringify({ pos, fp, target, way, question: text, reply: got.reply, aside: got.aside, at: messages.at(-1)?.pos ?? pos, used: false }));
         log(`askAway ${chatKey}: ${asker} → ${target} (${way}) ${costUsd.toFixed(4)}`);
         return { ok: true, ...got };
     } catch (error) {

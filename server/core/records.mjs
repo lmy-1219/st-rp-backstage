@@ -1,4 +1,4 @@
-import { freshChain } from './store.mjs';
+import { freshChain, memberReaderKind } from './store.mjs';
 import { sameText } from '../extension/source-valid.mjs';
 import { callAudienceOf, isPrivate, visibilityTag, visOf, visibleTo } from './visibility.mjs';
 import { isSelfLabel } from '../extension/sync.mjs';
@@ -218,13 +218,40 @@ export function verifiedQuotes(record, message) {
     return (record.quotes ?? []).filter(quote => typeof quote === 'string' && quote.trim() && message.text.includes(quote));
 }
 
+export function validOffstageExchange(exchange) {
+    const { askerAvatar, targetAvatar, way } = exchange ?? {};
+    return (way === '消息' || way === '电话') && askerAvatar !== targetAvatar
+        && [askerAvatar, targetAvatar].every(avatar => memberReaderKind(avatar) === 'card' && avatar.trim() === avatar && avatar.length > 0);
+}
+
 // record 须是已过现有来源检查的普通账，audience 须是当前投影后的数组。
 // presentAt(avatar, pos)：在场主件的读口，由 store.recordKnowledgeFor 传进来；同名多卡时那一楼在场的才算听到（批 5，第 5 条）。没给（系统不管的窗）照旧拿不准。
-export function decideRecordKnowledge(record, reader, { speakerName, names, sourceOf, same, userName, projected, stableNameAt = () => projected, presentAt = null }) {
+export function decideRecordKnowledge(record, reader, { speakerName, names, sourceOf, same: compareNames, userName, projected, stableNameAt = () => projected, presentAt = null }) {
     if (!Array.isArray(record.audience)) return { allow: false, reason: 'source-pending' };
+    const { avatar, kind } = reader;
+    let evidence = record.known;
+    if (typeof evidence === 'string') {
+        try { evidence = JSON.parse(evidence); } catch { return { allow: false, reason: 'source-pending' }; }
+    }
+    const exchanges = (Array.isArray(evidence) ? evidence : [evidence]).filter(entry => entry && Object.hasOwn(entry, 'offstageExchange'));
+    if (exchanges.length) {
+        const exchange = exchanges[0].offstageExchange;
+        if (!projected || !Array.isArray(evidence) || exchanges.length !== 1 || !validOffstageExchange(exchange)
+            || record.job_id != null || record.source_basis || record.source_unknown)
+            return { allow: false, reason: 'source-pending' };
+        const { askerAvatar, targetAvatar, way } = exchange;
+        const parties = [askerAvatar, targetAvatar];
+        if (!parties.includes(record.holder)) return { allow: false, reason: 'source-pending' };
+        const source = sourceOf(record), channel = visOf(source);
+        if (!source || source.is_user || (source.speaker && memberReaderKind(source.speaker) !== 'name' && source.speaker !== askerAvatar)
+            || channel === false || (channel && (channel.way !== way || (channel.fromAvatar && channel.fromAvatar !== askerAvatar)
+                || (channel.toAvatar && channel.toAvatar !== targetAvatar))))
+            return { allow: false, reason: 'source-pending' };
+        return kind === 'card' && parties.includes(avatar) ? { allow: true, reason: 'offstage-exchange' } : { allow: false, reason: 'denied' };
+    }
+    const same = (a, b) => compareNames(a, b, record);
     const known = knowsByName(record, speakerName, same);
     const legacy = { allow: known, reason: known ? 'legacy-name' : 'denied' };
-    const { avatar, kind } = reader;
     if (projected && (!known && record.holder !== avatar || record.job_id == null || record.source_basis)) return legacy;
     const source = sourceOf(record);
     if (!source) return { allow: false, reason: 'source-pending' };

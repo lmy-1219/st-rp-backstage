@@ -586,7 +586,7 @@ function recallMentionedAction(name, recent, recentUser, candidates, usable) {
 
 export function selectMaterial({ name, present = [], messages, records: given, openIdeaIds, recent = [], recentUser = '', queryKeys = [],
     queryWide = [], sense = null, recalled = new Map(), timeMarks = [], timeRecs = null, anchors = null, sawAt = null, avatar = null, pool: wantPool = false,
-    skipOpen = null, more = false, scale = 1, timeScale = DAY, tag = null, boardAt = null, timeStart = null, dayOf = null, knowsRecord }) {
+    skipOpen = null, more = false, scale = 1, plainScale = scale, timeScale = DAY, tag = null, boardAt = null, timeStart = null, dayOf = null, knowsRecord }) {
     if (!Array.isArray(recent)) recent = recent ? [String(recent)] : [];
     // scale：跟着 ST 的上下文大小（slot.roomFit，N-288）：旧事给几条照它放宽、收窄，至少一条
     const n = k => Math.max(1, Math.round(k * (Number(scale) > 0 ? scale : 1)));
@@ -708,9 +708,11 @@ export function selectMaterial({ name, present = [], messages, records: given, o
     // 纯程序那一格少给几条（D-100 起第一个开口的人更常拿到它，得读着顺、不像流水账）：按相关度取前 5 条；原话只给最相关的两条。
     // 不按"够不上最相关那条的几成"筛：字面打的分分不清真相关和撞了词（实测"今晚谁睡沙发"筛掉了四百条前沙发弹簧断了，
     // "排异又犯了"却留下了只沾"神经接口"的芯片）。组装那条路照旧用 hits（候选宽一点，挑由模型来）。
-    const firsts = [...new Set([...senseFirst, ...leadRecs])].filter(r => hits.includes(r));
-    const byScore = [...firsts, ...hits.filter(r => !firsts.includes(r)).sort((a, b) => relevance.get(b.id) - relevance.get(a.id))];
-    const plainHits = take(byScore, n(more ? MORE.plain : PLAIN_MAX)).sort((a, b) => a.pos - b.pos);
+    const plainCount = k => Math.max(1, Math.round(k * plainScale));
+    const plainOrder = plainScale === scale ? hits : take(order, plainCount(more ? MORE.recall : MAX_RECALL));
+    const firsts = [...new Set([...senseFirst, ...leadRecs])].filter(r => plainOrder.includes(r));
+    const byScore = [...firsts, ...plainOrder.filter(r => !firsts.includes(r)).sort((a, b) => relevance.get(b.id) - relevance.get(a.id))];
+    const plainHits = take(byScore, plainCount(more ? MORE.plain : PLAIN_MAX)).sort((a, b) => a.pos - b.pos);
     const quoted = new Set(byScore.slice(0, 2).map(r => r.id));
 
     // 长期或永久的改变：只在和眼下有关、或他刚到场时给。每轮都给会被前台当成每轮都要处理的事
@@ -778,15 +780,18 @@ export const lessonLines = ({ name, lessons = [], when }) => (lessons.length
     ? [`眼下的情形，让${name}想起自己以前的一回（${personWord(name)}记得；这回怎么做由${personWord(name)}，不用特意提起）：`, ...lessons.map(r => lessonText(r, when))] : []);
 
 // 纯程序版的一格：按时间顺序给，同一天的并成一行（读着像一段话，不像清单）；原话只挂在最相关的两条上。
-export function renderPlain({ name, entry, hits, plainHits = null, quoted = null, state, open, when, historyWhen = when, who, lessons = [] }, projection = null) {
-    const lines = [], kept = projection && [];
-    const addGroup = (block, rows) => {
+export function renderPlain({ name, entry, hits, plainHits = null, quoted = null, state, open, when, historyWhen = when, who, lessons = [] }, projection = null, { cap, ids = [] } = {}) {
+    const lines = [], sources = [], kept = projection && [], required = [];
+    const addGroup = (block, rows, protect = false) => {
         if (!block.length) return;
         lines.push(...block);
+        sources.push([], ...rows.map(r => !projection || projection.allowed.has(r) ? [r.id] : []));
+        if (protect) required.push(...block.slice(1));
         if (kept) kept.push(null, ...rows.map((r, i) => projection.allowed.has(r) ? [block[0], block[i + 1]] : null));
     };
     if (entry) {
         lines.push(entry);
+        sources.push([]);
         kept?.push([null, entry]);
     }
     addGroup(lessonLines({ name, lessons, when }), lessons);
@@ -794,6 +799,7 @@ export function renderPlain({ name, entry, hits, plainHits = null, quoted = null
     if (shown.length) {
         const head = `${name}记得的、和眼下有关的旧事：`;
         lines.push(head);
+        sources.push([]);
         kept?.push(null);
         const groups = [];
         for (const r of shown) {
@@ -801,7 +807,7 @@ export function renderPlain({ name, entry, hits, plainHits = null, quoted = null
             if (g && g.when === w) g.items.push(r); else groups.push({ when: w, items: [r] });
         }
         for (const g of groups) {
-            const earlier = new Map(), approved = kept && [];
+            const earlier = new Map(), approved = kept && [], lineIds = [];
             const items = g.items.map(r => {
                 const owner = who(r), tail = `${owner}${!quoted || quoted.has(r.id) ? quote(r) : ''}`;
                 let text = uniqueSentences(String(r.text), earlier.get(owner) ?? '');
@@ -810,19 +816,24 @@ export function renderPlain({ name, entry, hits, plainHits = null, quoted = null
                 earlier.set(owner, `${earlier.get(owner) ?? ''}\n${text}`);
                 const item = `${text.replace(/[。．.]+$/, '')}${tail}`;
                 if (item && projection?.allowed.has(r)) approved.push(item);
+                if (item && (!projection || projection.allowed.has(r))) lineIds.push(r.id);
                 return item;
             }).filter(Boolean);
             const dateLine = items => `· ${g.when}：${items.join('；')}。`;
             if (items.length) {
                 lines.push(dateLine(items));
+                sources.push(lineIds);
                 kept?.push(approved.length ? [head, dateLine(approved)] : null);
             }
         }
     }
-    if (state.length) addGroup([`${name}知道的、一直算数的现状：`, ...state.map(r => `· ${r.text}${who(r)}（${when(r)}起）`)], state);
-    const openLines = renderOpen({ name, open, when, who }, kept ? addGroup : null);
-    if (!kept) lines.push(...openLines);
-    const text = finish(name, lines, undefined, kept && (index => kept.splice(index, 1)));
+    if (state.length) addGroup([`${name}知道的、一直算数的现状：`, ...state.map(r => `· ${r.text}${who(r)}（${when(r)}起）`)], state, true);
+    renderOpen({ name, open, when, who }, addGroup);
+    const text = finish(name, lines, undefined, index => {
+        sources.splice(index, 1);
+        kept?.splice(index, 1);
+    }, cap, cap != null, line => required.includes(line));
+    ids.push(...sources.flat());
     const arrived = projection?.arrival && text ? projection.arrival(text) : text;
     if (kept) {
         const survives = line => !projection.arrival || `\n${arrived}\n`.includes(`\n${line}\n`);
@@ -858,15 +869,20 @@ export function renderOpen({ name, open, when, who }, addGroup = null) {
     ];
 }
 
-export function finish(name, lines, renderedLength = text => text.length, onDrop = null) {
+export function finish(name, lines, renderedLength = text => text.length, onDrop = null, cap = SOFT_CHARS, strict = false, required = () => false) {
     if (!lines.length) return '';
     const head = `以下是${name}自己知道、此刻可能用得上的事，只供参考：\n`;
     let text = head + lines.join('\n');
-    while (renderedLength(text) > SOFT_CHARS && lines.filter(l => l.startsWith('· ')).length > 1) {
-        const index = lines.findIndex(l => l.startsWith('· '));
+    const removable = l => l.startsWith('· ') && (!strict || !required(l));
+    while (renderedLength(text) > cap && lines.filter(removable).length > (strict ? 0 : 1)) {
+        const index = lines.findIndex(removable);
         lines.splice(index, 1);
         onDrop?.(index);
-        text = head + lines.join('\n');
+        if (strict && !lines[index]?.startsWith('· ') && /：$/.test(lines[index - 1] ?? '')) {
+            lines.splice(index - 1, 1);
+            onDrop?.(index - 1);
+        }
+        text = lines.length ? head + lines.join('\n') : '';
     }
     return text;
 }

@@ -34,7 +34,7 @@ export const KNOBS = [
     { path: 'slot.front.prices', group: '给前台的', type: 'bool', label: "行情和看人要价", help: "给前台行情，建议有买卖戏再开。" },
     { path: 'slot.front.fixers', group: '给前台的', type: 'bool', label: "说到的派活的人", help: "给前台派活资料，建议需要时再开。" },
     { path: 'slot.front.seeds', group: '给前台的', type: 'bool', label: "世界的底色", help: "提供背景动静，建议保持开启。" },
-    { path: 'slot.maxChars', group: '那一格', type: 'int', min: 400, max: 6000, label: "总长度（字）", help: "限制场记长度，建议先用默认。" },
+    { path: 'slot.maxChars', group: '那一格', type: 'int', min: 400, max: 6000, label: "当前轮材料参考篇幅", help: "参与最低保障计算，实际篇幅随场记总池和材料需求调整。" },
     { path: 'assembler.enabled', group: '那一格', type: 'bool', label: "叙事组装", help: "用模型串起旧事，建议按需开启。" },
     { path: 'assembler.budgetMs', group: '那一格', type: 'int', min: 0, max: 60000, label: "组装最多等（毫秒）", help: "限制组装等待，建议先用默认。" },
     // 活人感

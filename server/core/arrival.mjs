@@ -218,7 +218,7 @@ export function remoteWayAt(pos, opts = {}) {
     return new Map(readRemoteAt(opts)(pos).map(({ name, way }) => [name, way]));
 }
 
-function readRemoteAt({ arrivals = [], anchors = null, members = [], messages = null, userName = null, notes = [], knockLive = null, confirmFloor = null } = {}) {
+export function readRemoteAt({ arrivals = [], anchors = null, members = [], messages = null, userName = null, notes = [], knockLive = null, confirmFloor = null } = {}) {
     assertKnockReader(knockLive, remoteWayAt);
     const entries = (Array.isArray(arrivals) ? arrivals : Object.values(arrivals ?? {})).filter(e => e && Number.isFinite(Number(e.at)));
     const list = messages ? [...messages].sort((a, b) => (a.pos ?? 0) - (b.pos ?? 0)) : null;

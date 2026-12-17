@@ -2223,7 +2223,7 @@ export function awaitingExtract(m, { messages = [], isDone = null, record = true
 const NOT_KNOWN = /不知道|不清楚|不知情|并不知|还不知|没意识到|蒙在鼓里|不晓得|没察觉|没发现/;
 export const knownOnly = text => String(text ?? '').split(/(?<=[。；;！!？?，,])/).filter(s => s.trim() && !NOT_KNOWN.test(s)).join('').replace(/[，,、\s]+$/, '').trim();
 // 牵头的人知道的只给他自己（N-277，用户 10/2：递给别的开口的人会串知、身份混乱）；"世界"牵头的是外面都看得见的，谁拿到都给。
-const knowLine = (m, speaker = null) => {
+export const knowLine = (m, speaker = null) => {
     if (speaker && m.who !== speaker && m.who !== WORLD) return [];
     const know = knownOnly(m.know);
     return know ? [m.who === WORLD ? `  （这时外面知道的、看得见的：${know}）` : `  （这时${m.who}知道的、看到的：${know}）`] : [];
@@ -2258,7 +2258,11 @@ export function entryOf(m) {
 // 规划者写了"在哪"：中文的地名中心词在尾巴上（"正规中介"看"中介"），也认带着地方字的那一截（"在零件摊前等人"看"零件摊"）。
 // 只有"用在"可比的旧口袋（猜的）：放宽——用在里任一个实在的两字词正文里有就算到了（"两人去酒馆赴约"对上"进了酒馆"）；认错了也只是回到原来的递法。
 const PLACE_STOP = /的时候|时候|出门|一起|那儿|那里|这里|路上|地方|去的|到了|之后|以后|回来|一趟|接上|第[一二三]站|[今明昨]天|[今明昨][早晚]|早上|上午|中午|下午|傍晚|晚上|夜里|深夜|凌晨|两人|那个|这个|一个/g;
-const PLACE_END = /[摊店铺厅馆所院室场楼房吧介厢街巷站市库仓]/;
+const PLACE_END = /[摊店铺厅馆所院室场楼房吧介厢街巷站市库仓台]/;
+const PLACE_MODIFIERS = /[那这][家间个]|(?<=[\p{L}\p{N}])的(?=[\p{L}\p{N}])/gu;
+// 同一场所的接待点常写成「前台」或「柜台」，只互换地点中心词。
+const PLACE_DESK_ALIASES = { 前台: '柜台', 柜台: '前台' };
+const placeWords = text => text.replace(PLACE_MODIFIERS, '').trim();
 export function nearPlace(m, sceneText, names = []) {
     const place = String(m?.place ?? '').trim().replace(/^在/, '').replace(/[「」]/g, '');
     const scene = String(sceneText ?? '');
@@ -2270,35 +2274,47 @@ export function nearPlace(m, sceneText, names = []) {
     const same = finder?.same ?? ((a, b) => a === b);
     const parts = text => {
         const clean = String(text).replace(/[「」]/g, '').trim();
+        const words = placeWords(clean);
         const people = named(clean);
-        const end = [...clean].findLastIndex(c => PLACE_END.test(c));
-        const center = end > 0 ? clean.slice(end - 1, end + 1) : '';
-        const before = end > 0 ? clean.slice(0, end - 1) : '';
+        const end = words.split('').findLastIndex(c => PLACE_END.test(c));
+        const center = end > 0 ? words.slice(end - 1, end + 1) : '';
+        // 识别地区时，沿用原文里分隔地区和场所的「的」或空格。
+        const originalEnd = clean.split('').findLastIndex(c => PLACE_END.test(c));
+        const before = originalEnd > 0 ? clean.slice(0, originalEnd - 1) : '';
         const regionWord = (before.match(/^(.+?)(?:的|\s)/)?.[1] ?? '').trim();
         const region = !people.length && /^(?:地区|城|镇|街|区|路|巷|村|市|省|州|县|坊|院区|园区)|[街巷镇区县市省州村]$/.test(regionWord) ? regionWord : '';
-        return { center, people, region };
+        return { words, center, end, people, region: placeWords(region) };
     };
     const a = parts(place), b = parts(scene);
+    const desk = a.center.endsWith('台');
     // 裸中心词不是具体地点，不能仅凭原样出现就放行。
-    if (scene.includes(place) && !(place === a.center && !a.people.length && !a.region)) return true;
-    if (!a.center || a.center !== b.center) return false;
+    const bare = a.words === a.center && (desk || (!a.people.length && !a.region));
+    if (a.words.length < 2 || bare) return false;
+    if (b.words.includes(a.words)) return true;
+    const alias = PLACE_DESK_ALIASES[a.center];
+    if (alias && b.words.includes(a.words.slice(0, a.end - 1) + alias + a.words.slice(a.end + 1))) return true;
+    // 台要连同场所或区域限定一起对上。同一区域或同一个人可以出现在不同场所的台边。
+    if (desk || !a.center || a.center !== b.center) return false;
     if (a.people.some(x => b.people.some(y => same(x, y)))) return true;
-    return !!a.region && !!b.region && (scene.includes(a.region) || place.includes(b.region));
+    return !!a.region && !!b.region && (b.words.includes(a.region) || a.words.includes(b.region));
 }
 // 镜头外的那件：进口袋以后剧情时间真过去了没有（跨天、时段跳了两档以上）。partAt(pos)：那条的时段。
 const PART_ORDER = ['早上', '上午', '中午', '下午', '傍晚', '晚上', '深夜', '凌晨'];
 export const triggerTimeReady = (m, part, { today, start = null } = {}) => {
     const text = m?.trigger?.time;
-    if (text && Number.isInteger(today)) {
+    const hasToday = Number.isInteger(today);
+    let day = null;
+    if (text) {
         const date = internalDayOfDate(start, text, m.said_day ?? m.ready_day ?? today);
         const ordinal = /第\s*([0-9０-９零〇一二两三四五六七八九十百千万]+)\s*天(?![后以之])/.exec(text);
         const n = ordinal ? cnCount(ordinal[1]) : null;
-        const day = date ?? (Number.isSafeInteger(n) && n > 0 ? internalDayOf(start, n) : null);
+        day = date ?? (Number.isSafeInteger(n) && n > 0 ? internalDayOf(start, n) : null);
         const current = date != null && scaleOf(start).unit === '小时' ? Math.floor(today / 24) * 24 : today;
-        if (day != null && day !== current) return current > day;
+        if (hasToday && day != null && day !== current) return current > day;
     }
     const wanted = PART_ORDER.indexOf(partIn(text));
-    return wanted < 0 || (PART_ORDER.indexOf(part) >= wanted);
+    const actual = PART_ORDER.indexOf(part);
+    return wanted < 0 || actual >= wanted || (actual < 0 && (day == null || hasToday));
 };
 export function timePassed(m, { at, dayOf = null, partAt = () => null, away = false } = {}) {
     if (away) return true;
@@ -2307,9 +2323,11 @@ export function timePassed(m, { at, dayOf = null, partAt = () => null, away = fa
     const a = PART_ORDER.indexOf(partAt(m.pocket_pos)), b = PART_ORDER.indexOf(partAt(at));
     return a >= 0 && b >= 0 && b - a >= 2;
 }
+const eventBullet = text => `· ${text}`;
 export function offscreenLines(m, { userName = '玩家' } = {}) {
+    if (!m.surface && !m.respond) return [];
     return [`这段时间里${m.who}自己碰上过一件事（${userName}不在跟前的时候）：`,
-        `· ${m.surface}——${m.respond}`,
+        m.surface && m.respond ? `· ${m.surface}——${m.respond}` : eventBullet(m.surface || m.respond),
         `  （这是${m.who}自己的经历：提不提、什么时候提、怎么提、说几分，照${personWord(m.who)}的性子；要是这段时间${personWord(m.who)}一直守在${userName}身边、没离开过，就当没发生，别提）`];
 }
 export function errandLines(m, { goer }) {
@@ -2360,6 +2378,7 @@ const OFFSCREEN_NOTE = "要是它在玩家不在的时候发生在〔当事人�
 // 写到它冒出来、他有了自己的反应就停。他怎么看它、接不接、告诉谁、说多少、瞒不瞒，照他自己的性子——瞒下的、说错的，往后可能被翻出来。
 // camera：镜头（N-276，玩家一个人时的旁白）——它不是人，没有"他的反应"：写到冒出来就停，后面看玩家
 export function pocketLines(m, { userName = '玩家', speaker = null, camera = false, faceLead = false } = {}) {
+    if (!m.surface) return [];
     if (entryOf(m) === '眼前') return [
         '幕后口袋（这件事就在眼前，不用等空当，看见什么随口带一句进戏里）：',
         eventLine(m, m.surface, speaker),
@@ -2380,13 +2399,17 @@ export function pocketLines(m, { userName = '玩家', speaker = null, camera = f
 }
 // 玩家伸手了：该给的别吊着、别挤牙膏（B 段实测：一点点往外挤，一件事拖十几轮）；但怎么给是他的——可以讲条件、留一手、打自己的算盘，那也是他的选择。
 const HIS_WAY = "怎么说、说到什么份上由〔当事人〕：可以讲条件、留一手、打自己的算盘——那是〔当事人〕的选择，瞒下的以后可能被翻出来";
+const eventHeading = (m, text) => m.title ? text : text.replace(/「(?:undefined|null)?」/, '');
 export function respondLines(m, { userName = '玩家', speaker = null, faceLead = false } = {}) {
-    return [`${userName}伸手接了「${m.title}」这件事，这回别吊着、别挤牙膏（${renderPronouns(HIS_WAY, { person: faceLead ? m.who : speaker ?? m.who })}；这场戏什么时候散看${userName}和场面，别替它收尾、别让谁提前走）：`, eventLine(m, m.respond, speaker), ...knowLine(m, speaker)];
+    if (!m.respond) return [];
+    return [eventHeading(m, `${userName}伸手接了「${m.title}」这件事，这回别吊着、别挤牙膏（${renderPronouns(HIS_WAY, { person: faceLead ? m.who : speaker ?? m.who })}；这场戏什么时候散看${userName}和场面，别替它收尾、别让谁提前走）：`), eventLine(m, m.respond, speaker), ...knowLine(m, speaker)];
 }
 // 角色已经把这件事拿出来了（记账认出来的）：下一次它牵头的人开口时交出后半截——玩家接了、问了就别吊着，没接不硬塞。
 export function shownLines(m, { userName = '玩家', speaker = null, faceLead = false } = {}) {
-    return [`「${m.title}」这件事已经冒出来了：${userName}要是接了、问了，这回别吊着；没接就不用硬塞（${renderPronouns(HIS_WAY, { person: faceLead ? m.who : speaker ?? m.who })}；这场戏什么时候散看${userName}和场面，别替它收尾）：`, eventLine(m, m.respond, speaker), ...knowLine(m, speaker)];
+    if (!m.respond) return [];
+    return [eventHeading(m, `「${m.title}」这件事已经冒出来了：${userName}要是接了、问了，这回别吊着；没接就不用硬塞（${renderPronouns(HIS_WAY, { person: faceLead ? m.who : speaker ?? m.who })}；这场戏什么时候散看${userName}和场面，别替它收尾）：`), eventLine(m, m.respond, speaker), ...knowLine(m, speaker)];
 }
 export function sinkLines(m) {
+    if (!m.sink) return [];
     return [renderPronouns("有件事一直没人接，就这么过去了（〔当事人〕知道的话，提不提、怎么提随〔当事人〕；不带责备）：", { person: m.who }), `· ${m.sink}`];
 }

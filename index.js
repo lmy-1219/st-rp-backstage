@@ -3211,7 +3211,7 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     // 这一次能发多长（ST 给的：上下文减回复长度）、上一次实际发了多长（N-288）：后台照这个放宽或收窄"想起的"
     const room = { tokens: Number(_contextSize) || null, ...(state.lastPrompt ?? {}) };
     // 要不到就隔一秒半再要一次（试玩 10/11：左滑正撞上导入规划，后台那一下没答上，这一条什么料都没拿到，只能照聊天记录往下写）
-    const ask = () => api('slot', { chatKey, speaker, speakerName: camera ? '旁白' : character.name, anchor, ...(callAnchor && { callAnchor }), recent, recentUser, present, room, soft: softFlag(), frontModel: stPrompts?.getChatCompletionModel?.() ?? null }, 60000);
+    const ask = () => api('slot', { chatKey, speaker, speakerName: camera ? '旁白' : character.name, anchor, ...(callAnchor && { callAnchor }), recent, recentUser, present, room, gapOnly: Boolean(decision && (other || visibleEnd < 0)), soft: softFlag(), frontModel: stPrompts?.getChatCompletionModel?.() ?? null }, 60000);
     try { slot = await ask(); }
     catch (error) {
         if (stop()) return skipSlot('场面已变');

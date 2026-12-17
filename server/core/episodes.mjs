@@ -129,7 +129,7 @@ export const asksPast = (text, timeScale = DAY) => timeAsked(text, timeScale).le
 // episodes：liveEpisodes 的结果；dayOf(pos)、partAt(pos)：剧情日和时段；today：今天；knows(scene)：他在不在场；
 // hitPos：召回挑中的旧账在哪几条（最相关的在前）；recentFrom：这条以后的前台自己看得见（按事问时不重复给）。
 export const EPISODE_CHARS = 2400;
-export function episodeLines(episodes, { name, text, dayOf, partAt = () => null, today, knows, hitPos = [], recentFrom = Infinity, when = d => `${d} 天前`, cap = EPISODE_CHARS, count = 2, timeScale = DAY }) {
+export function episodeLines(episodes, { name, text, dayOf, partAt = () => null, today, knows, hitPos = [], recentFrom = Infinity, when = d => `${d} 天前`, cap = EPISODE_CHARS, count = 2, timeScale = DAY, candidates = false }) {
     const mine = episodes.filter(knows);
     if (!mine.length) return [];
     const asked = timeAsked(text, timeScale);
@@ -147,11 +147,14 @@ export function episodeLines(episodes, { name, text, dayOf, partAt = () => null,
         return `· ${when(today - d)}${p ? p : ''}${e.place ? `，${e.place}` : ''}：${e.text}`;
     });
     // 超了就先丢按事挑来的、再丢最早的（问的那天整段留着）
-    let lines = rows;
-    const size = ls => ls.reduce((s, l) => s + l.length + 1, head.length);
-    while (lines.length > 1 && size(lines) > cap) {
-        const i = picked.findIndex((e, k) => lines.includes(rows[k]) && !byTime.includes(e));
-        lines = lines.filter(l => l !== rows[i >= 0 ? i : picked.findIndex((_, k) => lines.includes(rows[k]))]);
+    const keep = picked.map((_, i) => i);
+    const order = [...keep.filter(i => !byTime.includes(picked[i])), ...keep.filter(i => byTime.includes(picked[i]))];
+    if (candidates) return { head, rows, order };
+    let length = rows.reduce((size, line) => size + line.length + 1, head.length);
+    for (const i of order) {
+        if (length <= cap || keep.length === 1) break;
+        keep.splice(keep.indexOf(i), 1);
+        length -= rows[i].length + 1;
     }
-    return [head, ...lines];
+    return keep.length ? [head, ...keep.map(i => rows[i])] : [];
 }

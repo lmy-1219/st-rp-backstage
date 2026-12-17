@@ -114,15 +114,36 @@ export function parseAssembly(text, { sources, messageText = () => '', stale = n
     return { lines, dropped, none: !lines.length && !dropped.length };
 }
 
-export function renderNarrative(material, lines) {
+export function renderNarrative(material, lines, { cap, ids = [] } = {}) {
     const { name, entry } = material;
-    const out = [];
-    if (entry) out.push(entry);
-    if (lines.length) out.push(`${name}此刻可能想起的旧事（按时间）：`, ...lines.map(l => `· ${l.text}`));
+    const out = [], sources = [], required = new Set();
+    const lastingIds = new Set(cap == null ? [] : narrativeState(material, []).map(r => r.id));
+    const add = (text, from = [], protect = false) => {
+        out.push(text);
+        sources.push(from);
+        if (protect) required.add(text);
+    };
+    if (entry) add(entry);
+    if (cap != null) {
+        const seen = new Set();
+        lines = lines.filter(line => !seen.has(line.text) && seen.add(line.text));
+    }
+    if (lines.length) {
+        add(`${name}此刻可能想起的旧事（按时间）：`);
+        for (const line of lines) add(`· ${line.text}`, line.ids, line.ids.some(id => lastingIds.has(id)));
+    }
     const rest = narrativeState(material, lines);
-    if (rest.length) out.push(`${name}知道的、一直算数的现状：`, ...rest.map(r => `· ${r.text}${material.who?.(r) ?? ''}（${material.when(r)}起）`));
-    out.push(...renderOpen(material));
-    return finish(name, out);
+    if (rest.length) {
+        add(`${name}知道的、一直算数的现状：`);
+        for (const r of rest) add(`· ${r.text}${material.who?.(r) ?? ''}（${material.when(r)}起）`, [r.id], true);
+    }
+    renderOpen(material, (block, rows) => {
+        add(block[0]);
+        rows.forEach((r, i) => add(block[i + 1], [r.id]));
+    });
+    const text = finish(name, out, undefined, index => sources.splice(index, 1), cap, cap != null, line => required.has(line));
+    ids.push(...sources.flat());
+    return text;
 }
 
 // 组装那一格原来只放模型串的回忆线：长期现状模型没挑就丢了（实测用户在常去的酒吧说"老样子"，Q 上两回都没想起登记过的专属酒方，纯程序那一格里有）。

@@ -13,7 +13,7 @@ import { absentPeople, pickContact } from './contacts.mjs';
 import { sharedMatter } from './matters.mjs';
 import { narrationOf, canonicalPart, PARTS } from './timeline.mjs';
 // slot.mjs 也 import 这里（旁白那一格读名单）：两边都只在调用时用对方，循环引用没事
-import { timelineFor, playModeOf, menuDays, paceFor, supplyEligibility, pocketTime } from './slot.mjs';
+import { timelineFor, playModeOf, menuDays, paceFor, supplyEligibility, pocketTime, candidateProjection } from './slot.mjs';
 import { enteredSince, emptySegment, arrivalState, confirmFloorOf } from './landing.mjs';
 import { leadReady } from './eventlead.mjs';
 import { PER_PART } from './knock.mjs';
@@ -146,6 +146,7 @@ export function doorAt(input = {}) {
     const names = activeRoster(roster).map(e => e.name);
     const rel = input.relations ? normalizeRelations(input.relations) : null;
     const same = (a, b) => !!a && !!b && (sameName(a, b, names) || (!!rel && !!personOf(rel, a, names) && personOf(rel, a, names) === personOf(rel, b, names)));
+    const project = candidateProjection({ messages: input.candidateMessages ?? messages, userName, roster, rel });
     const menu = awaitingPockets(input.menu ?? [], { messages, isDone: input.isDone, record: input.record !== false, same });
     const last = messages.at(-1)?.pos ?? board.pos ?? 0;
     const rowAt = pos => (timeline.firmRows ?? timeline.rows)?.filter(r => r.pos <= pos).at(-1) ?? { day: timeline.firmToday ?? timeline.today ?? board.time?.day ?? 0, part: timeline.firmPart ?? timeline.part ?? board.time?.part };
@@ -216,13 +217,15 @@ export function doorAt(input = {}) {
         const errandsDue = errands.every(e => e.status !== '排着') && person.plan?.back !== '不回来' && (['上门', '消息', '电话'].includes(person.plan?.back) || !!person.plan?.backLine || unsaid);
         if (errands.length) add('errand', errands[0].id, errandsDue, true, `在外头办事：${errands.map(e => e.text).join(' → ')}${errandsDue ? '，差不多办完了' : ''}`, context, unsaid ? '消息' : '');
         for (const m of pockets) {
+            const clean = project(m);
+            if (!clean || (m.surface && !clean.surface) || (!clean.surface && !clean.title)) continue;
             const way = m.entry === '电话' ? '打来电话' : m.entry === '消息' ? '发来消息' : wayOf(`${m.title ?? ''}${m.surface ?? ''}`);
             // 旁白已经替他把消息、来电递出来了（拿出来了、不是他自己当面拿的）：门上写"发来过消息：露面那句"，方式只给那一种；
             // 进场那份接着这条说（main.arrive 看 sent：露面原文、应答带过去，别重发一遍）（场记章程 B1）
             if (m.status === 'shown' && way && !same(m.settled_by, who)) {
                 const phone = way === '打来电话';
-                add('pocket', m.id, true, false, `${phone ? '打来过电话' : '发来过消息'}：${String(m.surface || m.title || '').slice(0, 40)}`, [m.title, m.surface].filter(Boolean).join('：'), way, m.surface, pocketAt(m),
-                    { display: `${phone ? '打来过电话' : '发来过消息'}：${m.surface || m.title || ''}`, sent: { id: m.id, way: phone ? '电话' : '消息', title: m.title ?? '', surface: m.surface ?? '', respond: m.respond ?? '' } });
+                add('pocket', m.id, true, false, `${phone ? '打来过电话' : '发来过消息'}：${String(clean.surface || clean.title || '').slice(0, 40)}`, [clean.title, clean.surface].filter(Boolean).join('：'), way, clean.surface, pocketAt(m),
+                    { display: `${phone ? '打来过电话' : '发来过消息'}：${clean.surface || clean.title || ''}`, sent: { id: m.id, way: phone ? '电话' : '消息', title: clean.title ?? '', surface: clean.surface ?? '', respond: clean.respond ?? '' } });
                 continue;
             }
             const saysArrival = m.entry === '找上门' && surfaceSaysWay(m.surface, who, m.entry, '上门');
@@ -230,9 +233,9 @@ export function doorAt(input = {}) {
             // 活动快到了、替它挂上门的引子，引子自己没到点（doorFor 标 early）；或递出后那条回复还没记账（标 awaiting，T081）：门上列着，但不算到时候了（T073/T081）
             // 门上的候选还没有发生：只给方式，不把有卡人的动作、私下打算或亲密原文预先交给镜头。
             const displayWay = label === '来电' ? '想打电话' : label === '发来短讯' ? '想发消息' : label === '上门' ? '可能上门' : '可能来联系';
-            const surface = m.surface || m.title || '';
+            const surface = clean.surface || clean.title || '';
             const alreadySaysWay = surfaceSaysWay(surface, who, m.entry, label);
-            add('pocket', m.id, !m.early && !m.awaiting && !earlyPart(m), false, label, [m.title, m.surface].filter(Boolean).join('：'), way, m.surface, pocketAt(m), { ...(!way && m.entry === '找上门' ? { preferredWay: '上门' } : {}), display: alreadySaysWay ? surface : `${displayWay}：${surface}` });
+            add('pocket', m.id, !m.early && !m.awaiting && !earlyPart(m), false, label, [clean.title, clean.surface].filter(Boolean).join('：'), way, clean.surface, pocketAt(m), { ...(!way && m.entry === '找上门' ? { preferredWay: '上门' } : {}), display: alreadySaysWay ? surface : `${displayWay}：${surface}` });
         }
         if (reached) add('reach', reach.id ?? who, true, false, reach.matter ? `可能来联系：${reach.matter}` : '可能来联系', [...new Set([reach.matterText, reach.hook, ...(reach.threads ?? []).map(r => r.text)].filter(Boolean))].join('；'));
         candidates.sort((a, b) => Number(b.ready) - Number(a.ready) || rank(a) - rank(b));
@@ -311,7 +314,8 @@ export function doorFor(store, records, chatKey, { present = [], recentUser = ''
     const chat = store.requireChat(chatKey);
     const all = store.currentMessages(chatKey);
     const match = /^(\d+):(.+)$/.exec(anchor ?? '');
-    const messages = match && messageIn(all, { pos: Number(match[1]) - 1, fp: match[2] }) ? all.slice(0, Number(match[1])) : all;
+    const matched = match && messageIn(all, { pos: Number(match[1]) - 1, fp: match[2] });
+    const messages = matched ? all.slice(0, Number(match[1])) : all;
     // 没给时间线就自己算：场面表判"到时候了"、"先不"过没过这个时段都要它
     timeline ??= timelineFor(store, records, chatKey, messages);
     const options = { present, recentUser, timeline, anchor };
@@ -354,6 +358,7 @@ export function doorFor(store, records, chatKey, { present = [], recentUser = ''
         : already ? reachable.find(p => p.person === already.person) : pickContact({ people: reachable, dayOf, lastPos, offers,
             minGap: contacts?.minGap ?? 16, periodAt: offers.length ? pocketTime(timeline).periodAt : null });
     const input = { playMode: playModeOf(store, chatKey), board, pending, roster, relations, menu, visible, holds, request, messages, userName, recentUser,
+        ...(anchor === 'start' || (match && !matched) ? { candidateMessages: [] } : {}),
         playerRequests: contactRequests(store, chatKey, messages), timeline: timeline ?? {}, present, reach, anchors, arrivals, arrivalHistory, knockLive: store.knockLiveFor?.(chatKey), knocks, members, pace: paceFor(store, chatKey), ...(confirmFloorOf(store, chatKey) == null ? {} : { confirmFloor: confirmFloorOf(store, chatKey) }) };
     const key = `${chatKey}:${createHash('sha1').update(JSON.stringify(input)).digest('hex')}`;
     let cache = caches.get(store);

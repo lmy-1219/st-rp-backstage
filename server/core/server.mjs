@@ -375,7 +375,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             speakerName: str(b.speakerName, 'speakerName', { optional: true }), anchor: str(b.anchor, 'anchor', { max: 64 }),
             callAnchor: str(b.callAnchor, 'callAnchor', { optional: true, max: 64 }),
             recent: strings(b.recent, 5, 4000), recentUser: typeof b.recentUser === 'string' ? b.recentUser.slice(-4000) : '', present: strings(b.present, 30, 200),
-            room: roomOf(b.room), soft: b.soft === false ? false : undefined,   // 严格 false 才关；无标记时兼容开
+            room: roomOf(b.room), gapOnly: b.gapOnly === true, soft: b.soft === false ? false : undefined,   // 严格 false 才关；无标记时兼容开
             }, records, { assembler, keyMaker, ...withPack(b.chatKey) });
             const options = promptOptionsFor(store, b.chatKey);
             const patch = tasteFor({ ...options, kind: b.speaker === 'narrator' ? 'camera' : 'act', model: typeof b.frontModel === 'string' ? b.frontModel.slice(0, 200) : null });

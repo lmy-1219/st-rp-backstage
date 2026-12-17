@@ -12,8 +12,9 @@ import { contactChannelHint } from './arrival.mjs';
 import { sameName } from './setup.mjs';
 import { personOf } from './relations.mjs';
 import { rankByOverlap } from './recall.mjs';
-import { knowsByName } from './records.mjs';
-import { isCard } from '../extension/sync.mjs';
+import { knowsByName, validOffstageExchange } from './records.mjs';
+import { activeRoster, isCard } from '../extension/sync.mjs';
+import { cardMeta, messageIsPerson, resolveIdentity, sameIdentity } from './cast.mjs';
 
 const CAMERA_NAME = '旁白';
 export const TOLD_LINK = '交代';   // 替他记的那条接着原来那条：原来那条删了、改了，看得见的链接跟着没了
@@ -140,7 +141,7 @@ export function parseInform(text, candidates = []) {
     return out;
 }
 
-// ③ 在场的有卡的人隔着消息、电话问不在场的有卡的人。messages：最近几条（已经看过的不算）；absent(name)：他这会儿不在场（场面表）
+// ③ 在场的有卡的人隔着消息、电话问不在场的有卡的人。messages：最近几条（已经看过的不算）；absent(name, person)：核对已确认的目标是否缺席。
 // 叙述（括号里）点了那个人的名，又写着发消息、打电话、联系、问他；他说出口的话（括号外）就是问的内容，没有就取那一段叙述
 const NOT_CONTACT = /要不要|要不(?!是)|不如|还是先|打算|准备|想给|想去|改天|回头再|等会儿再|还没|没给|没有给|没打|没拨|没发|别给|不用给|先别/;
 // 联系动作和对象必须在同一小句；只提名字、问在场的人那人说过什么，都不是隔空联系。
@@ -156,22 +157,36 @@ const hasContact = (block, name, asker, names) => {
         return true;
     });
 };
-export function asksAway(messages = [], { roster = [], absent = () => false, userName = null, player = [] } = {}) {
-    const carded = cardedOf(roster);
+export function askIdentityOptions(store, chat) {
+    let members = null, identityChoices = {};
+    try { members = JSON.parse(chat.members ?? 'null'); } catch {}
+    try { identityChoices = JSON.parse(store.getMeta?.(`card_choices:${chat.key}`) ?? '{}'); } catch {}
+    return { members, identityChoices };
+}
+
+export function asksAway(messages = [], { roster = [], absent = () => false, userName = null, player = [], members = null, identityChoices = {} } = {}) {
+    const carded = cardedOf(activeRoster(roster, { choices: identityChoices }));
     const names = roster.map(e => e.name);
     const isPlayer = n => !!n && [userName, ...player].filter(Boolean).some(p => sameName(p, n, names));
+    const targets = [...new Set(carded.map(e => e.name))].map(name => {
+        const match = resolveIdentity(carded, { name }, { identityChoices });
+        return match.status === 'ambiguous' && members?.length
+            ? resolveIdentity(carded, { name }, { members, identityChoices }).person : match.person;
+    }).filter(Boolean);
     const out = [];
     for (const m of messages) {
         if (m.is_user || !m.name || isPlayer(m.name) || m.name === CAMERA_NAME || m.speaker === 'narrator') continue;
-        const asker = carded.find(e => sameName(e.name, m.name, names));
-        if (!asker) continue;
+        const speaker = m.speaker ?? m.original_avatar;
+        const avatar = speaker && !speaker.startsWith('name:') ? speaker : null;
+        const asker = resolveIdentity(carded, { name: m.name, avatar }).person;
+        if (!asker || !messageIsPerson(m, asker, carded)) continue;
         const text = String(m.text ?? '');
         const blocks = text.match(/（[^）]*）|\([^)]*\)/g) ?? [];
         const spoken = tidy(text.replace(/（[^）]*）|\([^)]*\)/g, ' ').replace(/<#[0-9.]+#>|\([a-z ]+\)/g, ' ').replace(/\s+/g, ' '));
-        for (const e of carded) {
-            if (e === asker || !absent(e.name)) continue;
+        for (const e of targets) {
+            if (sameIdentity(e, asker, carded)) continue;
             const block = blocks.find(b => b.includes(e.name) && hasContact(b, e.name, asker.name, names));
-            if (!block) continue;
+            if (!block || !absent(e.name, e)) continue;
             const way = contactChannelHint(block, [e.name]) === '打来电话' || /电话|拨|打给|打通|致电|去电|通话|语音|扩音|免提/.test(block) ? '电话' : '消息';
             const asked = (spoken || tidy(block.slice(1, -1))).slice(0, 300);
             if (asked.length < 2) continue;
@@ -179,6 +194,18 @@ export function asksAway(messages = [], { roster = [], absent = () => false, use
         }
     }
     return out;
+}
+
+export function readOffstageReply(store, chat, person, roster, readLegacy) {
+    if (!isCard(person) || !person.avatar || !store.getMeta) return null;
+    const cardKey = `offstage_reply:${chat.key}:${person.avatar}`;
+    let owner = person.avatar;
+    const { value } = cardMeta(key => {
+        if (key === cardKey) return store.getMeta(cardKey);
+        owner = person.name;
+        return readLegacy();
+    }, 'offstage_reply', chat, person.name, person.avatar, roster);
+    return { value, owner };
 }
 
 // 替不在场的人回一句：给他自己知道的（他名下、他在场听过的记录里和这句最沾边的），他和问的人的关系，读卡写的习惯
@@ -208,9 +235,9 @@ export function parseAsk(text) {
     } catch { return null; }
 }
 // 他知道的里和这句最沾边的几条（按字面、检索词），加上最近的几条
-export function knownFor(visible, { name, text, roster = [], when = () => '' , max = 10 }) {
-    const names = roster.map(e => e.name);
-    const mine = visible.filter(r => !['时间', '了结'].includes(r.type) && knowsByName(r, name, (a, b) => sameName(a, b, names))).map(r => ({ ...r, quotes: r.quotes ?? [], keys: r.keys ?? [] }));
+export function knownFor(visible, { knows, text, when = () => '', max = 10 }) {
+    if (typeof knows !== 'function') return [];
+    const mine = visible.filter(r => !['时间', '了结'].includes(r.type) && knows(r)?.allow === true).map(r => ({ ...r, quotes: r.quotes ?? [], keys: r.keys ?? [] }));
     const hit = rankByOverlap(mine, text).filter(x => x.score > 0).slice(0, max).map(x => x.r);
     const recent = mine.slice(-4);
     return [...new Set([...hit, ...recent])].sort((a, b) => a.pos - b.pos).map(r => `${when(r)}${when(r) ? '：' : ''}${r.text}`);
@@ -218,8 +245,11 @@ export function knownFor(visible, { name, text, roster = [], when = () => '' , m
 
 // 问和答记成两条（挂在问的那条消息上）：问的人、被问的人都知道
 export function exchangeRecords({ ask, reply, aside = '' }) {
-    const q = { fp: ask.fp, type: '说', text: `${ask.asker}（${ask.way}）问${ask.target}：${ask.text}`.slice(0, 200), holder: ask.askerAvatar, holderName: ask.asker, audience: [ask.asker, ask.target], about: ask.target, keys: [] };
-    const a = { fp: ask.fp, type: '说', text: `${ask.target}（${ask.way}）回${ask.asker}：${reply}${aside ? `；顺便说：${aside}` : ''}`.slice(0, 200), holder: ask.targetAvatar, holderName: ask.target, audience: [ask.target, ask.asker], about: null, keys: [] };
+    const { askerAvatar, targetAvatar, way } = ask;
+    const offstageExchange = { askerAvatar, targetAvatar, way };
+    const evidence = validOffstageExchange(offstageExchange) ? { known: [{ offstageExchange }] } : {};
+    const q = { fp: ask.fp, type: '说', text: `${ask.asker}（${way}）问${ask.target}：${ask.text}`.slice(0, 200), holder: askerAvatar, holderName: ask.asker, audience: [ask.asker, ask.target], about: ask.target, keys: [], ...evidence };
+    const a = { fp: ask.fp, type: '说', text: `${ask.target}（${way}）回${ask.asker}：${reply}${aside ? `；顺便说：${aside}` : ''}`.slice(0, 200), holder: targetAvatar, holderName: ask.target, audience: [ask.target, ask.asker], about: null, keys: [], ...evidence };
     return [q, a];
 }
 
