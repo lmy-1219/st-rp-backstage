@@ -8,9 +8,12 @@
 //   know  ：登记表里 knows=true 的每一类（键＝登记表的 key），三句判据拿它比；
 //   cache ：knows=false 的类（缓存/游标/提示/序号/流水），只记有几条，不比；
 //   规范化：去掉登记表 DROP_FIELDS 和该项 strip 里的字段（递归）、窗/局的随机标识换成占位、对象键排序。
-import { situationReader } from './situation.mjs';
+import { liveEchoes, situationAftermathCheck, situationReader, situationTickTimeLive } from './situation.mjs';
+import { timeBasisLive, timelineFor } from './slot.mjs';
 import { DROP_FIELDS, TABLES, META } from './state-registry.mjs';
 import { setupKeyFor } from './setup-key.mjs';
+import { readRequestEvidence } from './request-evidence.mjs';
+import { readRequestChoices } from './request-choice.mjs';
 
 const CHAT = '<chat>', STORY = '<story>';
 // 跟着设定归属键存的 meta；剧情进度那批（g2）跟着进度归属键；其余 story 域的（correction_rev、vis_protocol）仍按 story_id
@@ -27,6 +30,38 @@ function canon(value, drop) {
         return out;
     }
     return value;
+}
+
+// 只归整本窗的正式来源账。复用有号的共同历史由对应证据读口决定。
+function requestLifeOf(store, chatKey, messages) {
+    const life = json(store.getRawMeta(`request_source_life:${chatKey}`));
+    if (!life) return {};
+    const positionsByNumber = Map.groupBy(messages.filter(m => m.sid), m => m.sid);
+    const oldNumbers = new Map();
+    const numberOf = sid => {
+        if (sid == null) return null;
+        const current = positionsByNumber.get(sid);
+        if (current) return { positions: current.map(m => m.pos) };
+        if (!oldNumbers.has(sid)) oldNumbers.set(sid, oldNumbers.size + 1);
+        return { historical: oldNumbers.get(sid) };
+    };
+    const prefix = chatKey + ':';
+    const birthOf = born => {
+        if (typeof born !== 'string' || !born.startsWith(prefix)) return null;
+        const [revision, pos] = born.slice(prefix.length).split(':').map(Number);
+        return Number.isSafeInteger(revision) && Number.isSafeInteger(pos) ? { revision, pos } : null;
+    };
+    const active = Number(life.revision) === Number(store.syncRevision(chatKey))
+        ? Object.entries(life.active ?? {}).map(([pos, row]) => ({
+            pos: Number(pos), version: json(row.version), birth: birthOf(row.born),
+            number: numberOf(row.sid), pinned: row.pin != null,
+        })) : [];
+    const promoted = Object.entries(life.promoted ?? {}).flatMap(([born, row]) => {
+        const birth = birthOf(born);
+        return birth ? [{ birth, row }] : [];
+    }).sort((a, b) => a.birth.revision - b.birth.revision || a.birth.pos - b.birth.pos)
+        .map(({ birth, row }) => ({ birth, pos: row.pos, version: json(row.version), number: numberOf(row.sid) }));
+    return active.length || promoted.length ? { active, promoted } : {};
 }
 
 export function dumpWindow(store, chatKey, { records = null, situation = null } = {}) {
@@ -66,19 +101,63 @@ export function dumpWindow(store, chatKey, { records = null, situation = null } 
     const recRows = rec ? rec.visible(chatKey, { all: true }) : [];
     const recLabel = new Map(recRows.map(r => [r.id, `${r.fp}|${r.type}|${r.holder_name ?? ''}|${String(r.raw_text ?? r.text).slice(0, 40)}`]));
 
+    const through = msgs.at(-1)?.pos ?? -1;
+    const aftermathLive = situationAftermathCheck(store, rec, chatKey, through);
+    const ticks = sit?.ticksFor(storyId, fps) ?? [];
+    const tickIds = ticks.map(tick => tick.id);
+    const tickOf = new Map(ticks.map(tick => [tick.id, tick]));
+    const tickTimes = new Map();
+    let time;
+    const tickTimeLive = tick => {
+        if (!tickTimes.has(tick.id)) {
+            time ??= timelineFor(store, rec, chatKey, msgs);
+            tickTimes.set(tick.id, situationTickTimeLive(tick, {
+                messages: msgs, dayOf: time.dayOf, proofLive: proof => timeBasisLive(store, rec, chatKey, proof),
+            }));
+        }
+        return tickTimes.get(tick.id);
+    };
+    const visibleSpreads = () => (sit?.spreadsOf(tickIds) ?? []).flatMap(spread => {
+        if (!Object.hasOwn(spread, 'refusal_aftermath')) return [spread];
+        const tick = tickOf.get(spread.tick_id);
+        if (!tick || !aftermathLive(spread, tick) || !tickTimeLive(tick)) return [];
+        const receipts = (Array.isArray(spread.delivery_basis) ? spread.delivery_basis : [])
+            .filter(receipt => receipt?.chatKey && recLabel.has(receipt.record_id) && aftermathLive(spread, tick, receipt));
+        return [{ ...spread, delivery_basis: receipts, record_id: receipts[0]?.record_id ?? null }];
+    });
+    const echoVersion = e => JSON.stringify([e.origin, e.id, e.version]);
+    const retainedEchoes = refs => {
+        const live = new Map();
+        if (rec) for (const [origin, entries] of Map.groupBy(refs, e => e.origin)) {
+            for (const echo of liveEchoes(store, rec, chatKey, { origin, through, includeUsed: true, ids: entries.map(e => e.id) }))
+                live.set(echoVersion(echo), echo);
+        }
+        return live;
+    };
+    const visibleEchoes = rows => {
+        const live = retainedEchoes(rows.filter(e => e?.version && e.origin));
+        return rows.flatMap(e => {
+            if (!e?.version) return !Object.hasOwn(e ?? {}, 'refusal_aftermath') || !!rec && aftermathLive(e) ? [e] : [];
+            const { origin, version, ...value } = e;
+            return live.has(echoVersion(e)) ? [value] : [];
+        });
+    };
     const readers = {
         'table:messages': () => msgs.map(m => ({ pos: m.pos, fp: m.fp, is_user: m.is_user, speaker: m.speaker, name: m.name, text: m.text, lore: m.lore, vis: m.vis, sent_at: m.sent_at })),
         'table:records': () => recRows.map(r => ({ ...r, plan_label: undefined })),
         'table:extract_done': () => inFps(all('select fp from extract_done where story_id = ? order by fp', storyId)),
-        'table:record_links': () => all('select from_id, to_id, kind from record_links where story_id = ? order by id', storyId)
-            .filter(l => recLabel.has(l.from_id)).map(l => ({ from: recLabel.get(l.from_id), to: recLabel.get(l.to_id) ?? `#${l.to_id}`, kind: l.kind })),
+        'table:record_links': () => !recRows.length ? [] : all(`select l.from_id, l.to_id, l.kind, r.refusal_basis is not null or r.refusal_aftermath is not null or action.refusal_basis is not null as refusal_target
+            from record_links l left join records r on r.id = l.to_id
+            left join records action on r.type = '了结' and action.id = r.idea_ref where l.story_id = ? order by l.id`, storyId)
+            .filter(l => recLabel.has(l.from_id) && (!l.refusal_target || recLabel.has(l.to_id)))
+            .map(l => ({ from: recLabel.get(l.from_id), to: recLabel.get(l.to_id) ?? `#${l.to_id}`, kind: l.kind })),
         'table:state_notes': () => store.stateNotesOf(chatKey),
         'table:episodes': () => store.episodesOf(chatKey),
-        'table:situation_ticks': () => sit ? sit.ticksFor(storyId, fps) : [],
-        'table:situation_moves': () => sit ? sit.movesOf(sit.ticksFor(storyId, fps).map(t => t.id)) : [],
-        'table:situation_move_reviews': () => sit ? sit.reviewsOf(sit.ticksFor(storyId, fps).map(t => t.id)) : [],
-        'table:situation_spreads': () => sit ? sit.spreadsOf(sit.ticksFor(storyId, fps).map(t => t.id)) : [],
-        'table:situation_outcomes': () => sit ? sit.outcomesOf(sit.ticksFor(storyId, fps).map(t => t.id)) : [],
+        'table:situation_ticks': () => ticks,
+        'table:situation_moves': () => sit?.movesOf(tickIds) ?? [],
+        'table:situation_move_reviews': () => sit?.reviewsOf(tickIds) ?? [],
+        'table:situation_spreads': visibleSpreads,
+        'table:situation_outcomes': () => sit?.outcomesOf(tickIds) ?? [],
         'table:chats': () => ({ members: json(chat.members), anchors: json(chat.anchors), test_slot: chat.test_slot, enabled: chat.enabled, extract_from: chat.extract_from ?? null, extract: chat.extract ?? 0 }),
         'table:chat_seq': () => all('select pos, fp, hidden, sent_at, mark, sw, swipes, board_mark, vis from chat_seq where chat_key = ? order by pos', chatKey),
         'table:plans': () => planRows.map(p => ({ no: planNo.get(p.id), status: p.status, reason: p.reason, story_day: p.story_day, goal: p.goal, node: json(p.node), bring_next: json(p.bring_next), anchor_pos: p.anchor_pos, anchor_fp: p.anchor_fp })),
@@ -131,7 +210,24 @@ export function dumpWindow(store, chatKey, { records = null, situation = null } 
         }
         return v;
     };
+    const requestAt = at => at ? { pos: at.pos, sw: at.sw, sentAt: at.sentAt, fp: msgs.find(m => m.pos === at.pos)?.fp } : null;
     const readMeta = entry => {
+        if (entry.prefix === 'situation_echo_consumptions') {
+            const rows = store.planEchoConsumptions(chatKey, { through, messages: msgs });
+            const live = retainedEchoes(rows.map(row => row.echo));
+            return rows.flatMap(({ echo, pos }) => {
+                const original = live.get(echoVersion(echo));
+                return original ? [{ pos, who: original.who, intention: original.intention }] : [];
+            });
+        }
+        if (entry.prefix === 'request_source_life') return requestLifeOf(store, chatKey, msgs);
+        if (entry.prefix === 'request_choice') return readRequestChoices(store, rec, chatKey).map(e => ({
+            menu: itemLabel.get(e.menu), part: e.part, pos: e.pos, choice: e.choice, revision: e.revision,
+        }));
+        if (entry.prefix === 'request_evidence') return readRequestEvidence(store, rec, chatKey).map(e => ({
+            menu: itemLabel.get(e.menu), part: e.part, proposed: e.proposed, received: e.received, canDecide: e.canDecide, missing: e.missing,
+            proposedAt: requestAt(e.proposedAt), receivedAt: requestAt(e.receivedAt), decisionAt: requestAt(e.decisionAt),
+        }));
         const out = {};
         if (entry.scope === 'global') {   // 无后缀的全局键，键名就是前缀本身
             const v = store.getMeta(entry.prefix);
@@ -169,6 +265,10 @@ export function dumpWindow(store, chatKey, { records = null, situation = null } 
             if (value == null) continue;
             value = liveValue(json(value), ['arrived', 'away_plan'].includes(entry.prefix) ? 1 : 0);   // T169：去向的 at 也是下一楼（同 validAwayPlan）
             if (value == null) continue;
+            if (entry.prefix === 'situation_echoes' && Array.isArray(value)) {
+                value = visibleEchoes(value);
+                if (!value.length) continue;
+            }
             if (entry.prefix === 'replan_of') value = planNo.get(Number(value)) ?? value;
             out[name] = value;
         }

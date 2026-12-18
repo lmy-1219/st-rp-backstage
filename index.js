@@ -10,8 +10,9 @@ import { importLegacyPresence } from './presence-import.mjs';
 import { confirmedSync, presentAvatars, historyAnchors as pickHistoryAnchors, writeManual, verifyManual, muteAlignment, groupMuteAlignment, confirmedFloor, confirmFloorCheck, previewRows, confirmPanelModel, confirmLineHtml, writeConfirm, captureConfirm, verifyConfirm, revertConfirm } from './presence-confirm.mjs';
 import { captureSegmentOpen, dropEnterEvent, manualLeaveCardMatches, segmentOpenArrivalFailure, segmentOpenFailure, writeEnterEvent, writeLeaveEvent, writePreparationOpen, writeSegmentOpen, writeVerdictLeave } from './presence-write.mjs';
 import { frozenBoardAvatars, readBoardMarks, boardDecision, boardOverlayInput, boardRecordMatches, sequenceRevision } from './sync.mjs';
-import { failureView, setStage, stageHtml, cardChoiceHtml } from './lifecycle.mjs';
-import { fillIds, needsIds, uniqueIds, sameText } from './source-valid.mjs';
+import { failureView, setStage, stageHtml, cardChoiceHtml, choiceMessageBody, requestChoiceHtml } from './lifecycle.mjs';
+import { captureRequestChoiceReply, requestChoiceRowMatches } from './sync.mjs';
+import { fillIds, needsIds, uniqueIds, sameText, sourceIn } from './source-valid.mjs';
 
 const MODULE = 'rp_emergence';
 const KEYS = { rule: 'rp_emergence_rule', slot: 'rp_emergence_slot', mid: 'rp_emergence_mid', recall: 'rp_emergence_recall', world: 'rp_emergence_world', status: 'rp_emergence_status' };
@@ -306,10 +307,12 @@ async function refreshPlan() {
     clearTimeout(state.planTimer);
     if (!state.chatKey) return;
     const epoch = state.epoch;
+    const choiceCheck = requestChoiceForExtractPlan();
     try {
         const plan = await api('extract-plan', { chatKey: state.chatKey });
         if (epoch !== state.epoch) return;
         state.plan = plan; state.dailyBudget = plan.dailyBudgetUsd;
+        if (choiceCheck) void refreshRequestChoicesAfterExtract(choiceCheck, plan);
         if (plan.enabled && plan.pendingMessages > 0) state.planTimer = setTimeout(refreshPlan, 10000);
     } catch { state.plan = null; }
     render();
@@ -474,16 +477,56 @@ async function showLedger() {
     await ctx().callGenericPopup(html, ctx().POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true });
 }
 
+function pendingResultHtml(result) {
+    if (!result) return '';
+    const floor = pos => Number.isSafeInteger(pos) && pos >= 0 ? ` #${pos} 楼` : '';
+    const schedule = [
+        result.stagedAt != null ? `场记有递出痕迹${floor(result.stagedAt)}` : '',
+        result.markedUsed ? '调度标为已用' : '',
+        result.responseStagedAt != null ? `应答分项有场记痕迹${floor(result.responseStagedAt)}` : '',
+    ].filter(Boolean).join(' · ');
+    const choices = (result.choices ?? []).map(c => {
+        const decision = c.choice === 'accept' ? '同意了' : c.choice === 'reject' ? '拒绝了' : '';
+        const request = c.requestPos == null ? '该' : `${floor(c.requestPos)}的`;
+        const order = Number.isSafeInteger(c.order) && c.order > 0 ? `第 ${c.order} 项` : '';
+        return decision ? `${decision}${request}${order}请求${c.pos == null ? '' : `（回应在${floor(c.pos)}）`}` : '';
+    });
+    const legacyRefusals = (result.legacyRefusals ?? []).map(r => {
+        // 仍可读取只返回拒绝楼位的较早后台版本。
+        const pos = floor(r?.pos ?? r);
+        if (r?.requestPos == null) return `有旧记录拒绝关联事项${pos}`;
+        const order = r.order == null ? '' : `第 ${r.order} 项`;
+        return `有旧记录拒绝了${floor(r.requestPos)}的${order}请求${pos ? `（回应在${pos}）` : ''}`;
+    });
+    const responses = [
+        choices.length || legacyRefusals.length ? '' : ({ accepted: '已同意请求', refused: '已拒绝请求' })[result.response],
+        ...choices,
+        ...legacyRefusals,
+    ].filter(Boolean).join(' · ');
+    const lines = [
+        ['调度', schedule],
+        ['正文呈现', result.shown ? `已核实呈现${floor(result.shown.pos)}` : ''],
+        ['明确回应', responses],
+        ['实际结果', result.completed ? `已办完${floor(result.completed.pos)}` : ''],
+    ];
+    return lines.filter(([, text]) => text).map(([label, text]) =>
+        `<br><small><b>${label}</b> ${escapeHtml(text)}</small>`).join('');
+}
+
 async function showPending() {
-    const r = await api('pending', { chatKey: state.chatKey });
-    const groups = new Map([['排着', []], ['到了', []], ['过了时候', []], ['等着', []], ['递过', []], ['用上了', []], ['办了', []], ['改了', []], ['黄了', []], ['过去了', []], ['沉了', []], ['过期了', []], ['撤了', []], ['失效', []]]);
-    for (const item of r.items ?? []) (groups.get(item.status) ?? groups.get('排着')).push(item);
+    const origin = editOrigin(), { epoch } = state;
+    const r = await api('pending', { chatKey: origin.chatKey });
+    if (state.epoch !== epoch || !sameEdit(origin)) return;
     const order = ['排着', '到了', '过了时候', '等着', '递过', '用上了', '办了', '改了', '黄了', '过去了', '沉了', '过期了', '撤了', '失效'];
+    const groups = new Map(order.map(status => [status, []]));
+    for (const item of r.items ?? []) (groups.get(item.status) ?? groups.get('排着')).push(item);
+    const labelOf = status => ({ 递过: '场记递出记录', 用上了: '已处理的候选', 撤了: '已撤出调度' })[status] ?? status;
     const html = `<h3>约定历史</h3>${order.map(status => {
-        const rows = groups.get(status) ?? [];
+        const rows = groups.get(status);
         if (!rows.length) return '';
-        const body = rows.map(x => `<div style="margin:.35em 0"><b>${escapeHtml(x.kind)} · ${escapeHtml(x.status)} @第${escapeHtml(x.statusAt ?? x.since)}条</b> ${escapeHtml(x.text)}${x.why ? ` <small style="opacity:.75">${escapeHtml(x.why)}</small>` : ''}${x.next?.text ? `<br><small style="opacity:.85">${escapeHtml(x.next.label ?? '')}：${escapeHtml(x.next.text)}</small>` : ''}</div>`).join('');
-        return ['办了', '改了', '黄了', '过去了', '沉了', '过期了', '撤了', '失效'].includes(status) ? `<details><summary>${status}（${rows.length}）</summary>${body}</details>` : `<h4>${status}</h4>${body}`;
+        const label = labelOf(status);
+        const body = rows.map(x => `<div style="margin:.35em 0"><b>${escapeHtml(x.kind)} · ${escapeHtml(labelOf(x.status))} @第${escapeHtml(x.statusAt ?? x.since)}条</b> ${escapeHtml(x.text)}${x.why ? ` <small style="opacity:.75">${escapeHtml(x.why)}</small>` : ''}${pendingResultHtml(x.eventResult)}</div>`).join('');
+        return ['办了', '改了', '黄了', '过去了', '沉了', '过期了', '撤了', '失效'].includes(status) ? `<details><summary>${label}（${rows.length}）</summary>${body}</details>` : `<h4>${label}</h4>${body}`;
     }).join('') || '<p>还没有。</p>'}`;
     await ctx().callGenericPopup(html, ctx().POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true });
 }
@@ -2063,6 +2106,376 @@ function localTarget(c, window = state.loadedWindow, { requireHead = false } = {
 function statusActive(c) {
     return !!state.chatKey && settings().enabled && state.opened && state.openedWindow === state.loadedWindow && state.status?.enabled !== false && localTarget(c);
 }
+// JR09 的可选项只显示后台的安全投影。查询和发送都钉在本窗及其当前采用稿。
+const requestChoice = { offers: [], choices: [], choiceRead: 0 };
+let requestChoiceRead = 0;
+const requestTextbox = () => document.querySelector?.('#send_textarea');
+const requestChoiceActive = c => statusActive(c) && !state.backendDown && !state.absence?.paused && !state.leaveWindow?.changes;
+const requestChoiceGenerating = () => activeGeneration({ readOnly: true }) || stGroups?.is_group_generating === true;
+
+function requestChoiceGroupBatch(task) {
+    const batch = stGroups?.group_generation_id;
+    return task.groupId != null && stGroups?.is_group_generating === true && String(stGroups.selected_group) === task.groupId
+        && Number.isFinite(batch) && batch !== task.groupBefore ? batch : null;
+}
+
+function requestChoiceOrigin(c = ctx()) {
+    const origin = editOrigin(), { epoch } = state;
+    const local = () => epoch === state.epoch && localEdit(origin) && localHead(c);
+    return { ...origin, chat: c.chat, local, current: () => local() && requestChoiceActive(c) };
+}
+
+function requestChoiceTail(chat) {
+    const from = chat.findLastIndex(row => row.is_user && !row.is_system) + 1;
+    const rows = chat.slice(from);
+    const stamp = row => JSON.stringify([row.mes, row.swipe_id, row.send_date, row.hidden, row.is_system]);
+    const adopted = rows.map(stamp);
+    return { current: () => chat.length === from + rows.length && rows.every((row, i) => row === chat[from + i] && adopted[i] === stamp(row)) };
+}
+
+function requestChoiceSynced(c) {
+    const seq = state.synced?.seq;
+    const avatar = fallbackAvatar(c);
+    return !!seq && state.synced.epoch === state.epoch && state.synced.chatKey === state.chatKey && !state.collapsed
+        && seq.length === c.chat.length && c.chat.every((row, i) => sameText(seq[i].f, fingerprintMessage(row, speakerOf(row, avatar)))
+            && seq[i].w === (row.swipe_id ?? 0) && (seq[i].i ?? null) === (row.extra?.rpeSourceId ?? null) && seq[i].h === !!row.is_system);
+}
+
+function requestChoiceReplyCurrent(task) {
+    return !!(task?.reply && task.origin.local() && requestChoiceRowMatches(task.origin.chat, task.reply)
+        && (task.revision > 0 || task.origin.chat.findLastIndex(message => message.is_user && !message.is_system) === task.reply.pos));
+}
+
+function cleanRequestChoiceReply() {
+    if (requestChoice.retry && !requestChoiceReplyCurrent(requestChoice.retry)) requestChoice.retry = null;
+    const task = requestChoice.busy;
+    if (task?.reply && !requestChoiceReplyCurrent(task)) {
+        clearTimeout(task.timer);
+        requestChoice.busy = null;
+    }
+}
+
+function renderRequestChoice() {
+    cleanRequestChoiceReply();
+    const panel = document.querySelector?.('#rp-request-choices');
+    if (panel?.id !== 'rp-request-choices') return;
+    const c = ctx(), active = requestChoiceActive(c);
+    const { tail, change, retry, busy } = requestChoice;
+    const html = active ? requestChoiceHtml({
+        offers: tail?.current() ? requestChoice.offers : [],
+        collapsed: !!requestChoice.collapsed?.current(),
+        change: change && requestChoiceRowMatches(c.chat, change) ? change : null,
+        retry: retry?.origin.current() && requestChoiceRowMatches(c.chat, retry.reply) ? { ...retry.reply, diskPending: retry.diskPending } : null,
+        busy: !!busy, hasDraft: !!requestTextbox()?.value.trim(),
+    }, escapeHtml) : '';
+    if (panel.requestMarkup !== html) {
+        panel.innerHTML = html;
+        panel.requestMarkup = html;
+    }
+    panel.hidden = !html;
+    const marks = new Map(active ? requestChoice.choices.filter(item => requestChoiceRowMatches(c.chat, item)).map(item => [item.pos, item]) : []);
+    for (const button of document.querySelectorAll('#chat [data-request-change]')) {
+        if (!marks.has(Number(button.dataset.requestChange))) button.remove();
+    }
+    for (const pos of marks.keys()) {
+        const row = document.querySelector(`#chat .mes[mesid="${pos}"]`);
+        if (!row || row.querySelector('[data-request-change]')) continue;
+        const place = row.querySelector('.ch_name');
+        if (!place) continue;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'menu_button rpe-request-change';
+        button.dataset.requestChange = String(pos);
+        button.textContent = '更改选项';
+        place.append(button);
+    }
+}
+
+function stopRequestChoiceSend(task, restore = true) {
+    if (!task || requestChoice.busy !== task || task.reply) return;
+    clearTimeout(task.timer);
+    task.stopWatching?.();
+    requestChoice.busy = null;
+    if (restore && task.send && task.origin.local() && requestTextbox() === task.input
+        && (task.input.value === task.body || task.cleared && !task.input.value)) {
+        task.input.value = task.draft;
+        task.input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    renderRequestChoice();
+}
+
+function invalidateRequestOffers() {
+    clearTimeout(requestChoice.timer);
+    requestChoice.query = null;
+    requestChoice.offers = [];
+    requestChoice.tail = null;
+}
+
+function resetRequestChoice() {
+    stopRequestChoiceSend(requestChoice.busy);
+    invalidateRequestOffers();
+    Object.assign(requestChoice, { busy: null, choices: [], change: null, retry: null, collapsed: null, loaded: null,
+        renderedRole: null, afterExtract: null });
+    renderRequestChoice();
+}
+
+async function fetchRequestChoices(origin, current) {
+    const read = ++requestChoiceRead;
+    const data = await api('request-choices', { chatKey: origin.chatKey }, 2500, { background: true, origin, observeIf: current });
+    return { data, read };
+}
+
+function updateRequestChoiceProjection(data, origin, tail, read = ++requestChoiceRead) {
+    if (data?.chatKey !== origin.chatKey || !Array.isArray(data.offers) || !Array.isArray(data.choices)) return false;
+    if (read > requestChoice.choiceRead) {
+        const { choices } = data;
+        requestChoice.choiceRead = read;
+        requestChoice.choices = choices;
+        const { change } = requestChoice;
+        if (change && !choices.some(item => item.token === change.token && item.revision === change.revision))
+            requestChoice.change = null;
+    }
+    if (tail) {
+        const offers = data.offers.filter(offer => {
+            const source = origin.chat[offer.pos];
+            return source && !source.hidden && !source.is_system && !source.is_user;
+        });
+        Object.assign(requestChoice, { offers, tail });
+    }
+    renderRequestChoice();
+    return true;
+}
+
+function requestChoiceForExtractPlan() {
+    const check = requestChoice.afterExtract;
+    return check?.current() && requestChoiceSynced(ctx()) ? check : null;
+}
+
+async function refreshRequestChoicesAfterExtract(check, plan) {
+    if (check !== requestChoiceForExtractPlan() || check.reading) return;
+    // 普通记账的原轮询在这楼仍待核时继续等，不额外发起同步或定时请求。
+    const outside = Number.isInteger(plan.pendingFrom) && Number.isInteger(plan.pendingTo)
+        && (check.pos < plan.pendingFrom || check.pos > plan.pendingTo);
+    if (plan.pendingMessages > 0 && !outside) return;
+    check.reading = true;
+    const tail = requestChoiceTail(check.origin.chat);
+    const current = () => check === requestChoiceForExtractPlan() && tail.current();
+    try {
+        const { data, read } = await fetchRequestChoices(check.origin, current);
+        if (current() && updateRequestChoiceProjection(data, check.origin, null, read))
+            requestChoice.afterExtract = null;
+    } catch { /* 等已有同步或记账进度再次刷新。 */ }
+    finally { check.reading = false; }
+}
+
+function rememberRequestChoiceAfterSend(c, id) {
+    const role = requestChoice.renderedRole;
+    requestChoice.renderedRole = null;
+    if (requestChoice.afterExtract?.current()) return;
+    requestChoice.afterExtract = null;
+    const reply = c.chat[id];
+    if (role?.pos === Number(id) - 1 && role.current() && reply === c.chat.at(-1) && reply?.is_user && !reply.is_system)
+        requestChoice.afterExtract = role;
+}
+
+// 新角色采用稿才有一组有限重查。打开旧聊天、改删楼只刷新已经登记的选项。
+function refreshRequestChoices(row = null) {
+    const origin = requestChoiceOrigin();
+    if (document.querySelector?.('#rp-request-choices')?.id !== 'rp-request-choices' || !origin.current()) return;
+    clearTimeout(requestChoice.timer);
+    const query = requestChoice.query = {};
+    const current = () => requestChoice.query === query && origin.current()
+        && (!row || origin.chat.at(-1) === row);
+    const delays = row ? [0, 250, 650, 1300, 2400, 4000, 6000] : [0];
+    let savedDraft;
+    const poll = async index => {
+        if (!current()) return;
+        const again = () => { if (current() && index + 1 < delays.length) requestChoice.timer = setTimeout(() => poll(index + 1), delays[index + 1]); };
+        if (row && requestChoiceGenerating()) return again();
+        const tail = requestChoiceTail(origin.chat);
+        try {
+            // 流式输出会在 ST 的最后一次保存之前发出 CHARACTER_MESSAGE_RENDERED。
+            if (row && !savedDraft?.current()) {
+                const c = ctx(), avatar = fallbackAvatar(c), pos = c.chat.length - 1;
+                const disk = (await readRequestChoiceChat(c))[pos];
+                if (!current() || !tail.current() || !disk || disk.is_user || disk.is_system || disk.hidden
+                    || disk.mes !== row.mes || disk.send_date !== row.send_date || (disk.swipe_id ?? 0) !== (row.swipe_id ?? 0)
+                    || speakerOf(disk, avatar) !== speakerOf(row, avatar)) return again();
+                savedDraft = tail;
+            }
+            if (!requestChoiceSynced(ctx())) await syncNow(false, true);
+            if (!current() || !tail.current() || !requestChoiceSynced(ctx())) return again();
+            const { data, read } = await fetchRequestChoices(origin, () => current() && tail.current());
+            if (!current() || !tail.current()) return again();
+            if (!updateRequestChoiceProjection(data, origin, row ? tail : null, read)) return;
+            // 尚可能有同楼或稍早一楼的另一项核验正在完成。
+            again();
+        } catch { again(); }
+    };
+    requestChoice.timer = setTimeout(() => poll(0), delays[0]);
+}
+
+async function startRequestChoice(token, choice) {
+    const c = ctx(), origin = requestChoiceOrigin(c), input = requestTextbox(), button = document.querySelector('#send_but');
+    const item = requestChoice.offers.find(offer => offer.token === token);
+    const tail = requestChoice.tail, groupId = c.groupId == null ? null : String(c.groupId);
+    const ready = () => origin.current() && tail?.current() && !requestChoice.collapsed?.current()
+        && !requestChoiceGenerating() && ctx().onlineStatus !== 'no_connection'
+        && (groupId == null || stGroups && String(stGroups.selected_group) === groupId)
+        && (c.swipe?.state?.() ?? 'none') === 'none'
+        && input === requestTextbox() && button?.isConnected && button.getClientRects().length
+        && button.disabled !== true && !button.matches?.(':disabled, [disabled], [aria-disabled="true" i]');
+    cleanRequestChoiceReply();
+    if (!item || !input || !ready() || requestChoice.busy || requestChoice.retry) return;
+    const draft = input.value, body = choiceMessageBody(draft, choice);
+    if (body === null) { globalThis.toastr?.info('输入框里的斜线命令可以用酒馆原来的发送按钮。'); return; }
+    const task = requestChoice.busy = { origin, input, draft, body, token, choice, revision: 0 };
+    renderRequestChoice();
+    try {
+        const current = () => requestChoice.busy === task && ready() && input.value === draft;
+        const { data, read } = await fetchRequestChoices(origin, current);
+        if (!current()) return;
+        if (!updateRequestChoiceProjection(data, origin, tail, read)) throw Error('请求投影格式无效');
+        if (!requestChoice.offers.some(offer => offer.token === token)) {
+            globalThis.toastr?.info('这项请求已不可选，输入框里的正文可以照常发送。');
+            return;
+        }
+        const started = (type, options, dryRun) => requestChoiceStarted(task, type, options, dryRun);
+        const name = eventTypes.GENERATION_STARTED;
+        if (!name || typeof eventSource.makeFirst !== 'function' || typeof eventSource.removeListener !== 'function') return;
+        eventSource.makeFirst(name, started);
+        Object.assign(task, { before: c.chat.slice(), groupId, groupBefore: stGroups?.group_generation_id, send: true,
+            stopWatching: () => eventSource.removeListener(name, started) });
+        task.timer = setTimeout(() => stopRequestChoiceSend(task), 8000);
+        input.value = body;
+        // 只点宿主这一个按钮，经它自己的防重、消息处理、附件、群回复和存盘路径。
+        task.buttonClick = true;
+        task.launching = true;
+        try { button.click(); } finally { task.buttonClick = false; }
+        // ST 的互斥发送同步进入 Generate；已载入会话会从它第一个 await 回来时先发 STARTED。
+        // 防护让点击直接返回时，同一次事件循环就复原草稿，不把选择留给下一次普通发送。
+        queueMicrotask(() => {
+            task.launching = false;
+            if (!task.started) stopRequestChoiceSend(task);
+        });
+    } catch {
+        if (origin.current()) globalThis.toastr?.warning('暂时无法核对请求。你仍可用酒馆发送正文。');
+    } finally {
+        if (!task.send) stopRequestChoiceSend(task);
+    }
+}
+
+function requestChoiceStarted(task, type, options, dryRun) {
+    if (dryRun || requestChoice.busy !== task) return;
+    if (!task.reply && task.send && type === 'normal' && !options?.automatic_trigger && task.origin.current()
+        && task.input === requestTextbox() && task.input.value === task.body && (task.launching && !task.started || task.memberDrafted)) {
+        task.started = true;
+        task.memberDrafted = false;
+        task.commandsDone = false;
+    } else stopRequestChoiceSend(task);
+}
+
+function requestChoiceInput(e, box) {
+    const task = requestChoice.busy;
+    if (e?.isTrusted) stopRequestChoiceSend(task, false);
+    else if (task?.input === box && task.commandsDone && task.send && !task.reply && task.origin.current() && !box.value) task.cleared = true;
+    renderRequestChoice();
+}
+
+function requestChoiceSent(id) {
+    const task = requestChoice.busy, c = ctx();
+    rememberRequestChoiceAfterSend(c, id);
+    invalidateRequestOffers();
+    requestChoice.change = null;
+    requestChoice.retry = null;
+    if (task?.send && !task.reply && task.origin.current()) {
+        const batch = requestChoiceGroupBatch(task);
+        const nativeDraft = task.cleared || batch != null && task.commandsDone && !task.groupWrapped
+            && task.input === requestTextbox() && task.input.value === task.body;
+        if (nativeDraft && (task.groupId == null || batch != null)) {
+            try { task.reply = captureRequestChoiceReply(c.chat, task.before, id, () => crypto.randomUUID()); } catch { /* 原生发送继续。 */ }
+            if (task.reply) {
+                task.groupBatch = batch;
+                task.stopWatching?.();
+                clearTimeout(task.timer);
+                // 有的宿主分支不会开始角色生成；仍只用已经渲染且通过存盘回读的原楼。
+                task.timer = setTimeout(() => {
+                    if (task.rendered) void settleRequestChoice(task);
+                    else if (requestChoice.busy === task) { requestChoice.busy = null; renderRequestChoice(); }
+                }, 8000);
+                return renderRequestChoice();
+            }
+        }
+    }
+    stopRequestChoiceSend(task, false);
+    renderRequestChoice();
+}
+
+async function readRequestChoiceChat(c) {
+    const avatar = fallbackAvatar(c), { stChatId } = chatIds(c), group = currentGroup(c);
+    const rows = group ? await stJson('/api/chats/group/get', { id: group.chat_id }, 2500)
+        : await stJson('/api/chats/get', { avatar_url: avatar, file_name: stChatId }, 2500);
+    if (!Array.isArray(rows)) return [];
+    return rows[0] && !Object.hasOwn(rows[0], 'mes') ? rows.slice(1) : rows;
+}
+
+function settleRequestChoice(task, preparing = null) {
+    if (!task?.reply || !task.rendered || requestChoice.busy !== task) return;
+    if (task.flight) return task.flight;
+    clearTimeout(task.timer);
+    const { origin, reply, token, choice, revision } = task, { row, ...source } = reply;
+    const current = () => requestChoice.busy === task && origin.current() && requestChoiceReplyCurrent(task);
+    task.flight = (async () => {
+        let retry = true, committed = false;
+        try {
+            if (!current()) return;
+            task.diskPending = true;
+            const disk = await readRequestChoiceChat(ctx());
+            if (!current() || !requestChoiceRowMatches(disk, source)) return;
+            task.diskPending = false;
+            const synced = () => state.synced?.chatKey === origin.chatKey && state.synced.epoch === state.epoch
+                && sourceIn(state.synced.seq.map(({ i, f }, pos) => ({ pos, sid: i, fp: f })), source, 'text') === reply.pos;
+            if (!synced()) await Promise.race([syncNow(false, true, preparing), sleep(2000)]);
+            if (!current() || !synced()) return;
+            const result = await api('request-choice', { chatKey: origin.chatKey, token, ...source, choice, revision }, 3000, { origin, observeIf: current });
+            if (!current()) return;
+            retry = false;
+            committed = result.ok === true && result.token === token && result.sid === reply.sid && result.pos === reply.pos
+                && result.choice === choice && result.revision === revision + 1;
+            if (!committed) globalThis.toastr?.warning('这个选项已无法确认。');
+            if (committed) {
+                const item = { token, sid: reply.sid, pos: reply.pos, choice, revision: result.revision };
+                requestChoice.choiceRead = ++requestChoiceRead;
+                requestChoice.choices = [...requestChoice.choices.filter(old => old.token !== token), item];
+                requestChoice.change = null;
+            }
+        } catch { /* 可对同一已发送楼补确认。 */ }
+        finally {
+            if (requestChoice.busy === task) {
+                requestChoice.retry = retry && current() ? task : null;
+                requestChoice.busy = null;
+                task.flight = null;
+                renderRequestChoice();
+                if (!retry) refreshRequestChoices();
+            }
+        }
+        return committed;
+    })();
+    return task.flight;
+}
+
+function changeRequestChoice(item, choice) {
+    const c = ctx(), origin = requestChoiceOrigin(c);
+    if (!item || choice === item.choice || !origin.current() || requestChoiceGenerating()
+        || requestChoice.busy || !requestChoiceRowMatches(c.chat, item)) return;
+    const { token, sid, pos, revision } = item, row = c.chat[pos];
+    const fp = fingerprintMessage(row, speakerOf(row));
+    const task = requestChoice.busy = { origin, token, choice, revision, reply: { row, pos, sid, fp }, rendered: true };
+    requestChoice.retry = null;
+    renderRequestChoice();
+    void settleRequestChoice(task);
+}
+
 function statusContent(c) {
     // ST 的旧宏引擎可能先展开 user，再读扩展宏。这里直接用 ST 的当前玩家名。
     return statusPrompt({ active: statusActive(c), user: c.name1 });
@@ -2552,6 +2965,10 @@ async function syncOnce(force = false, light = false) {
         } while (state.dirty && epoch === state.epoch);
         if (epoch !== state.epoch) return false;
         setStage(state, 'sync', '成功');
+        if (typeof refreshRequestChoices === 'function' && requestChoice.loaded !== window && requestChoiceActive(ctx())) {
+            requestChoice.loaded = window;
+            if (!requestChoice.query) refreshRequestChoices();
+        }
         const waiting = state.returnIntent;
         const returning = waiting && !currentReturn(ctx(), waiting) ? settleReturn(waiting) : candidate?.returning;
         if (candidate?.returning) delete candidate.returning;
@@ -2748,6 +3165,7 @@ async function onChatChanged() {
     arrivals.cancel();   // 拉进群攒着的那批（T070 二）作废
     dayLabels = []; boardLabels = []; state.boardCast = [];
     drawDays();
+    if (typeof resetRequestChoice === 'function') resetRequestChoice();
     render();
     if (!settings().enabled) {
         try { await autoStrategy(false); }
@@ -3091,6 +3509,14 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     // 删改、撤回复后的 undo 和重投影必须先落实；生成数组只按最新区间裁剪。
     if (wantsSlot && !(generation && confirmedPermission(c))) {
         await syncNow(false, false, generation);
+        if (windowChanged() || reader()?.avatar !== avatar) {
+            recut(); if (decision) _abort?.(true);
+            return skipSlot(windowChanged() ? '窗口变了' : '开口人变了');
+        }
+    }
+    // ST 在进入拦截器前已等待这条玩家消息的正式保存。场记在选择登记之后请求。
+    if (wantsSlot && (type == null || type === 'normal') && typeof settleRequestChoice === 'function' && requestChoice.busy?.reply) {
+        await settleRequestChoice(requestChoice.busy, generation);
         if (windowChanged() || reader()?.avatar !== avatar) {
             recut(); if (decision) _abort?.(true);
             return skipSlot(windowChanged() ? '窗口变了' : '开口人变了');
@@ -3613,6 +4039,7 @@ async function changeWindowEnabled(enabled, setEnabled, readStatus) {
         gate.change = change;
     }
     if (!enabled) {
+        if (typeof resetRequestChoice === 'function') resetRequestChoice();
         invalidatePermission();
         if (state.autoRecovery) invalidateAutoRecovery();
     }
@@ -3625,6 +4052,7 @@ async function changeWindowEnabled(enabled, setEnabled, readStatus) {
         state.status = status;
     } finally {
         if (gate) gate.changes--;
+        if (enabled && here() && typeof refreshRequestChoices === 'function') refreshRequestChoices();
     }
 }
 
@@ -3695,6 +4123,7 @@ function mountPanel() {
         $('[data-role="relations-draft"]').innerHTML = relationsDraftHtml(state.relationsDraft, escapeHtml);
         const hint=$('[data-role="installation-hint"]');
         hint.innerHTML=installationHint({backendDown:state.backendDown,backendStatus:state.backendStatus,backendRestart:state.backendRestart,localRelease:state.localRelease,backendRelease:state.release});hint.hidden=!hint.innerHTML;
+        renderRequestChoice();
         const guide = document.querySelector('#rpe_guide');
         if (guide) { guide.innerHTML = state.chatKey && s.enabled ? guideHtml(state.guide, escapeHtml) : ''; guide.hidden = !guide.innerHTML; }
         const door = document.querySelector('#rpe_door');
@@ -4174,7 +4603,11 @@ function mountPanel() {
             try { state.absence = await api('absence', { chatKey: state.chatKey, mode: event.target.value }); }
             catch (error) { state.note = failureView(error, '设置保存').text; }
         } else if (opt === 'absencePaused') {
-            try { state.absence = await api('absence', { chatKey: state.chatKey, paused: event.target.checked }); }
+            if (event.target.checked) resetRequestChoice();
+            try {
+                state.absence = await api('absence', { chatKey: state.chatKey, paused: event.target.checked });
+                if (!state.absence?.paused) refreshRequestChoices();
+            }
             catch (error) { state.note = failureView(error, '设置保存').text; }
         } else if (opt === 'testSlot') {
             try {
@@ -4211,6 +4644,30 @@ function mountPanel() {
         document.head.append(style);
         form.insertBefore(guide, document.querySelector('#rpe_door') ?? document.querySelector('#send_form') ?? form.firstChild);
     }
+    const sendForm = document.querySelector('#send_form');
+    if (typeof sendForm?.before === 'function' && !document.querySelector('#rp-request-choices')) {
+        const choices = document.createElement('section');
+        choices.id = 'rp-request-choices';
+        choices.hidden = true;
+        choices.setAttribute('aria-label', '请求回应');
+        const style = document.createElement('style');
+        style.textContent = `
+            #rp-request-choices{box-sizing:border-box;width:100%;padding:.3em .5em;margin:.2em 0;border:1px solid var(--SmartThemeBorderColor,#888);border-radius:.4em;font-size:.9em;overflow-wrap:anywhere;max-height:35vh;overflow:auto}
+            #rp-request-choices[hidden]{display:none}
+            #rp-request-choices .rpe-request-header,#rp-request-choices .rpe-request-row{display:flex;flex-wrap:wrap;align-items:center;gap:.2em .7em;padding:.2em 0}
+            #rp-request-choices .rpe-request-header>small,#rp-request-choices .rpe-request-row>span{flex:1 1 12em}
+            #rp-request-choices .rpe-request-header>button{margin-inline-start:auto;min-height:26px;border:0;background:transparent;text-decoration:underline;text-underline-offset:.15em}
+            #rp-request-choices .rpe-request-order{margin-inline-end:.55em;color:var(--SmartThemeQuoteColor);white-space:nowrap}
+            #rp-request-choices .rpe-request-row small{white-space:nowrap}
+            #rp-request-choices .rpe-request-actions{display:flex;gap:.35em;margin-inline-start:auto}
+            #rp-request-choices .menu_button,.rpe-request-change.menu_button{display:inline-flex;justify-content:center;width:auto;min-height:32px;margin:0;padding:.15em .6em;white-space:nowrap}
+            #rp-request-choices .rpe-request-actions .menu_button{min-width:3.85em}
+            .rpe-request-change.menu_button{font-size:.8em;min-height:24px;margin-inline-start:.5em}
+            @media(pointer:coarse){#rp-request-choices .menu_button{min-height:40px}}
+        `;
+        document.head.append(style);
+        sendForm.before(choices);
+    }
     render();
 }
 
@@ -4231,8 +4688,9 @@ async function stUpload(route, filename, blobOrText, extra = {}) {
     if (!res.ok) throw new Error(`${route} ${res.status}：${(await res.text()).slice(0, 120)}`);
     return res.json().catch(() => ({}));
 }
-async function stJson(route, body) {
-    const res = await fetch(route, { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify(body) });
+async function stJson(route, body, timeout) {
+    const res = await fetch(route, { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify(body),
+        ...(timeout == null ? {} : { signal: AbortSignal.timeout(timeout) }) });
     if (!res.ok) throw new Error(`${route} ${res.status}：${(await res.text()).slice(0, 120)}`);
     return res.json().catch(() => ({}));
 }
@@ -5438,6 +5896,7 @@ async function stripReplyMarks(id, event = 'read') {
 
 const { eventSource, eventTypes } = ctx();
 const on = (name, fn) => { if (eventTypes[name]) eventSource.on(eventTypes[name], fn); };
+
 document.addEventListener('click', event => {
     if(event.target?.closest?.('.rpe-presence-check')) { pickPresence().catch(e=>globalThis.toastr?.warning(e.message,'核对在场')); return; }
     const guideOpen = event.target?.closest?.('.rpe-guide-open'), guidePicked = event.target?.closest?.('.rpe-guide-pick'), guideWritten = event.target?.closest?.('.rpe-guide-write');
@@ -6429,6 +6888,7 @@ function watchDraft() {
     box.dataset.rpDraft = '1';
     box.addEventListener('input', e => {
         if (e?.isTrusted) lastKeyAt = Date.now();
+        if (typeof requestChoiceInput === 'function') requestChoiceInput(e, box);
         clearTimeout(draftTimer);
         const window = state.loadedWindow, epoch = state.epoch;
         draftTimer = setTimeout(() => {
@@ -7226,6 +7686,97 @@ for (const event of panelMessageEvents) {
         state.panelMessageChangeEnd = (state.panelMessageChangeEnd ?? 0) + 1;
     });
 }
+// 选择只认这一趟宿主发送。普通点击、快捷键和后续输入使尚未捕获的操作失效。
+document.addEventListener('click', event => {
+    const choice = requestChoice.busy, target = event.target;
+    if (target?.closest?.('#send_but, #option_regenerate, #option_continue, #mes_continue, #mes_impersonate')) {
+        if (!choice?.buttonClick) {
+            stopRequestChoiceSend(choice);
+            invalidateRequestOffers();
+            renderRequestChoice();
+        }
+        return;
+    }
+    if (target?.closest?.('[data-request-change]')) {
+        const pos = Number(target.closest('[data-request-change]').dataset.requestChange);
+        const item = requestChoice.choices.find(entry => entry.pos === pos);
+        if (requestChoiceActive(ctx()) && item && requestChoiceRowMatches(ctx().chat, item)) {
+            requestChoice.change = item;
+            renderRequestChoice();
+        }
+        return;
+    }
+    const control = target?.closest?.('#rp-request-choices button');
+    if (!control) return;
+    const data = control.dataset;
+    if (Object.hasOwn(data, 'requestToggle')) {
+        requestChoice.collapsed = requestChoice.collapsed?.current() ? null : requestChoice.tail;
+        renderRequestChoice();
+    } else if (data.requestChoice) void startRequestChoice(data.requestToken, data.requestChoice);
+    else if (data.requestChangeTo) changeRequestChoice(requestChoice.change, data.requestChangeTo);
+    else if (Object.hasOwn(data, 'requestChangeCancel')) { requestChoice.change = null; renderRequestChoice(); }
+    else if (Object.hasOwn(data, 'requestRetry') && !requestChoice.busy && requestChoice.retry?.origin.current()) {
+        requestChoice.busy = requestChoice.retry;
+        renderRequestChoice();
+        void settleRequestChoice(requestChoice.busy);
+    }
+}, true);
+
+on('ONLINE_STATUS_CHANGED', status => { if (status === 'no_connection') stopRequestChoiceSend(requestChoice.busy); });
+const requestChoiceFirst = (name, fn) => {
+    if (typeof eventSource !== 'undefined' && eventSource.makeFirst && eventTypes[name]) eventSource.makeFirst(eventTypes[name], fn);
+    else on(name, fn);
+};
+on('GENERATION_AFTER_COMMANDS', (type, options, dryRun) => {
+    const task = requestChoice.busy;
+    if (!dryRun && task?.started && !task.reply && type === 'normal' && !options?.automatic_trigger && task.origin.current())
+        task.commandsDone = task.input === requestTextbox() && task.input.value === task.body;
+});
+on('GROUP_MEMBER_DRAFTED', () => {
+    const task = requestChoice.busy;
+    if (task?.groupId != null && task.groupWrapped && !task.reply) task.memberDrafted = true;
+});
+on('GROUP_WRAPPER_STARTED', ({ selected_group, type } = {}) => {
+    const task = requestChoice.busy;
+    if (task?.groupId == null || task.groupId !== String(selected_group) || type !== 'normal') return;
+    const batch = requestChoiceGroupBatch(task);
+    if (batch == null) return;
+    task.groupWrapped = true;
+    // 群里无人接话时，宿主在同一群批次抵达这个节点前已经等过玩家楼的保存。
+    if (task.reply && task.groupBatch === batch && !task.cleared) void settleRequestChoice(task);
+});
+requestChoiceFirst('MESSAGE_SENT', requestChoiceSent);
+on('USER_MESSAGE_RENDERED', id => {
+    const task = requestChoice.busy;
+    if (task?.reply && id === task.reply.pos && task.origin.current() && requestChoiceRowMatches(ctx().chat, task.reply))
+        task.rendered = true;
+});
+for (const eventName of ['GENERATION_ENDED', 'GENERATION_STOPPED', 'GROUP_WRAPPER_FINISHED']) on(eventName, () => {
+    const task = requestChoice.busy;
+    if (task?.reply) void settleRequestChoice(task);
+    else stopRequestChoiceSend(task);
+});
+on('CHARACTER_MESSAGE_RENDERED', (id, type) => {
+    const c = ctx(), row = c.chat?.[id];
+    if (row && row === c.chat.at(-1) && !row.is_user && !row.is_system && !['first_message', 'impersonate', 'quiet', 'swipe'].includes(type)) {
+        const origin = requestChoiceOrigin(c), pos = Number(id);
+        requestChoice.renderedRole = { origin, pos, current: () => origin.current() && origin.chat[pos] === row
+            && requestChoice.choices.some(item => requestChoiceRowMatches(origin.chat, item)) };
+        invalidateRequestOffers();
+        renderRequestChoice();
+        refreshRequestChoices(row);
+    }
+});
+for (const eventName of ['MESSAGE_DELETED', 'MESSAGE_EDITED', 'MESSAGE_SWIPED']) on(eventName, () => {
+    stopRequestChoiceSend(requestChoice.busy);
+    invalidateRequestOffers();
+    requestChoice.choices = [];
+    requestChoice.renderedRole = null;
+    requestChoice.afterExtract = null;
+    renderRequestChoice();
+    refreshRequestChoices();
+});
+on('MORE_MESSAGES_LOADED', renderRequestChoice);
 mountPanel();
 void backendConnection.check();
 loadExtensionRelease();

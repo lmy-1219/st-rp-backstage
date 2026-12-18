@@ -10,6 +10,7 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { openStore, fingerprint, planFailure, freshAncestorIn, memberReaderKind } from './store.mjs';
+import { refusalBasisForWrite, refusalState } from './refusal-dependencies.mjs';
 import { knowsByName, knownIn, openRecords, TEXT_PARTS, recordParts, materialSources, sliceParts, partsText, partsSources, validOffstageExchange } from './records.mjs';
 import { loadConfig } from './config.mjs';
 import { createStagesAdmin } from './stages.mjs';
@@ -27,7 +28,7 @@ import { createTuning } from './tuning.mjs';
 import { checkRelease, applyRelease } from './update.mjs';
 import { createWorker } from './worker.mjs';
 import { createAssembler, createKeyMaker } from './assemble.mjs';
-import { openSituation, SITUATION_SYSTEM, parseSituation, recordOutcomes, repRecord, saveEchoes } from './situation.mjs';
+import { openSituation, SITUATION_SYSTEM, parseSituation, recordOutcomes, repRecord, saveEchoes, liveEchoes } from './situation.mjs';
 import { planYearFlags, yearFlagText } from './years.mjs';
 import { storyYear } from './world.mjs';
 import { turnWorth, planRetryDue, verificationSnapshot, commitVerification, signalEvaluation, evaluationState, saveEvaluation, evaluationBasis, facesForItems, retryKnob } from './planner.mjs';   // 转向检查先程序初筛（10/16）；规划连不上自己再试（T074）
@@ -109,6 +110,9 @@ if (freshHome) log('new data folder: wrote the recommended config');
 
 const store = openStore(path.join(home, 'rp.sqlite'));
 const records = openRecords(store.db);
+store.setRefusalState((key, options) => refusalState(store, records, key, options));
+store.setPlanEchoReader((key, options) => liveEchoes(store, records, key, options));
+records.setRefusalBasisWriter(refusalBasisForWrite);
 const dayVersion = store.db.prepare('select total_changes() n');
 let dayCacheVersion = '', dayCache = new Map(), pointCache = new Map();
 const confirmedDays = chatKey => {
@@ -168,16 +172,22 @@ const observePlanAttempt = id => {
         }
     };
 };
-const applyPlan = (planId, text, { strict = true, strictFormat = false, attempt = null } = {}) => {
+const applyPlan = (planId, text, { strict = true, strictFormat = false, attempt = null, repairSource = null, brief, responseBasis, inputVersion } = {}) => {
     const plan = store.planById(planId);
     const own = !attempt;
     attempt ??= store.beginPlanAttempt(planId, { entry: 'handoff', model: 'window', briefChars: plan?.brief?.length ?? 0 });
     if (!attempt) throw Object.assign(new Error(plan?.status === 'requested' && store.activePlanAttempt(plan.chat_key, planId) ? '正在重新规划' : 'plan_late：迟到作废'), { status: 409 });
     try {
-    requirePlanAttempt(attempt);
+    brief ??= plan.brief;
+    if (own) {
+        if (!responseBasis) store.requireLegacyPlanResponse(plan, records, () => legacyPlanBasis(plan.id));
+        store.bindPlanAttemptInput(attempt, brief, responseBasis, null, inputVersion);
+    }
+    store.requirePlanAttemptInput(attempt, records, brief);
+    if (own) store.clearPlanRepair(plan.id);
     store.updatePlanAttempt(attempt, { stage: '解析', outputChars: text.length });
     const chat = store.requireChat(plan.chat_key);
-    const parsed = parsePlan(text, { ...planOptions(plan.chat_key), mode: 'full', strictFormat, sourceIds: planSourceIds(plan.chat_key, plan.brief, plan.anchor_pos) });
+    const parsed = parsePlan(text, { ...planOptions(plan.chat_key), mode: 'full', strictFormat, repairSource, sourceIds: planSourceIds(plan.chat_key, brief, store.planAttemptInput(attempt)?.basis?.through ?? plan.anchor_pos) });
     if (!parsed.items.length) throw Object.assign(new Error(`规划里的事一件都没过：${parsed.dropped.map(d => d.reason).join('；')}`), { status: 400 });
     const anchors = packOf(plan.chat_key)?.anchors;
     const years = anchors ? (setup => planYearFlags(parsed, anchors, storyYear(setup), { setup }))(store.setupOf(setupKeyOfChat(store, chat))?.data).map(yearFlagText) : [];
@@ -188,7 +198,7 @@ const applyPlan = (planId, text, { strict = true, strictFormat = false, attempt 
     requirePlanAttempt(attempt);
     store.updatePlanAttempt(attempt, { stage: '落账' });
     const before = new Set(store.menuOf(plan.chat_key).map(m => m.id));
-    store.submitPlan(plan.id, { ...parsed, raw: text });
+    store.submitPlan(plan.id, { ...parsed, raw: text }, { attempt, records, brief });
     const stored = store.menuOf(plan.chat_key).filter(m => !before.has(m.id) && m.plan_id === plan.id);
     const faces = addFaces(store, setupKeyOfChat(store, chat), facesForItems(parsed.faces, stored));
     if (faces.length) log(`plan ${planId} new faces: ${faces.join('、')}`);
@@ -200,31 +210,62 @@ const applyPlan = (planId, text, { strict = true, strictFormat = false, attempt 
         throw error;
     }
 };
-const planPacket = ({ id, chatKey, brief }, why) => playStop(store, chatKey, getConfig()) ?? holdPlanPersona(store, { id, chatKey, reason: store.planById(id)?.reason }) ?? handoffs.request({
-    kind: 'plan', key: String(id), chatKey, why, system: planSystemFor(chatKey, 'claude', getConfig()), user: brief,
-    task: '当规划者：读【输入】里这一局此刻的账，按【系统提示】规划一个主线节点（局面、节点、这个节点里的事、往后），只输出它要的那个 JSON。这是长规划，要全面：值得起一个子代理慢慢想',
-    checks: '"谁"必须是名册或关系表里的人、各格不能缺（用意、触发、时效、前提缺一不收）、露面应答知情来由里不能有写给后台的话，不合格的那件会被丢掉；"旧件"里答了留、撤、换的照办；一件都没过就退回；年份对不上年表的退回',
-    extra: advisorNote(id), meta: { planId: id },
-});
+const planPacket = ({ id, chatKey, brief, responseBasis }, why) => {
+    const stopped = playStop(store, chatKey, getConfig()); if (stopped) return stopped;
+    if (responseBasis === undefined) responseBasis = store.planResponseBasis(id);
+    if (!store.responseBasisLive(records, chatKey, responseBasis)) return null;
+    return holdPlanPersona(store, { id, chatKey, reason: store.planById(id)?.reason }) ?? handoffs.request({
+        kind: 'plan', key: String(id), chatKey, why, system: planSystemFor(chatKey, 'claude', getConfig()), user: brief,
+        task: '当规划者：读【输入】里这一局此刻的账，按【系统提示】规划一个主线节点（局面、节点、这个节点里的事、往后），只输出它要的那个 JSON。这是长规划，要全面：值得起一个子代理慢慢想',
+        checks: '"谁"必须是名册或关系表里的人、各格不能缺（用意、触发、时效、前提缺一不收）、露面应答知情来由里不能有写给后台的话，不合格的那件会被丢掉；"旧件"里答了留、撤、换的照办；一件都没过就退回；年份对不上年表的退回',
+        extra: advisorNote(id), meta: { planId: id, responseBasis, inputVersion: store.planInputVersion(id, brief) },
+    });
+};
 // 按此刻的账重攒简报（关系表、开局单改过，或者剧情往前走了）；攒不出来就用要规划那会儿的。
-const freshBrief = planId => {
+const freshBrief = (planId, onResponseBasis, persist = true) => {
     const plan = store.planById(planId);
+    let responseBasis = store.planResponseBasis(planId);
     try {
         const v = JSON.parse(store.getMeta(`plan_verdict:${planId}`) ?? 'null');   // 转向那一次的依据、参谋备忘，重攒时带上
         const memo = store.getMeta(`plan_memo:${planId}`), prep = store.getMeta(`plan_prep:${planId}`);
+        const through = store.planResponseCutoff(plan);
+        if (through == null && plan.anchor_pos != null) throw new Error('plan_late：原截止楼已失效');
         // 备料、参谋备忘放在设定之后、局面之前（三家对比：接在末尾离输出最近，被原样搬进规划）
-        const brief = planBrief(store, records, plan.chat_key, { reason: plan.reason, rerollOf: Number(store.getMeta(`replan_of:${planId}`)) || null, verdict: v?.verdict ?? null, thread: v?.thread ?? null, factionNet: packOf(plan.chat_key)?.factions ?? null, seeds: packOf(plan.chat_key)?.seeds ?? [], sit: getConfig().situation.enabled ? situation : null, prices: packOf(plan.chat_key)?.table ?? null, facts: packOf(plan.chat_key)?.facts ?? null, prep: [prep, memo], budget: getConfig().planner.briefChars, through: plan.anchor_pos });
-        store.setPlanBrief(plan.id, brief);
+        const brief = planBrief(store, records, plan.chat_key, { reason: plan.reason, rerollOf: Number(store.getMeta(`replan_of:${planId}`)) || null, verdict: v?.verdict ?? null, thread: v?.thread ?? null, factionNet: packOf(plan.chat_key)?.factions ?? null, seeds: packOf(plan.chat_key)?.seeds ?? [], sit: getConfig().situation.enabled ? situation : null, prices: packOf(plan.chat_key)?.table ?? null, facts: packOf(plan.chat_key)?.facts ?? null, prep: [prep, memo], budget: getConfig().planner.briefChars, through, onResponseBasis: value => { responseBasis = value; } });
+        if (persist) store.setPlanBrief(plan.id, brief, responseBasis);
+        onResponseBasis?.(responseBasis);
         return brief;
-    } catch (error) { log(`plan ${planId} rebrief failed: ${error.message}`); return plan.brief; }
+    } catch (error) {
+        log(`plan ${planId} rebrief failed: ${error.message}`);
+        onResponseBasis?.(persist ? store.planResponseBasis(planId) : null);
+        return plan.brief;
+    }
 };
-// 换档/换包之后，待交外援题目也用当前口味；不改其 planId、状态和已交回的答案。
-const refreshPlanPackets = () => {
+const legacyPlanBasis = id => {
+    let basis;
+    freshBrief(id, value => { basis = value; }, false);
+    return basis;
+};
+// 换档/换包之后更新待交题目的口味。回应依据变更时用新包号区分正在写的旧题。
+const refreshPlanPackets = (onlyPlanId = null) => {
     for (const handoff of store.pendingHandoffs().filter(h => h.kind === 'plan')) {
         try {
             const plan = store.planById(handoff.payload.meta?.planId);
-            if (!plan || plan.status !== 'requested' || playStop(store, plan.chat_key, getConfig())) continue;
-            const payload = { ...handoff.payload, system: planSystemFor(plan.chat_key, 'claude', getConfig()), user: freshBrief(plan.id) };
+            if (!plan || (onlyPlanId != null && plan.id !== onlyPlanId) || plan.status !== 'requested'
+                || playStop(store, plan.chat_key, getConfig()) || store.activePlanAttempt(plan.chat_key, plan.id)) continue;
+            const repair = store.planRepairCandidate(plan.chat_key);
+            if (repair?.planId === plan.id && store.planRepairCandidate(plan.chat_key, records)) continue;
+            const before = handoff.payload.meta?.responseBasis ?? null;
+            let responseBasis = before;
+            const brief = freshBrief(plan.id, value => { responseBasis = value; });
+            const version = handoff.payload.meta?.inputVersion;
+            const rescheduled = version && version.schedule !== store.planInputVersion(plan.id, brief).schedule;
+            if (rescheduled || !store.samePlanResponseBasis(before, responseBasis)) {
+                planPacket({ id: plan.id, chatKey: plan.chat_key, brief, responseBasis }, handoff.payload.why);
+                continue;
+            }
+            // 已发包的回顾原文随包保存。旧包没有快照时沿用原刷新语义。
+            const payload = { ...handoff.payload, system: planSystemFor(plan.chat_key, 'claude', getConfig()), user: (before || version) ? handoff.payload.user : brief };
             if (payload.system === handoff.payload.system && payload.user === handoff.payload.user) continue;
             store.db.prepare("update handoffs set payload = ? where id = ? and status = 'pending'").run(JSON.stringify(payload), handoff.id);
             fs.mkdirSync(path.join(home, 'handoff'), { recursive: true });
@@ -277,17 +318,24 @@ function checkPlanRepair(original, repaired, system) {
     const normal = s => String(s).replace(/\\u([a-f\d]{4})/gi, (_, n) => String.fromCharCode(parseInt(n, 16))).replace(/\\[nrtbf]/g, '').replace(/\\"/g, '"').replace(/\\\\/g, '\\').replace(/[“”‘’']/g, '"').replace(/\s/g, '');
     const source = normal(original), fields = new Set([...String(system).matchAll(/"([^"\n]+)"\s*:/g)].map(m => m[1]));
     fields.add('菜单');
-    const visit = v => {
+    const eventKey = Array.isArray(value.事件) ? '事件' : '菜单';
+    const visit = (v, path = []) => {
         if (typeof v === 'string' && v.length >= 2 && !source.includes(normal(v))) throw new Error('修的时候改了内容');
-        if (Array.isArray(v)) { for (const x of v) visit(x); }
-        else if (v && typeof v === 'object') for (const [key, x] of Object.entries(v)) { if (!fields.has(key)) throw new Error('修的时候加了规划格式以外的字段'); visit(x); }
+        if (Array.isArray(v)) { for (const [i, x] of v.entries()) visit(x, [...path, i]); }
+        else if (v && typeof v === 'object') for (const [key, x] of Object.entries(v)) {
+            if (!fields.has(key)) throw new Error('修的时候加了规划格式以外的字段');
+            // 分项只由解析入口按原稿结构核对。坏分项按原整段处理。
+            if (path.length === 2 && path[0] === eventKey && typeof path[1] === 'number'
+                && (key === '含接受后专属材料' || key === '应答分项')) continue;
+            visit(x, [...path, key]);
+        }
     };
     visit(value); return text;
 }
 async function planModelCall({ chatKey, attempt, config, stage, prompt, speaker = '(规划)', repair = false }) {
     const p = config.planner, e = config.extractor;
     const run = async max => {
-        requirePlanAttempt(attempt);
+        store.requirePlanAttemptInput(attempt, records);
         if (records.spentToday() >= e.dailyBudgetUsd) throw new Error('budget_reached');
         if (records.spentTodayOn('(规划)') + records.spentTodayOn('(规划·修格式)') >= p.budgetUsd) throw new Error('plan_budget_reached');
         const started = Date.now();
@@ -305,7 +353,7 @@ async function planModelCall({ chatKey, attempt, config, stage, prompt, speaker 
     try { return await run(PLAN_LIMITS.full); }
     catch (error) { if (/model_http_400/.test(error.message) && /max_tokens|max_output_tokens|maximum/i.test(error.message)) return run(PLAN_LIMITS.reduced); throw error; }
 }
-async function repairPlanText({ id, chatKey, attempt, text, config, system }) {
+async function repairPlanText({ id, chatKey, attempt, text, config, system, brief }) {
     const ready = stage => !!(stage?.baseUrl && stage.apiKey && stage.model);
     const selected = ready(config.stages.judge) ? config.stages.judge : ready(config.stages.keys) ? config.stages.keys : null;
     try {
@@ -318,7 +366,7 @@ async function repairPlanText({ id, chatKey, attempt, text, config, system }) {
         catch (error) { if (planFailure(error) === 'late') throw error; throw new Error(/budget/.test(error.message) ? '到了花费上限' : '快速档调用没成功'); }
         requirePlanAttempt(attempt);
         const fixed = checkPlanRepair(text, response.text, system);
-        const result = applyPlan(id, fixed, { strict: false, strictFormat: true, attempt });
+        const result = applyPlan(id, fixed, { strict: false, strictFormat: true, attempt, repairSource: text, brief });
         store.updatePlanAttempt(attempt, { repaired: true, repairable: false, repairError: null });
         handoffs.settle('plan', String(id));
         log(`plan ${id} 自动修过格式`);
@@ -334,16 +382,18 @@ async function repairPlanText({ id, chatKey, attempt, text, config, system }) {
         throw Object.assign(new Error(reason), { planRepair: true });
     }
 }
-async function planViaApi({ id, chatKey, brief, attempt = null, entry = 'auto' }) {
+async function planViaApi({ id, chatKey, brief, responseBasis, attempt = null, entry = 'auto' }) {
     const stopped = playStop(store, chatKey, getConfig()); if (stopped) return stopped;
     const held = holdPlanPersona(store, { id, chatKey, reason: store.planById(id)?.reason, entry });
     if (held) { if (attempt) store.finishPlanAttempt(attempt, { status: 'queued', stage: '等确认人设' }); return held; }
+    if (responseBasis === undefined) responseBasis = store.planResponseBasis(id);
     const cfg = getConfig(), p = cfg.planner, s = cfg.stages.plan;
     const thinks = !!(s.extraBody?.reasoning_effort || s.extraBody?.output_config?.effort);
     attempt ??= store.beginPlanAttempt(id, { entry, model: s.model ?? p.model, thinks, briefChars: brief.length });
     if (!attempt) throw Object.assign(new Error('正在重新规划'), { status: 409 });
     let first = '', continuation = '', kind = null, continued = false;
     try {
+        store.bindPlanAttemptInput(attempt, brief, responseBasis);
         requirePlanAttempt(attempt);
         if (!s.baseUrl || !s.apiKey) throw new Error('planner_no_api');
         const system = planSystemFor(chatKey, s.model ?? p.model, cfg), user = `${brief}\n\n${API_PLAN_NOTE}`;
@@ -372,25 +422,25 @@ async function planViaApi({ id, chatKey, brief, attempt = null, entry = 'auto' }
         requirePlanAttempt(attempt);
         store.updatePlanAttempt(attempt, { stage: '解析', outputChars: text.length });
         let result;
-        try { result = applyPlan(id, text, { strict: false, strictFormat: true, attempt }); }
+        try { result = applyPlan(id, text, { strict: false, strictFormat: true, attempt, brief }); }
         catch (error) {
             if (!['plan_bad_json','plan_bad_structure'].includes(error.message)) throw error;
             if (planLooksCut(text)) {
                 text = await continueOnce(text);
                 if (planLooksCut(text)) throw new Error('model_truncated：续写以后仍没收完整');
-                try { result = applyPlan(id, text, { strict: false, strictFormat: true, attempt }); }
+                try { result = applyPlan(id, text, { strict: false, strictFormat: true, attempt, brief }); }
                 catch (nextError) {
                     if (!['plan_bad_json','plan_bad_structure'].includes(nextError.message)) throw nextError;
-                    result = await repairPlanText({ id, chatKey, attempt, text, config: cfg, system });
+                    result = await repairPlanText({ id, chatKey, attempt, text, config: cfg, system, brief });
                 }
             } else {
                 if (!first) { first = text; kind = 'format'; store.savePlanPartial(attempt, { partial: first, kind }); }
-                try { result = await repairPlanText({ id, chatKey, attempt, text, config: cfg, system }); }
+                try { result = await repairPlanText({ id, chatKey, attempt, text, config: cfg, system, brief }); }
                 catch (repairError) {
                     if (!repairError.planCut) throw repairError;
                     kind = 'cut'; text = await continueOnce(text);
                     if (planLooksCut(text)) throw new Error('model_truncated：续写以后仍没收完整');
-                    try { result = applyPlan(id, text, { strict: false, strictFormat: true, attempt }); }
+                    try { result = applyPlan(id, text, { strict: false, strictFormat: true, attempt, brief }); }
                     catch (nextError) { if (['plan_bad_json','plan_bad_structure'].includes(nextError.message)) throw new Error('model_truncated：续写后仍缺事件数组或完整收尾'); throw nextError; }
                 }
             }
@@ -416,14 +466,32 @@ async function repairSavedPlan(chatKey, { source = 'panel-repair' } = {}) {
     if (!attempt) throw new Error('正在重新规划');
     store.savePlanPartial(attempt, saved);
     try {
-        const result = await repairPlanText({ id: plan.id, chatKey, attempt, text: joinPlanParts(saved.partial, saved.continuation), config: cfg, system: planSystemFor(chatKey, cfg.stages.plan.model ?? cfg.planner.model, cfg) });
+        const input = store.planAttemptInput(saved.attemptId);
+        if (!input?.basis) store.requireLegacyPlanResponse(plan, records, () => legacyPlanBasis(plan.id));
+        store.bindPlanAttemptInput(attempt, plan.brief, null, input);
+        store.requirePlanAttemptInput(attempt, records, plan.brief);
+        const result = await repairPlanText({ id: plan.id, chatKey, attempt, text: joinPlanParts(saved.partial, saved.continuation), brief: plan.brief, config: cfg, system: planSystemFor(chatKey, cfg.stages.plan.model ?? cfg.planner.model, cfg) });
         store.finishPlanAttempt(attempt); return result;
     } catch (error) { const failure = planFailure(error); store.finishPlanAttempt(attempt, { status: failure === 'late' ? 'late' : 'failed', failure }); throw error; }
 }
 const planRetryOrigins = new Map();
 handoffs.register('plan', {
     stale: meta => !store.pendingPlans().some(p => p.id === meta.planId),
-    apply: (text, meta) => applyPlan(meta.planId, text),
+    apply: (text, meta, packet) => {
+        try {
+            return applyPlan(meta.planId, text, { brief: packet.payload.user, responseBasis: meta.responseBasis ?? null, inputVersion: meta.inputVersion });
+        } catch (error) {
+            if (!error.responseLate) throw error;
+            const plan = store.planById(meta.planId);
+            const repair = store.planRepairCandidate(plan.chat_key, records);
+            const replacement = repair?.planId === plan.id ? null
+                : planPacket({ id: plan.id, chatKey: plan.chat_key, brief: freshBrief(plan.id) }, packet.payload.why);
+            if (repair?.planId === plan.id || Number.isSafeInteger(replacement)) {
+                throw Object.assign(new Error('handoff_stale'), { status: 409, stalePlanPacket: true });
+            }
+            throw error;
+        }
+    },
     // 面板"再试一次"：不等窗口，直接调规划模型（要钱：Fable 写一整个节点约一两美元）。
     retry: async meta => {
         const plan = store.planById(meta.planId);
@@ -440,15 +508,18 @@ handoffs.register('plan', {
             const prep = await prepMemo({ chatKey: plan.chat_key }).catch(error => { log(`plan ${plan.id} prep failed again: ${error.message}`); return null; });
             if (prep) store.setMeta(`plan_prep:${plan.id}`, prep);
         }
-        await planViaApi({ id: plan.id, chatKey: plan.chat_key, brief: freshBrief(plan.id), attempt });
+        requirePlanAttempt(attempt);
+        const result = await planViaApi({ id: plan.id, chatKey: plan.chat_key, brief: freshBrief(plan.id), attempt });
+        if (result?.paused || store.planById(plan.id)?.status === 'requested') return 'pending';
         return 'done';
         } catch (error) { const failure = planFailure(error); store.finishPlanAttempt(attempt, { status: failure === 'late' ? 'late' : 'failed', failure }); throw error; }
     },
 });
 // force：这一次不管配置怎么设都走外援包（本机工具导一份写好的规划用，不花钱）
-const onRequest = ({ id, chatKey, brief, reason, verdict = null, thread = null, force = null, rebrief = null, entry = 'auto' }) => {
+const onRequest = ({ id, chatKey, brief, responseBasis, reason, verdict = null, thread = null, force = null, rebrief = null, entry = 'auto' }) => {
     const stopped = playStop(store, chatKey, getConfig()); if (stopped) return stopped;
     if (holdPlanPersona(store, { id, chatKey, reason, verdict, thread, force, entry })) return;
+    if (responseBasis === undefined) responseBasis = store.planResponseBasis(id);
     const cfg = getConfig(), s = cfg.stages.plan;
     const queue = force === 'queue' || cfg.planner.provider !== 'api';
     const attempt = store.beginPlanAttempt(id, { entry, model: queue ? 'window' : s.model ?? cfg.planner.model, thinks: !queue && !!(s.extraBody?.reasoning_effort || s.extraBody?.output_config?.effort), briefChars: brief.length });
@@ -458,13 +529,15 @@ const onRequest = ({ id, chatKey, brief, reason, verdict = null, thread = null, 
     if (verdict) store.setMeta(`plan_verdict:${id}`, JSON.stringify({ verdict, thread }));
     // 转向：不问用户，直接重新规划；面板上给一句不剧透的提示，证明系统在转（用户 9/27 定）。
     if (reason === 'turn' || reason === 'shift') store.setMeta(`notice:${chatKey}`, JSON.stringify({ id: `plan-${id}`, text: '剧情迎来了意外的展开' }));
-    const go = b => {
+    const go = (b, basis) => {
         const stopped = playStop(store, chatKey, getConfig()); if (stopped) return stopped;
         requirePlanAttempt(attempt);
         if (holdPlanPersona(store, { id, chatKey, reason, verdict, thread, force, entry })) { store.finishPlanAttempt(attempt, { status: 'queued', stage: '等确认人设' }); return; }
-        if (force === 'queue' || getConfig().planner.provider !== 'api') { const packet = planPacket({ id, chatKey, brief: b }, force === 'queue' ? '要一份新的节点规划（本机工具要的，交回写好的那份）' : '要一份新的节点规划（设成了交给窗口写，不走 API）'); store.finishPlanAttempt(attempt, { status: 'queued', stage: '等外援', briefChars: b.length }); return packet; }
-        planViaApi({ id, chatKey, brief: b, attempt }).catch(error => {
-            if (!error.planRepair && store.planById(id)?.status === 'requested') planPacket({ id, chatKey, brief: b }, `调规划模型没成（${error.message}）`);
+        if (force === 'queue' || getConfig().planner.provider !== 'api') { const packet = planPacket({ id, chatKey, brief: b, responseBasis: basis }, force === 'queue' ? '要一份新的节点规划（本机工具要的，交回写好的那份）' : '要一份新的节点规划（设成了交给窗口写，不走 API）'); store.finishPlanAttempt(attempt, { status: 'queued', stage: '等外援', briefChars: b.length }); return packet; }
+        planViaApi({ id, chatKey, brief: b, responseBasis: basis, attempt }).catch(error => {
+            if (error.planRepair || !store.pendingPlans().some(plan => plan.id === id)) return;
+            if (error.responseLate) b = freshBrief(id, value => { basis = value; });
+            planPacket({ id, chatKey, brief: b, responseBasis: basis }, `调规划模型没成（${error.message}）`);
         });
     };
     (async () => {
@@ -480,10 +553,23 @@ const onRequest = ({ id, chatKey, brief, reason, verdict = null, thread = null, 
             if (memo) store.setMeta(`plan_memo:${id}`, memo);
         }
         // 备料也算进简报的预算（章程 H4）：带着它按要规划那会儿的参数重攒；攒不出来照旧插进去
-        let b = brief;
-        if (prep || memo) { try { b = rebrief ? rebrief([prep, memo].filter(Boolean)) : placePrep(brief, [prep, memo]); } catch (error) { log(`plan ${id} rebrief failed: ${error.message}`); b = placePrep(brief, [prep, memo]); } }
-        if (b !== brief) store.setPlanBrief(id, b);
-        go(b);
+        requirePlanAttempt(attempt);
+        let b = brief, basis = responseBasis;
+        if (prep || memo) {
+            try {
+                let rebuiltBasis = basis;
+                b = rebrief ? rebrief([prep, memo].filter(Boolean), value => { rebuiltBasis = value; }) : placePrep(brief, [prep, memo]);
+                basis = rebuiltBasis;
+            } catch (error) {
+                log(`plan ${id} rebrief failed: ${error.message}`);
+                b = placePrep(brief, [prep, memo]);
+            }
+        }
+        if ((basis && basis.through !== store.planResponseCutoff(store.planById(id))) || !store.responseBasisLive(records, chatKey, basis)) {
+            b = freshBrief(id, value => { basis = value; });
+        }
+        if (b !== brief || !store.samePlanResponseBasis(basis, responseBasis)) store.setPlanBrief(id, b, basis);
+        go(b, basis);
     })().catch(error => { const failure = planFailure(error); store.finishPlanAttempt(attempt, { status: failure === 'late' ? 'late' : 'failed', failure }); log(`plan ${id} prepare failed: ${error.message}`); });
 };
 
@@ -677,7 +763,8 @@ async function addToPlan({ chatKey, planId, at, basis, input: offeredInput = nul
     store.setMeta(`plan_attempt_context:${attempt}`, JSON.stringify({ mode: 'beat', basis }));
     try {
         startPlanningBeat(store, chatKey, input.scene, at);
-        const brief = beatBrief(store, records, chatKey, input);
+        const offeredEchoes = new Map();
+        const brief = beatBrief(store, records, chatKey, input, (label, ref) => offeredEchoes.set(label, ref));
         store.updatePlanAttempt(attempt, { briefChars: brief.length });
         const r = await completePlan(createModelClient({ ...e, ...s, maxOutputTokens: 6000, timeoutMs: 600000, stream: true, idleMs: 300000 }),
             { system: planSystemFor(chatKey, s.model ?? p.model, cfg, { mode: 'beat' }), user: brief }, attempt);
@@ -688,11 +775,12 @@ async function addToPlan({ chatKey, planId, at, basis, input: offeredInput = nul
         if (store.lastPlan(chatKey)?.id !== planId || current.snapshot.requested !== planId || evaluationState(store, chatKey).basis !== basis || evaluationBasis(current.snapshot, current.scene) !== basis
             || !input.context.messages.slice(-6).every((h => a => h.sees(chatKey, a.pos, a.fp, a.sid, 'text'))(store.historyOf(chatKey)))) throw new Error('plan_late：短拍依据已变');
         store.updatePlanAttempt(attempt, { ...r.telemetry, stage: '解析', outputChars: r.text.length });
-        const parsed = parsePlan(r.text, { ...planOptions(chatKey), mode: 'beat', sourceIds: planSourceIds(chatKey, brief, at?.pos ?? null) });
+        const parsed = parsePlan(r.text, { ...planOptions(chatKey), mode: 'beat', sourceIds: planSourceIds(chatKey, brief, at?.pos ?? null), offeredEchoes });
         if (!parsed.ok) { store.savePlanPartial(attempt, { partial: r.text, kind: 'format' }); throw new Error(parsed.failure); }
         if (!parsed.empty) {
             const before = new Set(store.menuOf(chatKey).map(m => m.id));
-            store.appendMenu(planId, parsed.items, { chatKey, storyDay: input.scene.today, at });
+            store.appendMenu(planId, parsed.items, { chatKey, storyDay: input.scene.today, at,
+                echoSources: parsed.echoSources, echoThrough: input.snapshot.through });
             const stored = store.menuOf(chatKey).filter(m => !before.has(m.id));
             addFaces(store, setupKeyFor(store, chatKey), facesForItems(parsed.faces, stored));
         }
@@ -791,7 +879,12 @@ async function runGlance({ chatKey }) {
     const userName = [...msgs].reverse().find(m => m.is_user)?.name ?? '玩家';
     try {
         const r = await completeGlance({ config: cfg, spentToday: records.spentToday(), state: st?.user ?? null, scene: sc?.user ?? null, doubts, came, messages: msgs, userName,
-            complete: prompt => createModelClient({ ...s, maxOutputTokens: 8000 }).complete({ ...prompt, system: renderPronouns(extractSystem(prompt.system, promptOptionsFor(store, chatKey, cfg)), playerContext(store, chatKey)) }) });
+            requestContext: { store, records, chatKey, log },
+            complete: (prompt, { retryPrompt = null } = {}) => {
+                const options = promptOptionsFor(store, chatKey, cfg), player = playerContext(store, chatKey);
+                const render = p => ({ ...p, system: renderPronouns(extractSystem(p.system, options), player) });
+                return createModelClient({ ...s, maxOutputTokens: 8000 }).complete(render(prompt), { retryPrompt: retryPrompt ? render(retryPrompt) : null });
+            } });
         if (!r) return;
         const costUsd = ((r.usage?.input ?? 0) * s.priceInPerM + (r.usage?.output ?? 0) * s.priceOutPerM) / 1e6;
         records.logAssemble({ chatKey, speaker: '(看一眼)', model: s.model, servedModel: r.servedModel, status: 'done', usage: r.usage, costUsd, ms: Date.now() - started, raw: r.text });
@@ -2012,17 +2105,17 @@ function runSituation(args) {
     const stopped = playStop(store, args.chatKey, getConfig()); if (stopped) return Promise.resolve(stopped);
     const prev = situationRuns.get(args.chatKey) ?? Promise.resolve();
     const timeBasis = timeBasisFor(store, records, args.chatKey);
+    const key = `situation_ran:${args.chatKey}`, loudKey = `situation_loud:${args.chatKey}`;
+    const reservation = store.getMeta(key), loudReservation = args.loud ? store.getMeta(loudKey) : null;
     const next = prev.then(async () => {
-        try {
-            if (timeBasisLive(store, records, args.chatKey, timeBasis)) return await situationOnce({ ...args, timeBasis });
-        } finally {
-            if (!timeBasisLive(store, records, args.chatKey, timeBasis)) {
-                const key = `situation_ran:${args.chatKey}`;
-                let mark = null;
-                try { mark = JSON.parse(store.getMeta(key) ?? 'null'); } catch {}
-                // 只释放这一批的占位，不能清掉后来排上的任务。
-                if (JSON.stringify(mark?.timeBasis) === JSON.stringify(timeBasis)) store.setMeta(key, null);
-            }
+        if (timeBasisLive(store, records, args.chatKey, timeBasis)
+            && await situationOnce({ ...args, timeBasis }) !== 'stale') return;
+        let mark = null;
+        try { mark = JSON.parse(reservation ?? 'null'); } catch {}
+        // 只释放这次尚未被替换的占位，下一次触发可以重发。
+        if (reservation === store.getMeta(key) && JSON.stringify(mark?.timeBasis) === JSON.stringify(timeBasis)) {
+            store.setMeta(key, null);
+            if (loudReservation != null && loudReservation === store.getMeta(loudKey)) store.setMeta(loudKey, null);
         }
     });
     situationRuns.set(args.chatKey, next.catch(() => {}));
@@ -2043,9 +2136,16 @@ async function situationOnce({ chatKey, day, loud = null, skip = null, timeBasis
         const r = await createModelClient({ baseUrl, apiKey, model, maxOutputTokens: 6000, extraBody: a.extraBody }).complete({ system: SITUATION_SYSTEM, user: m.prompt });
         const costUsd = ((r.usage?.input ?? 0) * a.priceInPerM + (r.usage?.output ?? 0) * a.priceOutPerM) / 1e6;
         const v = parseSituation(r.text, { ...m.check, day, seen: m.prompt });
-        if (!timeBasisLive(store, records, chatKey, timeBasis)) { records.logAssemble({ chatKey, speaker: '(局势)', model, status: 'stale', ms: Date.now() - started }); return; }
+        const aftermath = [...v.spreads, ...(v.echoes ?? [])];
+        if (!timeBasisLive(store, records, chatKey, timeBasis) || !store.responseBasisLive(records, chatKey, m.responseBasis)
+            || !m.aftermathLive(aftermath)) {
+            records.logAssemble({ chatKey, speaker: '(局势)', model, servedModel: r.servedModel, status: 'stale', usage: r.usage, costUsd, ms: Date.now() - started });
+            return 'stale';
+        }
         const lag = skip && !skip.lumped ? Math.max(0, skip.toDay - day) : 0;
-        const tickId = situation.putTick({ storyId: m.storyId, chatKey, day, anchor: m.anchor, raw: r.text, moves: v.moves, spreads: v.spreads, outcomes: v.outcomes, reviews: v.reviews, lag, timeBasis });
+        const tickId = situation.putTick({ storyId: m.storyId, chatKey, day, anchor: m.anchor, raw: r.text, moves: v.moves, spreads: v.spreads, outcomes: v.outcomes, reviews: v.reviews, lag, timeBasis,
+            hasRefusalEchoes: v.echoes?.some(e => e.refusal_aftermath?.length),
+            retainSources: () => m.retainAftermath(aftermath) });
         const addSituation = data => records.addDerived({ ...data, known: [...(data.known ?? []), { basis: { pos: m.anchor.pos, fp: m.anchor.fp, day: day + lag, exact: true, timeBasis } }] });
         recordOutcomes(situation, v.outcomes, { anchor: m.anchor, storyId: m.storyId, addRecord: addSituation, errands: m.errands });
         for (const x of v.reps ?? []) addSituation(repRecord(x, { storyId: m.storyId, anchor: m.anchor }));
@@ -2510,7 +2610,7 @@ async function autoAnswer({ chatKey, who, avatar = null, answer }) {
 const settings = () => {
     const config = loadConfig(home);
     const split = { ...config.extractor, ...config.stages.setup };
-    return { assemblyBudget: { budgetMs: config.assembler.budgetMs, timeoutMs: config.assembler.timeoutMs }, setupSplit: { ready: !!(split.baseUrl && split.apiKey && split.model), model: split.model, priceInPerM: split.priceInPerM, priceOutPerM: split.priceOutPerM }, secretCheckReason: !config.planner.judge ? '节点检查没开，暂不检测秘密是否漏了' : !config.stages.judge.baseUrl || !config.stages.judge.apiKey || !config.planner.judgeModel ? '没配节点检查的快速档，暂不检测秘密是否漏了' : null, playModeOf: chatKey => playModeOf(store, chatKey, config), playStop: chatKey => playStop(store, chatKey, config), code: bootHead, refreshPlanPackets, arrive, leave, settle: settleAway, recheckPromises, packsDir, stRoot, backupsDir: path.join(home, 'backups'), auto: { run: autoRun, turn: autoTurn, answer: autoAnswer, predict: autoPredict, acknowledge: ({chatKey,receipts})=>acknowledgeLeaves(store,chatKey,receipts), unjudged: ({ chatKey }) => leaveDoubts(store, records, chatKey, { config }).length }, glance: { run: runGlance }, closeCheck: { run: runCloseCheck }, packOf, listPacks, presets, tuning, release, talk, lore: { run: runLore }, relationsDrafts, materials: { ...materials, look: lookMaterials, relations: materialRelations }, drift: { ...config.drift, run: runLong }, stages: stagesAdmin, profile: { make: makeProfile }, modelTally, scene: { run: runScene }, state: config.state.enabled ? { run: runState } : null, episodes: config.episodes.enabled ? { run: runEpisodes } : null, vectors, contacts: config.contacts, extract: { auto: config.extractor.auto }, slot: config.slot, guide: config.guide, cast: config.cast, absence: { ...config.absence, think: thinkAway, revise: reviseAway }, mood: config.mood, pace: config.pace, fresh: { ...config.fresh, dir: path.join(home, '口吻'), bound: hasBoundVoice, run: freshMessage }, planner: config.planner.provider === 'off' ? null : { ...config.planner, onRequest, repair: repairSavedPlan, resumePersona: wait => onRequest({ ...wait, brief: freshBrief(wait.id), rebrief: () => freshBrief(wait.id) }), checkNode, checkTurn, onBeat: addToPlan, onPlace: placeSupplement, onStall: stallSupplement, factionNet: chatKey => packOf(chatKey)?.factions ?? null, seeds: chatKey => packOf(chatKey)?.seeds ?? [], prices: chatKey => packOf(chatKey)?.table ?? null, facts: chatKey => packOf(chatKey)?.facts ?? null, situation: config.situation.enabled ? situation : null }, situation: config.situation.enabled ? { sit: situation, run: runSituation } : null, offstage: config.offstage?.enabled === false ? null : { ...config.offstage, ask: config.offstage?.ask ? askAway : null, inform: informAway } };
+    return { assemblyBudget: { budgetMs: config.assembler.budgetMs, timeoutMs: config.assembler.timeoutMs }, setupSplit: { ready: !!(split.baseUrl && split.apiKey && split.model), model: split.model, priceInPerM: split.priceInPerM, priceOutPerM: split.priceOutPerM }, secretCheckReason: !config.planner.judge ? '节点检查没开，暂不检测秘密是否漏了' : !config.stages.judge.baseUrl || !config.stages.judge.apiKey || !config.planner.judgeModel ? '没配节点检查的快速档，暂不检测秘密是否漏了' : null, playModeOf: chatKey => playModeOf(store, chatKey, config), playStop: chatKey => playStop(store, chatKey, config), code: bootHead, refreshPlanPackets, arrive, leave, settle: settleAway, recheckPromises, packsDir, stRoot, backupsDir: path.join(home, 'backups'), auto: { run: autoRun, turn: autoTurn, answer: autoAnswer, predict: autoPredict, acknowledge: ({chatKey,receipts})=>acknowledgeLeaves(store,chatKey,receipts), unjudged: ({ chatKey }) => leaveDoubts(store, records, chatKey, { config }).length }, glance: { run: runGlance }, closeCheck: { run: runCloseCheck }, packOf, listPacks, presets, tuning, release, talk, lore: { run: runLore }, relationsDrafts, materials: { ...materials, look: lookMaterials, relations: materialRelations }, drift: { ...config.drift, run: runLong }, stages: stagesAdmin, profile: { make: makeProfile }, modelTally, scene: { run: runScene }, state: config.state.enabled ? { run: runState } : null, episodes: config.episodes.enabled ? { run: runEpisodes } : null, vectors, contacts: config.contacts, extract: { auto: config.extractor.auto }, slot: config.slot, guide: config.guide, cast: config.cast, absence: { ...config.absence, think: thinkAway, revise: reviseAway }, mood: config.mood, pace: config.pace, fresh: { ...config.fresh, dir: path.join(home, '口吻'), bound: hasBoundVoice, run: freshMessage }, planner: config.planner.provider === 'off' ? null : { ...config.planner, onRequest, repair: repairSavedPlan, resumePersona: wait => onRequest({ ...wait, brief: freshBrief(wait.id), rebrief: (_prep, onResponseBasis) => freshBrief(wait.id, onResponseBasis) }), checkNode, checkTurn, onBeat: addToPlan, onPlace: placeSupplement, onStall: stallSupplement, factionNet: chatKey => packOf(chatKey)?.factions ?? null, seeds: chatKey => packOf(chatKey)?.seeds ?? [], prices: chatKey => packOf(chatKey)?.table ?? null, facts: chatKey => packOf(chatKey)?.facts ?? null, situation: config.situation.enabled ? situation : null }, situation: config.situation.enabled ? { sit: situation, run: runSituation } : null, offstage: config.offstage?.enabled === false ? null : { ...config.offstage, ask: config.offstage?.ask ? askAway : null, inform: informAway } };
 };
 const server = createServer(store, { log, worker, records, assembler, keyMaker, advisor, setupMaker, keysMaker, handoffs, settings });
 server.on('error', error => {

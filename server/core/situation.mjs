@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { personWord } from './pronoun.mjs';
 // 局势（质量窗 Q-8 第二、三步）：一个剧情日推一次——各方在镜头外按自己知道的接着动；这一天发生的事按渠道、带着时间差和走样
 // 传到该知道的人耳朵里；托出去的事（不在场的人替主角办的）到了日子出结果。
@@ -11,7 +12,9 @@ import { personWord } from './pronoun.mjs';
 //   - 推演挂在当时最后一条消息上，补的记录挂在补的那一刻的最后一条消息上：删消息、换分支都跟着退。
 // 不是全城模拟：没有缘由就不动，一天可以什么都没有。
 
-import { enteredSince } from './landing.mjs';
+import { readRefusalAftermath } from './refusal-dependencies.mjs';
+import { enteredSince, situationRecipientOf, situationReceiptBounds, situationReceiptIndex, situationReceiptMessage, situationTickReference } from './landing.mjs';
+import { setupKeyOfChat } from './setup-key.mjs';
 import { assertKnockReader } from './store.mjs';
 import { toldOf } from './matters.mjs';
 import { knownIn } from './records.mjs';
@@ -49,6 +52,7 @@ export const REVIEWS = ['还在', '停了', '变了'];
 export const MOVE_WINDOW = 40;
 const clip = (s, n) => String(s ?? '').trim().slice(0, n);
 const tidy = t => String(t ?? '').trim().replace(/[。；;，,]+$/, '');
+const playerReceipt = spread => spread.target_avatar === 'user';
 const samePerson = (a, b) => !!a && !!b && (a === b || b.startsWith(`${a}·`) || a.startsWith(`${b}·`));
 
 // 给模型的材料。records：这一天（上次推演之后）记下的；ledgerLines：factionBrief 的输出；pending：还没传到的；heard：上次之后传到的；
@@ -81,7 +85,8 @@ export function situationPrompt({ day, date = '', firstDay = 1, ledgerLines = []
 // ids：这一天给过的记录编号；aware(id)：那件事当时已经知道的人（传到他们就不算传开）；
 // errands：Map(编号 → {executor, key})，托出去还没了结的事；principal：主角的名字（传到主角＝给在场的人一条"这边收到的消息"）。
 // seen：给模型的材料全文——材料里写着的名字（记录里的帮派、地名）也算认得，素材包的势力网不全（实测少了一个帮）。
-export function parseSituation(text, { known = [], main = [], ids = new Set(), aware = () => [], day = 0, errands = new Map(), principal = null, seen = '', results = new Set(), resultSources = new Map(), loud = new Set(), liveMoves = new Set() } = {}) {
+export function parseSituation(text, { known = [], main = [], ids = new Set(), aware = () => [], day = 0, errands = new Map(), principal = null, seen = '', results = new Set(), resultSources = new Map(), loud = new Set(), liveMoves = new Set(),
+    spreadAftermath = () => [], echoAftermath = () => [], spreadRecipient = () => null } = {}) {
     const s = String(text ?? '');
     const body = /```(?:json)?\s*([\s\S]*?)```/i.exec(s)?.[1] ?? /\{[\s\S]*\}/.exec(s)?.[0] ?? '';
     let obj = null;
@@ -143,7 +148,15 @@ export function parseSituation(text, { known = [], main = [], ids = new Set(), a
         if (!notice && aware(source).some(n => samePerson(n, target))) { dropped.push({ item: x, reason: `${target}当时就知道` }); continue; }
         if (!(after >= 0 && after <= 7)) { dropped.push({ item: x, reason: `几天后不对：${x?.['几天后']}` }); continue; }
         if (spreads.length >= 8) { dropped.push({ item: x, reason: '一天至多八条' }); continue; }
-        spreads.push({ source, target: notice ? principal : target, channel, due: day + after, heard });
+        const refusal_aftermath = errand ? [] : spreadAftermath(source);
+        const sourceRef = x?.['哪件'];
+        const exactSource = Number.isSafeInteger(sourceRef) || typeof sourceRef === 'string' && /^[1-9][0-9]*$/.test(sourceRef);
+        if (!refusal_aftermath || refusal_aftermath.length && !exactSource) { dropped.push({ item: x, reason: '传开没有可核的知情来源' }); continue; }
+        const recipient = notice ? principal : target;
+        const targetAvatar = refusal_aftermath.length ? spreadRecipient(recipient) : null;
+        if (targetAvatar === false) { dropped.push({ item: x, reason: '无法确认传话收件人' }); continue; }
+        spreads.push({ source, target: recipient, channel, due: day + after, heard,
+            ...(refusal_aftermath.length ? { refusal_aftermath, target_avatar: targetAvatar ?? '' } : {}) });
     }
     // 后续：哪件得是给过的结果；牵头的得认得（或者"世界"）；露面、应答都要有。
     for (const f of Array.isArray(obj?.['后续']) ? obj['后续'].slice(0, 5) : []) {
@@ -172,7 +185,12 @@ export function parseSituation(text, { known = [], main = [], ids = new Set(), a
                 && (k.谁 === '世界' || sourceIds.every(id => aware(id).includes(k.谁)))) || !knowledge.some(k => k.谁 === who)) {
             dropped.push({ item: row, reason: '回响来源、知情或字段不成立' }); continue;
         }
-        echoes.push({ source, sourceIds, who, intention: row.打算.trim(), knowledge, afterDays: row.几天后 });
+        const refusal_aftermath = echoAftermath(source, sourceIds, knowledge);
+        if (!refusal_aftermath || refusal_aftermath.length && typeof row.哪件 !== 'string' && !Number.isSafeInteger(row.哪件)) {
+            dropped.push({ item: row, reason: '回响没有可核的结果或知情来源' }); continue;
+        }
+        echoes.push({ source, sourceIds, who, intention: row.打算.trim(), knowledge, afterDays: row.几天后,
+            ...(refusal_aftermath.length ? { refusal_aftermath } : {}) });
     }
     return { moves, spreads, outcomes, followups, reps, reviews, echoes, dropped };
 }
@@ -200,26 +218,37 @@ create table if not exists situation_move_reviews(
   id integer primary key autoincrement, tick_id integer not null, move_id integer not null, verdict text not null, what text, seen text);
 create table if not exists situation_spreads(
   id integer primary key autoincrement, tick_id integer not null, source integer not null, target text not null,
-  channel text, due integer not null, heard text not null, record_id integer);
+  channel text, due integer not null, heard text not null, record_id integer,
+  refusal_aftermath text, delivery_basis text, target_avatar text);
 create table if not exists situation_outcomes(
   id integer primary key autoincrement, tick_id integer not null, source integer not null, key text not null,
   who text not null, result text not null, what text not null, record_id integer);
 `;
+
+const lastEventId = db => db.prepare('select coalesce(max(id), 0) as id from events').get().id;
 
 export function openSituation(db) {
     db.exec(SCHEMA);
     // lag：玩家交代跳过的一段里补跑的那几次（skip.mjs）挂在空白过后的那条上，推的却是空白里早几天——早几天记在这儿，按现在的天数重算时不挪错
     try { db.exec('alter table situation_ticks add column lag integer'); } catch {}
     try { db.exec('alter table situation_ticks add column time_basis text'); } catch {}
+    const cols = new Set(db.prepare('pragma table_info(situation_spreads)').all().map(c => c.name));
+    for (const col of ['refusal_aftermath', 'delivery_basis', 'target_avatar'])
+        if (!cols.has(col)) db.exec('alter table situation_spreads add column ' + col + ' text');
     const q = sql => db.prepare(sql);
     const now = () => new Date().toISOString();
-    function putTick({ storyId, chatKey, day, anchor, raw, moves = [], spreads = [], outcomes = [], reviews = [], lag = 0, timeBasis = null }) {
+    function putTick({ storyId, chatKey, day, anchor, raw, moves = [], spreads = [], outcomes = [], reviews = [], lag = 0, timeBasis = null, hasRefusalEchoes = false, retainSources = null }) {
         db.exec('begin');
         try {
-            const id = Number(q('insert into situation_ticks(story_id, chat_key, day, anchor_pos, anchor_fp, raw, created_at, lag, time_basis) values (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(storyId, chatKey, day, anchor.pos, anchor.fp, raw ?? null, now(), Number(lag) || 0, timeBasis ? JSON.stringify(timeBasis) : null).lastInsertRowid);
+            retainSources?.();
+            const bound = hasRefusalEchoes || spreads.some(s => s.refusal_aftermath?.length);
+            const proof = timeBasis && { ...timeBasis, sid: anchor.sid, sw: anchor.sw,
+                ...(bound ? { eventFloor: lastEventId(db) } : {}) };
+            const id = Number(q('insert into situation_ticks(story_id, chat_key, day, anchor_pos, anchor_fp, raw, created_at, lag, time_basis) values (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(storyId, chatKey, day, anchor.pos, anchor.fp, raw ?? null, now(), Number(lag) || 0, proof ? JSON.stringify(proof) : null).lastInsertRowid);
             for (const m of moves) q('insert into situation_moves(tick_id, who, what, seen, why) values (?, ?, ?, ?, ?)').run(id, m.who, m.what, m.seen || null, JSON.stringify(m.why));
             for (const r of reviews) q('insert into situation_move_reviews(tick_id, move_id, verdict, what, seen) values (?, ?, ?, ?, ?)').run(id, r.move, r.verdict, r.what ?? null, r.seen || null);
-            for (const s of spreads) q('insert into situation_spreads(tick_id, source, target, channel, due, heard) values (?, ?, ?, ?, ?, ?)').run(id, s.source, s.target, s.channel, s.due, s.heard);
+            for (const s of spreads) q('insert into situation_spreads(tick_id, source, target, channel, due, heard, refusal_aftermath, target_avatar) values (?, ?, ?, ?, ?, ?, ?, ?)')
+                .run(id, s.source, s.target, s.channel, s.due, s.heard, s.refusal_aftermath ? JSON.stringify(s.refusal_aftermath) : null, s.target_avatar ?? null);
             for (const o of outcomes) o.id = Number(q('insert into situation_outcomes(tick_id, source, key, who, result, what) values (?, ?, ?, ?, ?, ?)').run(id, o.source, o.key, o.who, o.result, o.what).lastInsertRowid);
             db.exec('commit');
             return id;
@@ -227,7 +256,35 @@ export function openSituation(db) {
     }
     function setDelivered(id, recordId) { q('update situation_spreads set record_id = ? where id = ?').run(recordId, id); }
     function setOutcomeRecord(id, recordId) { q('update situation_outcomes set record_id = ? where id = ?').run(recordId, id); }
-    return { ...situationReader(db), putTick, setDelivered, setOutcomeRecord };
+    function recordDelivery(spread, ref, addRecord) {
+        db.exec('savepoint situation_delivery');
+        try {
+            const row = q('select delivery_basis from situation_spreads where id = ?').get(spread.id);
+            if (!row) throw new Error('传开记录已经不存在');
+            const prior = parseBasis(row.delivery_basis);
+            const deliveries = Array.isArray(prior) ? prior : [];
+            const repeated = deliveries.find(d => d.chatKey === ref.chatKey && d.pos === ref.pos
+                && d.sid === ref.sid && d.fp === ref.fp && d.sentAt === ref.sentAt && d.sw === ref.sw
+                && JSON.stringify(d.timeBasis) === JSON.stringify(ref.timeBasis));
+            if (repeated) {
+                db.exec('release situation_delivery');
+                return null;
+            }
+            // 读出正在写入这条收据时最后一个已提交事件。分支事件可能与它共用同一个消息锚点。
+            const eventFloor = lastEventId(db);
+            const receipt = { ...ref, eventFloor };
+            const id = addRecord(receipt);
+            q('update situation_spreads set record_id = ?, delivery_basis = ? where id = ?')
+                .run(id, JSON.stringify([...deliveries, { ...receipt, record_id: id }]), spread.id);
+            db.exec('release situation_delivery');
+            return id;
+        } catch (error) {
+            db.exec('rollback to situation_delivery');
+            db.exec('release situation_delivery');
+            throw error;
+        }
+    }
+    return { ...situationReader(db), putTick, setDelivered, setOutcomeRecord, recordDelivery };
 }
 
 // 规划只读现有推演，不建表、不补跑世界。
@@ -241,9 +298,65 @@ export function situationReader(db) {
     }
     const movesOf = tickIds => inTicks('situation_moves', tickIds).map(m => ({ ...m, why: JSON.parse(m.why ?? '[]') }));
     const reviewsOf = tickIds => inTicks('situation_move_reviews', tickIds);
-    const spreadsOf = tickIds => inTicks('situation_spreads', tickIds);
+    const spreadsOf = tickIds => inTicks('situation_spreads', tickIds).map(({ refusal_aftermath, delivery_basis, target_avatar, ...row }) => ({
+        ...row,
+        ...(refusal_aftermath != null ? { refusal_aftermath: parseBasis(refusal_aftermath) } : {}),
+        ...(delivery_basis != null ? { delivery_basis: parseBasis(delivery_basis) } : {}),
+        ...(target_avatar != null ? { target_avatar } : {}),
+    }));
     const outcomesOf = tickIds => inTicks('situation_outcomes', tickIds);
     return { ticksFor, movesOf, reviewsOf, spreadsOf, outcomesOf };
+}
+
+function parseBasis(value) {
+    try { return JSON.parse(value) ?? false; } catch { return false; }
+}
+
+export function situationRecipients(store, chatKey, { through = Infinity, messages = null } = {}) {
+    const chat = store.requireChat(chatKey);
+    const members = parseBasis(chat.members) || [];
+    const roster = store.getCast?.(setupKeyOfChat(store, chat)) ?? [];
+    const choices = parseBasis((store.getRawMeta ?? store.getMeta)?.(`card_choices:${chatKey}`)) || {};
+    const principal = (messages ?? store.currentMessages(chatKey)).findLast(m => m.pos <= through && !m.hidden && m.is_user)?.name;
+    return name => situationRecipientOf(name, { roster, members, principal, choices });
+}
+
+function echoReadersMatch(row, recipient) {
+    const knowledge = row.knowledge;
+    if (!Array.isArray(knowledge) || !knowledge.length) return true;
+    // 每个真实来源按知情列的次序存一组凭据。原演员仍有这段经历，不等于当前同名卡继承了知情。
+    const readers = knowledge.map(k => k?.谁 === '世界' ? undefined : recipient(k?.谁));
+    return row.refusal_aftermath.length % readers.length === 0
+        && readers.every(reader => reader === undefined || typeof reader === 'string')
+        && row.refusal_aftermath.every((basis, i) => basis?.reader === readers[i % readers.length]);
+}
+
+export function situationAftermathCheck(store, records, chatKey, through) {
+    let aftermath, history, index, recipients, messages;
+    const sees = (origin, pos, fp, sid) => (history ??= store.historyOf(chatKey)).sees(origin, pos, fp, sid);
+    const recipient = name => {
+        messages ??= store.currentMessages(chatKey);
+        recipients ??= situationRecipients(store, chatKey, { through, messages });
+        return recipients(name);
+    };
+    const checkRecipient = row => Object.hasOwn(row, 'target_avatar')
+        ? (recipient(row.target) ?? '') === row.target_avatar : echoReadersMatch(row, recipient);
+    const receiptMatches = (ref, options) => {
+        history ??= store.historyOf(chatKey);
+        messages ??= store.currentMessages(chatKey);
+        index ??= situationReceiptIndex({ limits: history.limits, messages, bounds: situationReceiptBounds(store.db, history.limits) });
+        return !!situationReceiptMessage(index, ref, through, options);
+    };
+    return (row, tick = null, receipt = null) => {
+        if (!Object.hasOwn(row, 'refusal_aftermath')) return true;
+        const ref = tick && situationTickReference(tick);
+        return Array.isArray(row.refusal_aftermath) && !!row.refusal_aftermath.length && checkRecipient(row)
+            && (!tick || sees(tick.chat_key, tick.anchor_pos, tick.anchor_fp, ref.sid))
+            && (!receipt?.chatKey || sees(receipt.chatKey, receipt.pos, receipt.fp, receipt.sid))
+            && (!ref || ref.eventFloor === undefined && !Object.hasOwn(row, 'target_avatar') || receiptMatches(ref, { exact: false }))
+            && (!receipt?.chatKey || receiptMatches(receipt))
+            && row.refusal_aftermath.every(basis => (aftermath ??= readRefusalAftermath(store, records, chatKey, { through })).live(basis));
+    };
 }
 
 // 一条动向还作不作数（章程第 11 条：推出来的每一样都有过期；读时判，不改库）。收法三种：
@@ -274,30 +387,52 @@ export function moveLive(move, { records = [], messages = [], arrivals = [], anc
     return true;
 }
 
+export function situationTickTimeLive(tick, { messages, proofLive = null, dayOf = null }) {
+    if (tick.time_basis) {
+        const proof = parseBasis(tick.time_basis);
+        // 时间凭据挂在原稿及该版的发送时间上，带跳时的推演仍按原来的日序核实。
+        if (!proof?.sentAt || messageIn(messages, proof)?.sent_at !== proof.sentAt || proofLive && !proofLive(proof)) return false;
+    }
+    return !tick.anchor_fp || !dayOf || !Number.isFinite(tick.day)
+        || dayOf(tick.anchor_pos + 0.5) - (Number(tick.lag) || 0) === tick.day;
+}
+
 // 这个窗口此刻的局势：看得见的推演里的动向、托付的结果、传开；传开分"已传到"（补的那条记录还在这个窗口里）和"还在路上"。
 // dayOf：按现在的天数重算——推演记的是当时算出来的第几天；天数算法改正过以后（D-171，试玩 10/6），"第 3 天到"整个挪到了还没到的日子。
 // 传开、动向的日子改按"推演那条消息现在是第几天＋当时说的隔几天"算。
 // live：给了就按 moveLive 筛动向（{ records, messages, arrivals, anchors, principal, ... }）；没给只去掉回头看答了"停了"的。
-export function situationNow(sit, { storyId, messages, visibleIds, dayOf = null, live = null, proofLive = null }) {
+export function situationNow(sit, { storyId, messages, visibleIds, dayOf = null, live = null, proofLive = null, aftermathLive = null }) {
     const fps = new Set(messages.map(m => m.fp));
-    const ticks = sit.ticksFor(storyId, fps).filter(t => {
-        if (!t.time_basis) return true;
-        let proof;
-        try { proof = JSON.parse(t.time_basis); } catch { return false; }
-        return !!proof.sentAt && messageIn(messages, proof)?.sent_at === proof.sentAt   // 时间凭据挂版：那一版原字＋那一版的 send_date
-            && (!proofLive || proofLive(proof));
-    }).filter(t => !t.anchor_fp || !dayOf || !Number.isFinite(t.day) || dayOf(t.anchor_pos + 0.5) - (Number(t.lag) || 0) === t.day);
+    const ticks = sit.ticksFor(storyId, fps).filter(t => situationTickTimeLive(t, { messages, proofLive, dayOf }));
     const ids = ticks.map(t => t.id);
     const tickOf = new Map(ticks.map(t => [t.id, t]));
     const base = x => { const t = tickOf.get(x.tick_id); return dayOf && t && Number.isFinite(t.day) ? dayOf(t.anchor_pos + 0.5) - (Number(t.lag) || 0) - t.day : 0; };
-    const spreads = sit.spreadsOf(ids).map(s => ({ ...s, due: s.due + base(s), day: s.day + base(s) }));
+    const spreads = sit.spreadsOf(ids).filter(s => !Object.hasOwn(s, 'refusal_aftermath') || aftermathLive?.(s, tickOf.get(s.tick_id)))
+        .map(s => ({ ...s, due: s.due + base(s), day: s.day + base(s) }));
+    const delivered = [], pending = [];
+    const deliveryLive = ref => {
+        const m = messageIn(messages, ref);
+        return !!m && (m.sent_at ?? null) === ref.sentAt && (m.sw ?? null) === ref.sw
+            && (!ref.timeBasis || !proofLive || proofLive(ref.timeBasis));
+    };
+    for (const s of spreads) {
+        if (!Object.hasOwn(s, 'refusal_aftermath')) {
+            (visibleIds.has(s.record_id) ? delivered : pending).push(s);
+            continue;
+        }
+        const receipts = (Array.isArray(s.delivery_basis) ? s.delivery_basis : [])
+            .filter(ref => ref && aftermathLive(s, null, ref) && deliveryLive(ref));
+        const shown = receipts.find(ref => visibleIds.has(ref.record_id));
+        if (shown) delivered.push({ ...s, record_id: shown.record_id });
+        else if (!receipts.length) pending.push(s);
+    }
     return {
         ticks,
         lastTick: ticks.at(-1) ?? null,
         moves: movesWithReviews(sit, ids, tickOf, base).filter(m => !m.stopped && (!live || moveLive(m, { messages, ...live }))),
         outcomes: sit.outcomesOf(ids).map(o => ({ ...o, day: o.day + base(o) })),
-        delivered: spreads.filter(s => s.record_id != null && visibleIds.has(s.record_id)),
-        pending: spreads.filter(s => !(s.record_id != null && visibleIds.has(s.record_id))),
+        delivered,
+        pending,
     };
 }
 
@@ -320,14 +455,29 @@ function movesWithReviews(sit, ids, tickOf, base) {
 
 // 到日子的传开：替他记一条"听说"（只他知道），挂在眼下最后一条消息上。addRecord 由调用方给（records.addDerived）。
 // 传到主角的是"这边收到的消息"：记成一条"消息"（只主角知道），这一格里给在场的人一行，由他挑时候拿出来。
-export function deliverDue(sit, now, { today, anchor, timeBasis = null, storyId, addRecord, principal = null, withBasis = false }) {
+export function deliverDue(sit, now, { today, anchor, timeBasis = null, storyId, chatKey = null, addRecord, principal = null, withBasis = false, aftermathLive = null }) {
     const out = [];
     for (const s of now.pending.filter(x => x.due <= today)) {
-        const notice = !!principal && s.target === principal;
-        const tick = withBasis ? now.ticks?.find(t => t.id === s.tick_id) : null;
-        const id = addRecord({ storyId, fp: anchor.fp, ...(notice ? { matter: { kind: '消息', title: s.channel ?? '' } } : {}), type: notice ? '消息' : '听说', text: notice ? `${s.target}这边收到：${s.heard}（${s.channel}）` : `${s.target}听说：${s.heard}（${s.channel}）`, holder: s.target, holderName: s.target, audience: [s.target], about: s.target, quotes: [], keys: [], ...(tick ? { known: [{ basis: { pos: tick.anchor_pos, fp: tick.anchor_fp, day: tick.day + (Number(tick.lag) || 0), exact: true, timeBasis: tick.time_basis ? JSON.parse(tick.time_basis) : {} } }, { basis: { pos: anchor.pos, fp: anchor.fp, day: today, exact: true, timeBasis: timeBasis ?? {} } }] } : {}) });
-        sit.setDelivered(s.id, id);
-        out.push({ ...s, record_id: id, notice });
+        const bound = Object.hasOwn(s, 'refusal_aftermath');
+        const notice = s.target_avatar ? playerReceipt(s) : !!principal && s.target === principal;
+        const tick = bound || withBasis ? now.ticks?.find(t => t.id === s.tick_id) : null;
+        const receipt = bound ? { spreadId: s.id, chatKey, pos: anchor.pos, fp: anchor.fp, sid: anchor.sid ?? null,
+            sw: anchor.sw ?? null, sentAt: anchor.sent_at ?? null, timeBasis, target: s.target,
+            targetAvatar: s.target_avatar || null, tick: tick ? situationTickReference(tick) : null } : null;
+        if (bound && (!tick || !aftermathLive?.(s, tick, receipt) || !sit.recordDelivery)) continue;
+        const write = proof => addRecord({ storyId, fp: anchor.fp,
+            ...(proof ? { refusal_aftermath: s.refusal_aftermath, situation_delivery: proof } : {}),
+            ...(notice ? { matter: { kind: '消息', title: s.channel ?? '' } } : {}),
+            type: notice ? '消息' : '听说',
+            text: notice ? `${s.target}这边收到：${s.heard}（${s.channel}）` : `${s.target}听说：${s.heard}（${s.channel}）`,
+            holder: s.target_avatar || s.target, holderName: s.target, audience: [s.target], about: s.target, quotes: [], keys: [],
+            ...(tick ? { known: [
+                { basis: { pos: tick.anchor_pos, fp: tick.anchor_fp, day: tick.day + (Number(tick.lag) || 0), exact: true, timeBasis: tick.time_basis ? JSON.parse(tick.time_basis) : {} } },
+                { basis: { pos: anchor.pos, fp: anchor.fp, day: today, exact: true, timeBasis: timeBasis ?? {} } },
+            ] } : {}) });
+        const id = bound ? sit.recordDelivery(s, receipt, write) : write();
+        if (!bound) sit.setDelivered(s.id, id);
+        if (id != null) out.push({ ...s, record_id: id, notice });
     }
     return out;
 }
@@ -357,15 +507,16 @@ export function situationBrief(now, { today = null, relDay = null, max = 12, tim
 }
 
 // 角色那一格：主角这边刚收到的消息（这一格补上的）；他最近一两天听说的（至多两条）；外面看得到的动静（前一天、今天的，至多两条，可用可不用）。
-export function situationSlotLines(now, { name, today, records, dayOf, notices = [], principal = null, lastPos = null, camera = false }) {
+export function situationSlotLines(now, { name, speaker = null, today, records, dayOf, notices = [], principal = null, lastPos = null, camera = false }) {
     const lines = [];
     const byId = new Map(records.map(r => [r.id, r]));
     // 主角这边今天收到的消息：这一格刚补上的，加上今天早些时候补上、还在这个窗口里的。只给镜头（旁白让消息传进来）——
     // 在场的有卡的人看不见她终端上的字，给了他，他就当自己知道了（试玩 10/14：她还没看的推送，同屋的两个人先说出了内容）
-    const today_ = !camera ? [] : now.delivered.filter(s => principal && s.target === principal && byId.has(s.record_id) && dayOf(byId.get(s.record_id).pos) >= today);
+    const today_ = !camera ? [] : now.delivered.filter(s => principal && (s.target_avatar ? playerReceipt(s) : s.target === principal) && byId.has(s.record_id) && dayOf(byId.get(s.record_id).pos) >= today);
     const news = camera ? [...new Map([...today_, ...notices].map(s => [s.id, s])).values()] : [];
     if (news.length) lines.push(`${principal ?? '主角'}这边刚收到的消息（可以让消息传进来、有人来报信；不必这一轮就拿出来，拿出来时照这个样子，不一定是实情；已经演过的就不用再提）：`, ...news.map(s => `· ${tidy(s.heard)}（${s.channel}）`));
-    const heard = now.delivered.filter(s => s.target !== principal && samePerson(s.target, name) && byId.has(s.record_id) && today - dayOf(byId.get(s.record_id).pos) <= 1).slice(-2);
+    const heard = now.delivered.filter(s => (s.target_avatar ? s.target_avatar === speaker : s.target !== principal && samePerson(s.target, name))
+        && byId.has(s.record_id) && today - dayOf(byId.get(s.record_id).pos) <= 1).slice(-2);
     if (heard.length) lines.push(`${name}最近听说的（传到${personWord(name)}耳朵里的样子，不一定是实情；提不提、信不信由${name}）：`, ...heard.map(s => `· ${tidy(s.heard)}（${s.channel}）`));
     // 外面的动静：前一天、今天的，而且挂的那条离现在不到 MOVE_WINDOW 条（剧情日走得慢时，同一条不要挂几百条消息）
     return lines;
@@ -379,22 +530,78 @@ export function saveEchoes(store, records, chatKey, echoes, { anchor, day, timeB
     try { old = JSON.parse(store.getMeta(key) ?? '[]'); } catch { store.logEvent?.(chatKey, 'echo_invalid_log', {}); return; }
     if (!Array.isArray(old)) return;
     const visible = records.visible(chatKey);
+    const tickProof = tickId != null && echoes.some(e => e.refusal_aftermath?.length)
+        ? parseBasis(store.db.prepare('select time_basis from situation_ticks where id = ? and chat_key = ?').get(tickId, chatKey)?.time_basis) : null;
     const fresh = echoes.flatMap((e, i) => {
         const sources = e.sourceIds.map(id => visible.find(r => r.id === id));
-        return sources.every(Boolean) ? [{ ...e, id: `${tickId ?? anchor.fp}:${i}`, anchor, timeBasis, due: day + e.afterDays,
-            sources: sources.map(r => ({ id: r.id, text: r.raw_text ?? r.text, fp: r.fp, pos: r.pos })) }] : [];
+        if (!sources.every(Boolean)) return [];
+        const value = { ...e, id: `${tickId ?? anchor.fp}:${i}`, anchor, timeBasis, due: day + e.afterDays,
+            sources: sources.map(r => ({ id: r.id, text: r.raw_text ?? r.text, fp: r.fp, pos: r.pos })) };
+        if (tickId != null) {
+            if (e.refusal_aftermath?.length && Number.isSafeInteger(tickProof?.eventFloor)) value.eventFloor = tickProof.eventFloor;
+            value.origin = chatKey;
+            value.version = createHash('sha256').update(JSON.stringify(value)).digest('hex');
+        }
+        return [value];
     });
     store.setMeta(key, JSON.stringify([...old, ...fresh.filter(e => !old.some(x => x.id === e.id))]));
 }
-export function dueEchoes(store, records, chatKey, today) {
+export function liveEchoes(store, records, chatKey, { through = Infinity, ids = null, includeUsed = false, today = Infinity, origin = chatKey, projection = null } = {}) {
+    const history = origin === chatKey ? null : store.historyOf?.(chatKey);
+    if (origin !== chatKey && !history?.keys.includes(origin)) return [];
     let rows;
-    try { rows = JSON.parse(store.getMeta?.(`situation_echoes:${chatKey}`) ?? '[]'); } catch { return []; }
-    if (!Array.isArray(rows)) return [];
-    const messages = store.currentMessages(chatKey), visible = records.visible(chatKey);
+    try { rows = JSON.parse(store.getMeta?.(`situation_echoes:${origin}`) ?? '[]'); } catch { return []; }
+    if (!Array.isArray(rows) || !rows.length) return [];
+    const wanted = ids == null ? null : new Set(ids);
+    rows = rows.filter(e => e && e.due <= today && (!wanted || wanted.has(e.id))
+        && (!history || e.origin === origin && history.sees(origin, e.anchor?.pos, e.anchor?.fp, e.anchor?.sid)));
+    if (!rows.length) return [];
+    const messages = store.currentMessages(chatKey).filter(m => m.pos <= through);
+    through = messages.at(-1)?.pos ?? -1;
     let evaluated = [];
-    try { evaluated = JSON.parse(store.getMeta?.(`plan_eval:${chatKey}`) ?? '{}').echoesDone ?? []; } catch {}
-    return rows.filter(e => e.due <= today && !!e.anchor && !!messageIn(messages, e.anchor)
-        && e.timeBasis && store.sourceLive?.(chatKey, { ...e.anchor, timeBasis: e.timeBasis })
-        && Array.isArray(e.sources) && e.sources.length && e.sources.every(s => visible.some(r => r.id === s.id && sameText(r.fp, s.fp) && (r.raw_text ?? r.text) === s.text))
-        && !evaluated.some(x => x.key === JSON.stringify(e) && !!x.at && !!messageIn(messages, x.at)));
+    if (!includeUsed) {
+        try { evaluated = JSON.parse(store.getMeta?.(`plan_eval:${chatKey}`) ?? '{}').echoesDone ?? []; } catch {}
+    }
+    const echoVersion = e => JSON.stringify([e.origin, e.id, e.version]);
+    const boundEchoes = rows.some(e => e.version && e.refusal_aftermath?.length);
+    const consumed = new Set(!includeUsed && boundEchoes
+        ? (store.planEchoConsumptions?.(chatKey, { through, messages }) ?? []).map(({ echo }) => echoVersion(echo)) : []);
+    let consumedHistory, recipients, receiptIndex;
+    const recipient = name => (recipients ??= situationRecipients(store, chatKey, { through, messages }))(name);
+    const inWriteWindow = e => {
+        if (e.eventFloor === undefined) return true;
+        if (!receiptIndex) {
+            const { limits } = history ?? (consumedHistory ??= store.historyOf(chatKey));
+            receiptIndex = situationReceiptIndex({ limits, messages, bounds: situationReceiptBounds(store.db, limits) });
+        }
+        const ref = { ...e.anchor, chatKey: e.origin, sentAt: e.timeBasis?.sentAt, eventFloor: e.eventFloor };
+        return !!situationReceiptMessage(receiptIndex, ref, through, { exact: false });
+    };
+    const usedLocally = (x, e) => {
+        if (!x?.at) return false;
+        if (!x.echo) return x.key === JSON.stringify(e) && !!messageIn(messages, x.at);
+        if (x.echo.id !== e.id || x.echo.version !== e.version || x.echo.origin !== e.origin) return false;
+        if (!x.at.sid) return !!messageIn(messages, x.at);
+        const at = (consumedHistory ??= store.historyOf?.(chatKey))?.where({ origin: chatKey, ...x.at, anchor: 'floor' });
+        return Number.isInteger(at) && at <= through && messages.some(m => m.pos === at && !m.hidden);
+    };
+    projection ??= rows.some(e => e.version) ? readRefusalAftermath(store, records, chatKey, { through }) : null;
+    const visible = !projection || rows.some(e => !e.version)
+        ? new Map(records.visible(chatKey, { through }).map(r => [r.id, r])) : null;
+    return rows.filter(e => {
+        const sources = e.version && projection ? projection.sourceRecords : visible;
+        return !!e.anchor && !!messageIn(messages, e.anchor)
+            && e.timeBasis && store.sourceLive?.(chatKey, { ...e.anchor, timeBasis: e.timeBasis })
+            && Array.isArray(e.sources) && e.sources.length && e.sources.every(s => {
+                const r = sources?.get(s.id);
+                return r && sameText(r.fp, s.fp) && (r.raw_text ?? r.text) === s.text;
+            })
+            && (!Object.hasOwn(e, 'refusal_aftermath') || Array.isArray(e.refusal_aftermath) && !!e.refusal_aftermath.length
+                && inWriteWindow(e) && echoReadersMatch(e, recipient) && e.refusal_aftermath.every(basis => projection?.live(basis)))
+            && !(e.version && e.refusal_aftermath?.length ? consumed.has(echoVersion(e)) : evaluated.some(x => usedLocally(x, e)));
+    });
+}
+
+export function dueEchoes(store, records, chatKey, today) {
+    return liveEchoes(store, records, chatKey, { today });
 }

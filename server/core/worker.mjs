@@ -1,6 +1,6 @@
 // 记账调度：打开了"后台记账"的窗口，有定稿但没记过的消息就一小窗一小窗地抽；
 // 一次只跑一个；当天估算花费到上限就交给窗口（外援，不花 API 的钱；设了 fallback: off 才停）。回填老窗口走同一条路，只是待记的多。
-import { planWindows, estimateCost, runWindow, prepareWindow, applyReply, knownItems, replyWindow } from './extract.mjs';
+import { planWindows, estimateCost, runWindow, prepareWindow, applyReply, knownItems, replyWindow, rawAfterExtractFailure } from './extract.mjs';
 import { isTransient } from './handoff.mjs';
 import { extractorReady } from './config.mjs';
 import { createModelClient } from './model.mjs';
@@ -9,6 +9,9 @@ import { remoteWayAt } from './arrival.mjs';
 import { presenceOpts } from './landing.mjs';
 import { boardLoader } from './board.mjs';
 import { shownMenuProofLive } from './menu-evidence.mjs';
+import { prepareRequests, commitRequests, claimRequestRound } from './request-evidence.mjs';
+import { requestSourceContext } from './request-source.mjs';
+import { playModeOf } from './slot.mjs';
 import { setupKeyFor, setupKeyOfChat } from './setup-key.mjs';
 import { inUse } from '../extension/sync.mjs';
 import { sameText } from '../extension/source-valid.mjs';
@@ -143,12 +146,12 @@ export function createWorker({ store, records, getConfig, clientFactory = create
     const waiting = chatKey => !!handoffs && store.pendingHandoffs().some(h => h.kind === 'extract' && h.chat_key === chatKey);
 
     function handOff({ chat, messages, window, context, names, why, budget = false, transient = false }) {
-        const prepared = prepareWindow({ records, config: getConfig(), chat, window, context, names, pocket: candidatesOf(chat.key), known: knownOf(chat, names.user), remoteOf: remoteOf(chat, messages), facePresentOf: facePresentOf(chat), presence: presenceFor(chat, messages) });
+        const prepared = prepareWindow({ store, records, config: getConfig(), chat, window, context, names, pocket: candidatesOf(chat.key), known: knownOf(chat, names.user), remoteOf: remoteOf(chat, messages), facePresentOf: facePresentOf(chat), presence: presenceFor(chat, messages) });
         return handoffs.request({
             kind: 'extract', key: `${chat.key}:${window[0].fp}:${window.length}`, chatKey: chat.key, why,
             system: prepared.system, user: prepared.user,
             checks: '原文片段逐字核对、持有人和在场的人由程序定、每条消息最多记几条；不合格的条目会被拦下留痕',
-            meta: { chatKey: chat.key, fps: window.map(m => m.fp), positions: window.map(m => m.pos), ...(budget ? { budget: true } : {}), ...(transient ? { transient: true } : {}) },
+            meta: { chatKey: chat.key, fps: window.map(m => m.fp), positions: window.map(m => m.pos), ...(prepared.refusalSnapshot ? { refusalSnapshot: prepared.refusalSnapshot } : {}), ...(budget ? { budget: true } : {}), ...(transient ? { transient: true } : {}) },
         });
     }
     // 今天的花费到没到上限；到了而且能交给窗口（没设 fallback: off）：记账交给窗口接着记（试玩 10/12：到了上限就停，落了八十多条）
@@ -169,23 +172,40 @@ export function createWorker({ store, records, getConfig, clientFactory = create
             const start = messages.findIndex(m => m.pos === window[0].pos);
             const context = messages.slice(Math.max(0, start - 2), start);
             const config = getConfig();
-            const prepared = prepareWindow({ records, config, chat, window, context, names: { user: userName(messages) }, pocket: candidatesOf(meta.chatKey), known: knownOf(chat, userName(messages)), remoteOf: remoteOf(chat, messages), facePresentOf: facePresentOf(chat), presence: presenceFor(chat, messages) });
+            const prepared = prepareWindow({ store, records, config, chat, window, refusalSnapshot: meta.refusalSnapshot ?? null, context, names: { user: userName(messages) }, pocket: candidatesOf(meta.chatKey), known: knownOf(chat, userName(messages)), remoteOf: remoteOf(chat, messages), facePresentOf: facePresentOf(chat), presence: presenceFor(chat, messages) });
             const jobId = records.startJob({ storyId: chat.story_id, chatKey: chat.key, positions: meta.positions, model: 'window', provider: 'window' });
             try {
-                const r = applyReply({ records, config, chat, window, prepared, jobId, raw: text });
+                const r = applyReply({ store, records, config, chat, window, prepared, jobId, raw: text });
                 markShown(meta.chatKey, r.shown, r.voided, r.unshown);
                 noteFaces(chat);
                 void afterCommit(meta.chatKey);
                 kick();
                 return { accepted: r.accepted, rejected: r.rejected };
             } catch (error) {
-                records.failJob(jobId, error.message, text, { retryable: error.invalidReply === true });
+                records.failJob(jobId, error.message, rawAfterExtractFailure(text), { retryable: error.invalidReply === true });
                 throw Object.assign(error, { status: 400 });
             }
         },
         // 再走一次 API：收掉这份包，这个窗口的记账接着跑（又没响应会再开一份包）。因为花费到了上限才交出来的，上限还没过就留着包。
         retry: meta => { if (meta?.budget && overBudget()) throw new Error('今天的花费还在上限'); kick(); return 'started'; },
     });
+
+    function requestBatchFor(chat, messages, window, firstAttempt) {
+        const player = window.at(-1), tip = messages.at(-1);
+        if (firstAttempt && player.is_user && !player.hidden && !tip.is_user && !tip.hidden && tip.pos === player.pos + 1) {
+            const context = requestSourceContext(store, chat.key, tip.pos);
+            const round = context.fromMessage(player);
+            if (round && context.locate(round) === context.player(Infinity)) {
+                const batch = prepareRequests(store, records, chat.key, [...window, tip]);
+                const candidates = batch?.candidates.filter(c => c.floors.includes(tip.pos))
+                    .map(c => ({ ...c, floors: [tip.pos] }));
+                // 有编号时与同轮「看一眼」占同一份额度。无号的采用稿仍只能由普通记账核验。
+                if (candidates?.length && (!round.sid || claimRequestRound(store, chat.key, { ...batch, round, candidates })))
+                    return { ...batch, verificationOnlyPos: tip.pos };
+            }
+        }
+        return prepareRequests(store, records, chat.key, window);
+    }
 
     // 跑某个窗口的若干小窗（最多 maxWindows 个）。
     async function run({ chatKey, maxWindows = 1, client = null }) {
@@ -237,8 +257,24 @@ export function createWorker({ store, records, getConfig, clientFactory = create
                             return { chat: liveChat, remoteOf: remoteOf(liveChat, current), facePresentOf: facePresentOf(liveChat), presence: presenceFor(liveChat, current) };
                         } };
                     };
-                    const r = await runWindow({ records, client, config, chat, window, currentView, context, names, pocket: candidatesOf(chatKey), known: knownOf(chat, names.user), remoteOf: remoteOf(chat, messages), facePresentOf: facePresentOf(chat), presence: presenceFor(chat, messages) });
+                    // 外援使用原提示，不从回包时的规划重建待核批次。
+                    let requestBatch = null, requestAnswers = null;
+                    try {
+                        if (chat.enabled && playModeOf(store, chatKey, config) === 'full') {
+                            const firstAttempt = !!originalWindow && !records.failures(chatKey, window.map(m => m.pos), startedAt);
+                            requestBatch = requestBatchFor(chat, messages, window, firstAttempt);
+                        }
+                    } catch (error) { log('request check prepare failed: ' + error.message); }
+                    const r = await runWindow({ store, records, client, config, chat, window, currentView, context, names, pocket: candidatesOf(chatKey), known: knownOf(chat, names.user), remoteOf: remoteOf(chat, messages), facePresentOf: facePresentOf(chat), presence: presenceFor(chat, messages), requestBatch,
+                        onRequestResult: (answers, stats) => {
+                            requestAnswers = answers;
+                            try { store.logEvent?.(chatKey, 'request_check', stats); } catch (error) { log('request check tally failed: ' + error.message); }
+                        } });
                     markShown(chatKey, r.shown, r.voided, r.unshown);
+                    if (requestAnswers?.length) try {
+                        const liveChat = store.requireChat(chatKey);
+                        if (liveChat.enabled && playModeOf(store, chatKey, getConfig()) === 'full') commitRequests(store, records, chatKey, requestBatch, requestAnswers);
+                    } catch (error) { log('request check commit failed: ' + error.message); }
                     noteFaces(chat);
                     await afterCommit(chatKey);
                     results.push(r);

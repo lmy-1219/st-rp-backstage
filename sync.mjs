@@ -141,6 +141,27 @@ export function sequenceWindow(chat) {
     return { end, pending };
 }
 
+// 显式选择只在原生发送事件当下给新追加的玩家楼赋号，旧楼补号仍走原来的备份核对。
+export function captureRequestChoiceReply(chat, before, pos, newId) {
+    if (pos !== before.length || chat.length !== pos + 1 || !before.every((row, i) => row === chat[i])) return null;
+    const row = chat[pos];
+    if (!row?.is_user || row.is_system || row.hidden || before.includes(row)
+        || row.rpeSourceId != null || row.extra?.rpeSourceId != null) return null;
+    const sid = newId();
+    if (typeof sid !== 'string' || !sid.trim() || chat.some(m => m?.extra?.rpeSourceId === sid || m?.rpeSourceId === sid)) return null;
+    row.extra = { ...row.extra, rpeSourceId: sid };
+    return { row, pos, sid, fp: fingerprintMessage(row, speakerOf(row)) };
+}
+
+export function requestChoiceRowMatches(chat, { pos, sid, fp, row }) {
+    const message = chat?.[pos];
+    return !!(typeof sid === 'string' && sid.trim() && message?.is_user && !message.is_system && !message.hidden && (!row || row === message)
+        && sameFloor({ sid }, { sid: message.extra?.rpeSourceId }) === true
+        && (message.rpeSourceId == null || sameFloor({ sid }, { sid: message.rpeSourceId }) === true)
+        && chat.filter(m => m?.extra?.rpeSourceId === sid || m?.rpeSourceId === sid).length === 1
+        && (fp == null || sameText(fingerprintMessage(message, speakerOf(message)), fp)));
+}
+
 export function sequenceRevision(message, speaker, f, generating, tail) {
     let w = Number.isInteger(message.swipe_id) ? message.swipe_id : 0;
     let swipes, pending = false;

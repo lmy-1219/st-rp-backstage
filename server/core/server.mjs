@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { requestTrace, withTrace, traceView, measure } from './request-timing.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { playModeOf, playStop, planPersonaOf, awaitingPlanPersona, confirmPlanPersona, buildSlot, prefetchDraft, composeSlot, closenessTable, storyContext, requestPlanNow, relationsNow, noteAbsence, firstToSpeak, absenceModeOf, timelineFor, timeStateFor, menuDays, scaleFor, renderEntry, clockFor, cameraCardPrompt, uptoAnchor, advance, intimatePlanOptions, stopIntimate, intimateStopped } from './slot.mjs';
+import { playModeOf, playStop, planPersonaOf, awaitingPlanPersona, confirmPlanPersona, buildSlot, prefetchDraft, composeSlot, closenessTable, storyContext, planBrief, requestPlanNow, relationsNow, noteAbsence, firstToSpeak, absenceModeOf, timelineFor, timeStateFor, menuDays, scaleFor, renderEntry, clockFor, cameraCardPrompt, uptoAnchor, advance, intimatePlanOptions, stopIntimate, intimateStopped } from './slot.mjs';
 import { labelsOf, sinceWord, dateIn, dayNumber, timelineLabel } from './timeline.mjs';
 import { validMark, validSwipeEvidence, planFailure } from './store.mjs';
 import { visibilityTag, activeRoster, inUse } from '../extension/sync.mjs';
@@ -45,6 +45,9 @@ import { planSystem, withIntimate, intimatePair } from './planner.mjs';
 import { withTaste, tasteFor } from './taste.mjs';
 import { intimateSetup, paceFor, withdrawIntimateForTier, intimateProgressFor, supplyAtNow, pulsePanel } from './slot.mjs';
 import { paceCap } from './tempo.mjs';
+import { readRequestEvidence } from './request-evidence.mjs';
+import { recordRequestChoice, requestChoicesFor, requestChoiceSourcesBeforeSync, retireMissingRequestChoices } from './request-choice.mjs';
+import { numberedRequestSourcesBeforeSync, trackRequestSources } from './request-source.mjs';
 import { renderPronouns, playerContext } from './pronoun.mjs';
 import { setupKeyFor, setupKeyOfChat, metaSetupKey, progressKeyOfChat } from './setup-key.mjs';
 
@@ -266,6 +269,10 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             const chatKey = str(b.chatKey, 'chatKey'), seq = measure('sync.decode', () => readSeq(b.seq));
             // 同步前：给眼下的最后一条记一份快照（它当最后一条时最后的样子）；删回到它时拿来对账（rewind.mjs）
             if (records) try { measure('snapshot', () => { if (store.currentMessages(chatKey).length) snapshotRewind(store, records, chatKey); }); } catch {}
+            const priorRequestSources = numberedRequestSourcesBeforeSync(store, chatKey, seq);
+            let removedChoices = [];
+            try { removedChoices = requestChoiceSourcesBeforeSync(store, chatKey, seq); }
+            catch (error) { log('request_choice_sync_failed', { chatKey, message: error.message }); }
             const result = measure('store.sync', () => store.sync({
                 chatKey, seq, force: !!b.force,
                 members: Array.isArray(b.members) ? b.members : null,
@@ -279,6 +286,10 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
                     store.logEvent(chatKey, 'status_part_rollover', { pos: row.pos, ...row.statusRollover });
                 }
             } catch (error) { log('status_part_check_failed', { chatKey, message: error.message }); }
+            if (result.committed) try { trackRequestSources(store, chatKey, seq, priorRequestSources); }
+            catch (error) { log('request_source_sync_failed', { chatKey, message: error.message }); }
+            if (result.committed) try { retireMissingRequestChoices(store, chatKey, removedChoices); }
+            catch (error) { log('request_choice_sync_failed', { chatKey, message: error.message }); }
             if (result.committed) syncDoorHandoffs(store, records, chatKey, b.doorHandoffs);
             // 开局单"人物开场状态"里要记成记录的那几类（约定、欠账、名声、手头的事）落到第一条消息上；开局单没变就不动（opening.mjs）
             if (result.committed && records) try { ensureOpening(store, records, b.chatKey); } catch {}
@@ -302,6 +313,13 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
                 if (audience.length) result.callAudience = audience;
             }
             return result;
+        },
+        'POST /v1/request-choices': b => requestChoicesFor(store, records, str(b.chatKey, 'chatKey')),
+        'POST /v1/request-choice': b => {
+            const chatKey = str(b.chatKey, 'chatKey'), token = str(b.token, 'token', { max: 64 }), sid = str(b.sid, 'sid', { max: 128 });
+            if (!/^[0-9a-f]{64}$/.test(token) || !sid.trim() || !isFp(b.fp) || !Number.isSafeInteger(b.pos) || b.pos < 0
+                || !Number.isSafeInteger(b.revision) || b.revision < 0 || !['accept', 'reject'].includes(b.choice)) bad('request choice invalid');
+            return recordRequestChoice(store, records, { chatKey, token, sid, pos: b.pos, fp: b.fp, choice: b.choice, revision: b.revision });
         },
         'POST /v1/extract-plan': b => needWorker().plan({ chatKey: str(b.chatKey, 'chatKey') }),
         'POST /v1/extract-enable': b => needWorker().setEnabled({ chatKey: str(b.chatKey, 'chatKey'), enabled: !!b.enabled, backfill: b.backfill === true, fromNow: b.fromNow === true }),
@@ -400,8 +418,11 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             const chatKey = str(b.chatKey, 'chatKey');
             store.requireChat(chatKey);
             const messages = store.currentMessages(chatKey);
-            const result = pendingFor(store, records, chatKey, { timeline: timelineFor(store, records, chatKey, messages) });
-            return { items: result.items.map(({ id, kind, text, owner, who, with: with_, status, statusAt, why, since, place, entry }) => ({ id, kind, text, owner, who, with: with_, status, statusAt, why, since, place, entry })) };
+            const { items } = pendingFor(store, records, chatKey, { timeline: timelineFor(store, records, chatKey, messages), management: true });
+            return { items: items.map(({ id, kind, text, owner, who, with: with_, status, statusAt, why, since, place, entry, eventResult }) => ({
+                id, kind, text, owner, who, with: with_, status, statusAt, why, since, place, entry,
+                ...(eventResult ? { eventResult } : {}),
+            })) };
         },
         'POST /v1/glance': b => {
             if (!records) bad('records unavailable');
@@ -949,6 +970,8 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
                 counts: { waiting: count('waiting'), pocket: count('pocket'), used: count('used'), sunk: count('sunk') + count('sunk_told'), void: count('void'), expired: count('expired') },
                 ...(b.reveal ? (ready => ({ goal: ready?.goal ?? null, node: ready?.node ? JSON.parse(ready.node) : null, menu: menu.map(m => ({ ...m, planNumber: store.planNumber(m.plan_id, chatKey), currentPlan: m.plan_id === ready?.id })) }))(store.lastReadyPlan(chatKey)) : {}),
                 ...(b.reveal ? { supply: supplyAtNow(store, records, chatKey, menu) } : {}),
+                ...(b.reveal ? { requestEvidence: readRequestEvidence(store, records, chatKey,
+                    { through: Number.isSafeInteger(b.through) ? b.through : Infinity }) } : {}),
                 ...(b.pulse === true && records ? { pulse: pulsePanel(store, records, chatKey) } : {}),
             };
         },
@@ -958,22 +981,41 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             const attempt = store.beginPlanAttempt(plan.id, { entry: 'handoff', model: 'window', briefChars: plan.brief?.length ?? 0 });
             if (!attempt) throw Object.assign(new Error(store.activePlanAttempt(plan.chat_key, plan.id) ? '正在重新规划' : 'plan_late：迟到作废'), { status: 409 });
             try {
+            const { brief, responseBasis, version } = store.planDirectInput(plan.id);
+            if (!responseBasis) store.requireLegacyPlanResponse(plan, records, through => {
+                let basis;
+                const planner = settings().planner;
+                planBrief(store, records, plan.chat_key, { through, reason: plan.reason,
+                    rerollOf: Number(store.getMeta(`replan_of:${plan.id}`)) || null,
+                    budget: planner?.briefChars, factionNet: planner?.factionNet?.(plan.chat_key), sit: planner?.situation,
+                    prices: planner?.prices?.(plan.chat_key), facts: planner?.facts?.(plan.chat_key),
+                    onResponseBasis: value => { basis = value; } });
+                return basis;
+            });
+            store.bindPlanAttemptInput(attempt, brief, responseBasis, null, version);
+            store.requirePlanAttemptInput(attempt, records, brief);
+            store.clearPlanRepair(plan.id);
             store.updatePlanAttempt(attempt, { stage: '解析', outputChars: typeof b.text === 'string' ? b.text.length : 0 });
             const chat = store.requireChat(plan.chat_key);
-            const parsed = parsePlan(str(b.text, 'text', { max: 100000 }), { ...intimatePlanOptions(store, plan.chat_key, planRoster(store, setupKeyOfChat(store, chat), { chatKey: plan.chat_key })), sourceIds: verifiedPlanSourceIds(store, records, plan.chat_key, plan.brief, plan.anchor_pos) });
+            const parsed = parsePlan(str(b.text, 'text', { max: 100000 }), { ...intimatePlanOptions(store, plan.chat_key, planRoster(store, setupKeyOfChat(store, chat), { chatKey: plan.chat_key })), sourceIds: verifiedPlanSourceIds(store, records, plan.chat_key, brief, responseBasis?.through ?? plan.anchor_pos) });
             if (!parsed.items.length) bad(`菜单一条都没过：${parsed.dropped.map(d => d.reason).join('；')}`);
             const anchors = withPack(plan.chat_key).world.anchors;
             const years = anchors ? (setup => planYearFlags(parsed, anchors, storyYear(setup), { setup }))(store.setupOf(setupKeyOfChat(store, chat))?.data).map(yearFlagText) : [];
             if (years.length) bad(`年份和年表对不上，改了再交：${years.join('；')}`);
             if (!store.ownsPlanAttempt(attempt)) throw Object.assign(new Error('plan_late：迟到作废'), { status: 409 });
             store.updatePlanAttempt(attempt, { stage: '落账' });
-            const menu = store.submitPlan(plan.id, { ...parsed, raw: b.text });
+            const menu = store.submitPlan(plan.id, { ...parsed, raw: b.text }, { attempt, records, brief });
             addFaces(store, setupKeyOfChat(store, chat), parsed.faces);
             handoffs?.settle('plan', String(plan.id));
             // 只提醒、不退件的（章程 H5：头一格太密）和退了的一起回给交的人
             store.finishPlanAttempt(attempt);
             return { goal: parsed.goal, items: parsed.items.length, dropped: [...parsed.dropped, ...(parsed.warnings ?? []).map(reason => ({ reason, kept: true }))], menu };
-            } catch (error) { const failure = planFailure(error); store.finishPlanAttempt(attempt, { status: failure === 'late' ? 'late' : 'failed', failure }); throw error; }
+            } catch (error) {
+                const failure = planFailure(error);
+                store.finishPlanAttempt(attempt, { status: failure === 'late' ? 'late' : 'failed', failure });
+                if (error.responseLate) settings().refreshPlanPackets?.(plan.id);
+                throw error;
+            }
         },
         // 问参谋（本机工具用；转发插件也会转过来（要先过 ST 登录））：规划者碰到原作／世界层面的问题时。备忘是候选，不是事实。
         'POST /v1/advise': async b => {

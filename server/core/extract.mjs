@@ -13,6 +13,8 @@ import { callAudienceOf, isPrivate, visOf, visibleTo } from './visibility.mjs';
 import { sourceMessage } from './source-basis.mjs';
 import { presentIn } from './landing.mjs';
 import { MENU_EVIDENCE_PROTOCOL, menuEvidenceVersion, menuSource, actualMenuRecord, quotedMenuRecord } from './menu-evidence.mjs';
+import { inspectRequestRows } from './request-reply.mjs';
+import { declaresRefusal, prepareRefusalEvidence, refusalBinder, refusalClaimIdentity, sameBatchRefusalBinder, withoutRefusalClaims } from './refusal-evidence.mjs';
 import { messageIn, sameSource } from '../extension/source-valid.mjs';
 
 import { registerPromptDefaults, promptText } from './prompt-slots.mjs';
@@ -221,15 +223,25 @@ export function repairQuotes(json) {
     return out;
 }
 
-export function parseOutput(text) {
+function decodeOutput(text) {
     const s = String(text).replace(/^\s*```(?:json)?/i, '').replace(/```\s*$/, '');
     const start = s.indexOf('['), end = s.lastIndexOf(']');
     if (start < 0 || end < start) throw new Error('no_json_array');
-    const body = s.slice(start, end + 1);
-    let value;
-    try { value = JSON.parse(body); } catch { value = JSON.parse(repairQuotes(body)); }
-    if (!Array.isArray(value)) throw new Error('not_array');
-    return value;
+    let body = s.slice(start, end + 1);
+    let items, repaired = false;
+    try { items = JSON.parse(body); } catch { body = repairQuotes(body); items = JSON.parse(body); repaired = true; }
+    if (!Array.isArray(items)) throw new Error('not_array');
+    return { items, repaired, body };
+}
+
+export function parseOutput(text) {
+    return decodeOutput(text).items;
+}
+
+export function rawAfterExtractFailure(raw) {
+    if (raw == null) return raw;
+    try { return withoutRefusalClaims(raw, parseOutput(raw)); }
+    catch { return String(raw).includes('拒绝依据') ? null : raw; }
 }
 
 // 比引文时不计较空白和引号的样式（模型常把原文的“”写成""，9/29 实测一条"别叫我'大传奇'"因此被拦）。
@@ -306,16 +318,26 @@ export function replyWindow(positions, fps, messages, originals = null) {
 const replyPosOf = m => m.replyPos ?? m.pos;
 
 // linkRows：这次给过的【还开着的】各条 {holder, guess}（证实、否定只接猜的那几条，而且猜的那个人得在场）
-export function verify(items, { window, clean, presenceOf, remoteOf = () => [], facePresentOf = () => [], openIdeaIds, perMessageCap = 4, windowCap = null, onlyTypes = null, linkIds = new Set(), linkRows = new Map(), recent = [], known = [] }) {
+export function verify(items, { window, clean, presenceOf, remoteOf = () => [], facePresentOf = () => [], openIdeaIds, perMessageCap = 4, windowCap = null, onlyTypes = null, linkIds = new Set(), linkRows = new Map(), recent = [], known = [], bindRefusal = null }) {
     const knownByN = new Map(known.map(k => [k.n, k]));
     const byPos = new Map(window.map(m => [replyPosOf(m), m]));
     const accepted = [], rejected = [];
     const perMessage = new Map(), perLong = new Map();
+    const ready = [], refusalGroups = new Map();
+    const exactAction = (record, m, body) => {
+        if (!m || !record.text || !record.quotes.length) return null;
+        const quotes = record.quotes.slice(0, 2).filter(q => q.length >= 2 && body.includes(q));
+        if (!quotes.length) return null;
+        return JSON.stringify([m.pos, m.fp, record.holder, record.type, record.text,
+            [...new Set(quotes)].sort(),
+            record.type === '了结' ? [record.ideaRef, record.selfIdea, record.outcome] : null]);
+    };
     const cap = windowCap ?? Math.min(16, 4 + window.length);
     // 字面几乎一样才算（短句里"第一件事""第二件事"这种只差一个字的，不算）。比之前去掉人名和开头的"说/称"——
     // 实测"某某说她没钱了"和"某某说她身上装着个零件"被拉丁字母的人名撑成了"几乎一样"。
     const SAME = 0.7;
     const gist = (t, names) => { let s = String(t ?? ''); for (const n of names) if (n) s = s.split(n).join(''); return s.replace(/^(说|称|答|问|提出|提议)/, '').replace(/[\s\p{P}]/gu, ''); };
+    const hasRefusal = r => r.refusalBasis || r.sameBatchRefusal;
     const twice = (r, message) => {
         if (r.type === '钱') return [...recent, ...accepted].find(old => old.type === '钱' && !old.source_unknown
             && sameSource(Number.isInteger(old.pos) ? old : old.sourceInstance, message)
@@ -323,7 +345,8 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
             && old.money.amount === r.money.amount && old.quotes?.some(quote => r.quotes.includes(quote)));
         const names = [r.holderName, r.holder, ...r.audience].filter(Boolean);
         const mine = gist(r.text, names);
-        return mine.length >= 8 && [...recent, ...accepted].find(o => o !== r && (o.holder === r.holder || o.holder_name === r.holderName) && gist(o.text, names).length >= 8 && similar(gist(o.text, names), mine) >= SAME);
+        return mine.length >= 8 && [...recent, ...accepted].find(o => o !== r && !hasRefusal(r) && !hasRefusal(o)
+            && (o.holder === r.holder || o.holder_name === r.holderName) && gist(o.text, names).length >= 8 && similar(gist(o.text, names), mine) >= SAME);
     };
     const ordered = items.map((item, i) => ({ item, i })).sort((a, b) => rank(a.item) - rank(b.item) || a.i - b.i).map(x => x.item);
     // 模型输出里的次序（applyReply 先拿掉了"露面""作废"，次序记在 __n 上）
@@ -370,6 +393,14 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
         if (m) record.audience = presenceOf(m, record);
         record._n = nOf.get(raw);
         const reject = reason => rejected.push({ record, reason });
+        const declaration = declaresRefusal(item);
+        const claimedAction = bindRefusal && declaration && m ? exactAction(record, m, clean(m.text)) : null;
+        const claim = claimedAction ? { record, bind: null } : null;
+        if (claim) {
+            const group = refusalGroups.get(claimedAction) ?? [];
+            group.push(claim);
+            refusalGroups.set(claimedAction, group);
+        }
         if (!m) { reject('消息号不在要记的消息里'); continue; }
         if (!TYPES.includes(record.type)) { reject(`型不认识：${record.type}`); continue; }
         if (item?.['待办'] != null && ![true, false, '办事', '答复'].includes(item['待办'])) { reject('待办类别不认识'); continue; }
@@ -499,6 +530,7 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
             if (record.money.from === '不明' && record.money.to === '不明') { reject('谁付谁收都不明'); continue; }
         }
         const body = clean(m.text), flat = squash(body);
+        const actionKey = bindRefusal ? exactAction(record, m, body) : null;
         const good = [], bad = [];
         // 原文里本来就有省略号时照收；只有在原文里找不到的，才可能是拿省略号把两处拼在一起。
         for (const q of record.quotes.slice(0, 2)) {
@@ -532,14 +564,36 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
             if (GUESS_WORD.test(record.text) && ['说', '心里'].includes(record.type)) record.guess = true;
             else { reject('引文是他的猜测，内容却写成了别人的事——宁愿不记'); continue; }
         }
+        if (declaration) {
+            // 普通引文可纠正错楼，但有归因的行动只认这次明确给出的楼与实际版本。
+            const binding = byPos.get(pos) === m ? bindRefusal?.(item, record, m, body) : null;
+            if (!binding) { reject('拒绝与后续行动的原稿依据未通过核验'); continue; }
+            if (binding.sameBatch) record.sameBatchRefusal = binding.sameBatch;
+            else record.refusalBasis = binding.basis;
+            if (claim) claim.bind = refusalClaimIdentity(item);
+        }
         const named = [...presenceOf(m), ...remoteWays(remoteOf(m.pos)).keys()];
         record.keys = cleanKeys(item?.['检索词'], named);
         record.wide = cleanKeys(item?.['宽'], named).filter(k => !record.keys.includes(k)).slice(0, 4);
+        ready.push({ record, m, pos, actionKey });
+    }
+    for (const { record, m, pos, actionKey } of ready) {
+        const reject = reason => rejected.push({ record, reason });
+        const claims = refusalGroups.get(actionKey);
+        if (claims) {
+            const first = claims[0];
+            const agreed = first.bind != null && claims.every(claim => claim.bind === first.bind);
+            if (!agreed || first.record !== record) {
+                if (agreed) first.record.refusalGrouped = true;
+                rejected.push({ record, reason: agreed ? '同一原稿行动已有归因' : '同一原稿行动的拒绝依据未通过一致核验', refusalQuarantined: true, refusalDuplicate: agreed });
+                continue;
+            }
+        }
         const same = twice(record, m);
         if (same) {
             // 这一段里的另一条已经收了：它接上的旧账并到那条上，别跟着丢（实测：两条几乎一样的，只有被拦的那条写了"改掉"）
-            if (!same.id && record.links.length) same.links = [...same.links, ...record.links.filter(l => !same.links.some(x => x.to === l.to && x.kind === l.kind))];
-            if (!same.id && record.selfLinks.length) same.selfLinks = [...(same.selfLinks ?? []), ...record.selfLinks];
+            if (!same.id && !hasRefusal(same) && !hasRefusal(record) && record.links.length) same.links = [...same.links, ...record.links.filter(l => !same.links.some(x => x.to === l.to && x.kind === l.kind))];
+            if (!same.id && !hasRefusal(same) && !hasRefusal(record) && record.selfLinks.length) same.selfLinks = [...(same.selfLinks ?? []), ...record.selfLinks];
             reject(`和 ${same.id ? `#${same.id}` : '这一段里另一条'}是同一件（字面几乎一样）`); continue;
         }
         // 上限按分量：会一直算数的不占每条消息和这一段的名额（自己至多 6 条），这几天才用得上的照旧
@@ -562,6 +616,21 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
     for (const r of accepted.filter(r => r.selfIdea != null)) {
         const t = accepted[at(r.selfIdea)];
         if (!t || t === r || !(t.type === '想法' || t.promise || t.unfinished || t.todo)) { accepted.splice(accepted.indexOf(r), 1); rejected.push({ record: r, reason: '了结对不上还开着的想法' }); }
+    }
+    if (bindRefusal) {
+        const declared = new Set(items.filter(declaresRefusal).map(item => nOf.get(item)));
+        const failed = new Set(rejected.filter(x => !x.refusalDuplicate && (x.refusalQuarantined || declared.has(x.record._n)))
+            .map(x => x.record._n));
+        // 原答明确引用到已经拒收的归因行动时，先处理依赖，再把本段序号换成记录位置。
+        let affected = accepted.filter(r => failed.has(r.selfIdea) || r.selfLinks.some(link => failed.has(link.n)));
+        while (affected.length) {
+            for (const record of affected) {
+                failed.add(record._n);
+                accepted.splice(accepted.indexOf(record), 1);
+                rejected.push({ record, reason: '本段引用的拒绝依赖行动未通过核验', refusalQuarantined: true });
+            }
+            affected = accepted.filter(r => failed.has(r.selfIdea) || r.selfLinks.some(link => failed.has(link.n)));
+        }
     }
     for (const r of accepted) {
         if (r.selfIdea != null) r.selfIdea = at(r.selfIdea);
@@ -672,7 +741,7 @@ function windowPresence(chat, names, remoteOf, presence = {}) {
     return (m, rec = null) => presentAt(m.pos, { members, anchors, presence, userName: names.user, speakerName: m.displayName, remote: remoteOf(m.pos), type: rec?.type ?? null, holderName: rec?.holderName ?? null, message: m });
 }
 
-export function prepareWindow({ records, config, chat, window, context, names, onlyTypes = null, pocket = [], known = [], remoteOf = () => [], facePresentOf = () => [], presence = {} }) {
+export function prepareWindow({ store = null, records, config, chat, window, context, names, onlyTypes = null, pocket = [], known = [], remoteOf = () => [], facePresentOf = () => [], presence = {}, refusalSnapshot = undefined }) {
     const clean = stripper(config.strip);
     const presenceOf = windowPresence(chat, names, remoteOf, presence);
     const openIdeas = records.openIdeas(chat.key);
@@ -683,14 +752,18 @@ export function prepareWindow({ records, config, chat, window, context, names, o
     const recent = records.visible(chat.key).filter(r => lastPos - r.pos <= 60);
     const deals = factionLedger(records.visible(chat.key)).deals.filter(d => !['了了', '破裂'].includes(d.stage));
     const givenKnown = onlyTypes ? [] : knownFor(known, { window, clean });
-    const user = buildUserPrompt({ window, context, openIdeas, openItems, known: givenKnown, clean, presenceOf, remoteOf, onlyTypes, pocket: onlyTypes ? [] : pocket, deals });
+    const baseUser = buildUserPrompt({ window, context, openIdeas, openItems, known: givenKnown, clean, presenceOf, remoteOf, onlyTypes, pocket: onlyTypes ? [] : pocket, deals });
+    const baseSystem = windowSystem(config, chat.key);
+    const refusal = !onlyTypes && refusalSnapshot === undefined ? prepareRefusalEvidence(store, records, chat.key, { window, context, openItems }) : null;
+    const user = refusal ? `${baseUser}\n\n【本窗有效拒绝及可用原稿】\n${refusal.user}` : baseUser;
+    const system = refusal ? `${baseSystem}\n\n${refusal.system}` : baseSystem;
     const conditionItems = new Map(pocket.filter(m => String(m.showCondition ?? '').trim()).map(m => [m.id,
         { condition: m.showCondition, source: m.sourceAt ? { ...m.sourceAt } : null }]));
     // 待核对象（同一次调用里给的那几件）：版本按给出时的样子定，计划后来改了，这次的绑定就不算数
     const menuRefs = new Map(pocket.map(m => [m.id, { id: m.id, who: m.who, title: m.title ?? '', status: m.status ?? 'pocket', entry: m.entry ?? null, origin: m.origin ?? null,
         source: menuSource(m) ? { ...menuSource(m) } : null, version: menuEvidenceVersion(m),
         show: String(m.showCondition || m.surface || '').trim(), close: String(m.closeText ?? '').trim(), conditioned: !!String(m.showCondition ?? '').trim() }]));
-    return { clean, presenceOf, remoteOf, facePresentOf, openIdeas, linkIds: new Set(openItems.map(r => r.id)), linkRows: new Map(openItems.map(r => [r.id, { holder: r.holder_name ?? r.holder, guess: !!r.guess, matter: !!r.matter }])), recent, known: givenKnown, pocketIds: new Set(pocket.filter(m => (m.status ?? 'pocket') === 'pocket').map(m => m.id)), menuIds: new Set(pocket.filter(m => ['pocket', 'waiting'].includes(m.status ?? 'pocket')).map(m => m.id)), conditionItems, menuRefs, user, system: windowSystem(config, chat.key) };
+    return { clean, presenceOf, remoteOf, facePresentOf, openIdeas, linkIds: new Set(openItems.map(r => r.id)), linkRows: new Map(openItems.map(r => [r.id, { holder: r.holder_name ?? r.holder, guess: !!r.guess, matter: !!r.matter }])), recent, known: givenKnown, pocketIds: new Set(pocket.filter(m => (m.status ?? 'pocket') === 'pocket').map(m => m.id)), menuIds: new Set(pocket.filter(m => ['pocket', 'waiting'].includes(m.status ?? 'pocket')).map(m => m.id)), conditionItems, menuRefs, user, system, refusalSnapshot: refusal?.snapshot ?? refusalSnapshot ?? null };
 }
 
 // 露面：要有本楼引文，证明里存候选版本；只证明露面，不升级成收尾。没认的带上原因，交给 worker 留痕。
@@ -736,39 +809,77 @@ function bindMenuClaim(r, window, prepared) {
 }
 
 // 拿到回答以后：解析、核对、落账。模型答的和窗口交回的走同一条路。
-export function applyReply({ records, config, chat, window, prepared, jobId, raw, usage = null, onlyTypes = null }) {
-    let items;
-    try { items = parseOutput(raw); } catch (error) { error.invalidReply = true; throw error; }
+export function applyReply({ store = null, records, config, chat, window, prepared, jobId, raw, usage = null, onlyTypes = null, receiveRequests = false, verificationOnlyPos = null }) {
+    let decoded;
+    try { decoded = decodeOutput(raw); } catch (error) { error.invalidReply = true; throw error; }
+    // 核实行独立核对，不能进普通记录、露面、作废，也不能填过空答守卫。
+    const { requestIndexes, answers: requestAnswers } = inspectRequestRows(decoded.body, decoded.items, { receive: receiveRequests && !decoded.repaired });
+    // 「本段N」仍按模型原数组的行序，和露面、作废一样保留跳过的行号。
+    const items = decoded.items.filter((item, index) => {
+        if (requestIndexes.has(index)) return false;
+        if (item && typeof item === 'object') item.__n = index + 1;
+        return true;
+    });
     // 一大段一条都没记，多半是模型整段放弃（比如碰到敏感内容），不当作"记完了"，让它重试或最终跳过留痕。
-    if (!onlyTypes && !items.length && window.length >= 4 && window.reduce((s, m) => s + m.text.length, 0) >= 2000) throw Object.assign(new Error('suspicious_empty'), { invalidReply: true });
+    // 核验专用楼误写成普通行时仍可留拒收痕，但不能证明普通记账已有回答。
+    const answered = items.some(item => verificationOnlyPos === null || Number(item?.['消息号']) !== verificationOnlyPos);
+    if (!onlyTypes && !answered && window.length >= 4 && window.reduce((s, m) => s + m.text.length, 0) >= 2000) throw Object.assign(new Error('suspicious_empty'), { invalidReply: true });
     // "露面"不是记录：认出哪条消息把哪件拿了出来；要有本楼引文，只证明露面（showProofs）。
-    const { shown, unshown } = showProofs(items, window, prepared);
+    const special = items.filter(item => !declaresRefusal(item));
+    const { shown, unshown } = showProofs(special, window, prepared);
     // "作废"：要记的消息让口袋里或排着的哪件已经不成立了（一单已经交了，"催这单"那件就撤掉），记在让它不成立的那条消息上。
-    const voided = items.filter(i => i?.['型'] === '作废').map(i => ({ m: window.find(w => replyPosOf(w) === Number(i['消息号'])), id: Number(String(i['对应'] ?? '').replace(/^袋/, '')), why: String(i['为什么'] ?? '').slice(0, 200) }))
+    const voided = special.filter(i => i?.['型'] === '作废').map(i => ({ m: window.find(w => replyPosOf(w) === Number(i['消息号'])), id: Number(String(i['对应'] ?? '').replace(/^袋/, '')), why: String(i['为什么'] ?? '').slice(0, 200) }))
         .filter(x => x.m && (prepared.menuIds ?? prepared.pocketIds)?.has(x.id) && !shown.some(s => s.id === x.id)).map(x => ({ id: x.id, pos: x.m.pos, fp: x.m.fp, why: x.why }));
-    items.forEach((x, i) => { if (x && typeof x === 'object') x.__n = i + 1; });
-    const { accepted, rejected } = verify(items.filter(i => i?.['型'] !== '露面' && i?.['型'] !== '作废'), { window, clean: prepared.clean, presenceOf: prepared.presenceOf, remoteOf: prepared.remoteOf, facePresentOf: prepared.facePresentOf, openIdeaIds: new Set(prepared.openIdeas.map(r => r.id)), onlyTypes, linkIds: prepared.linkIds, linkRows: prepared.linkRows, recent: prepared.recent, known: prepared.known ?? [] });
+    // 即使本轮没有可用依据，也要核查声明是否和无声明行写的是同一原稿行动。
+    const bindRefusal = items.some(declaresRefusal)
+        ? (!decoded.repaired && !onlyTypes && refusalBinder(store, records, chat.key, window, prepared.refusalSnapshot)) || (() => null)
+        : null;
+    const { accepted, rejected } = verify(items.filter(i => declaresRefusal(i) || (i?.['型'] !== '露面' && i?.['型'] !== '作废')), { window, clean: prepared.clean, presenceOf: prepared.presenceOf, remoteOf: prepared.remoteOf, facePresentOf: prepared.facePresentOf, openIdeaIds: new Set(prepared.openIdeas.map(r => r.id)), onlyTypes, linkIds: prepared.linkIds, linkRows: prepared.linkRows, recent: prepared.recent, known: prepared.known ?? [], bindRefusal });
     const unbound = [];
     for (const r of accepted) { const claim = r.menuClaim, why = bindMenuClaim(r, window, prepared); if (why) unbound.push({ id: claim.id, pos: r.sourceInstance?.pos ?? null, why: `${claim.boundary ?? '?'}绑定未认：${why}` }); }
     for (const x of rejected) delete x.record.menuClaim;
     const used = usage ?? { input: 0, output: 0 };
     const e = config.extractor;
     const costUsd = (used.input * e.priceInPerM + used.output * e.priceOutPerM) / 1e6;
-    records.finishJob({ jobId, storyId: chat.story_id, fps: window.map(m => m.fp), accepted, rejected, usage: used, costUsd, raw, markDone: !onlyTypes });
-    return { jobId, accepted: accepted.length, rejected: rejected.length, costUsd, usage: used, shown, voided, unshown: [...unshown, ...unbound] };
+    // 同一行动的一组原答只回读拒收标识。落库的可信行由原输出序号保护，
+    // 普通重核不再拿它与其他已发生、但措辞相似的行做字面去重。
+    const grouped = new Set(accepted.filter(row => row.refusalGrouped).map(row => row._n));
+    const bound = new Set(accepted.filter(row => row.refusalBasis && !grouped.has(row._n)).map(row => row._n));
+    const quarantined = new Set(rejected.filter(row => row.refusalQuarantined).map(row => row.record._n));
+    const write = { jobId, storyId: chat.story_id, fps: window.map(m => m.fp), accepted, rejected, usage: used, costUsd,
+        raw: withoutRefusalClaims(raw, decoded.items, bound, quarantined), markDone: !onlyTypes };
+    if (accepted.some(row => row.sameBatchRefusal)) {
+        write.bindSameBatchRefusal = sameBatchRefusalBinder(store, records, chat.key, window, decoded.items, accepted);
+        write.finalizeRaw = ({ boundOrdinals, rejectedOrdinals }) => withoutRefusalClaims(raw, decoded.items,
+            new Set([...bound, ...[...boundOrdinals].filter(n => !grouped.has(n))]), new Set([...quarantined, ...rejectedOrdinals]));
+    }
+    const counts = records.finishJob(write);
+    return { jobId, accepted: counts?.accepted ?? accepted.length, rejected: counts?.rejected ?? rejected.length,
+        costUsd, usage: used, shown, voided, unshown: [...unshown, ...unbound], ...(receiveRequests ? { requestAnswers } : {}) };
 }
 
-export async function runWindow({ records, client, config, chat, window, currentView = null, context, names, onlyTypes = null, pocket = [], known = [], remoteOf = () => [], facePresentOf = () => [], presence = {} }) {
-    const prepared = prepareWindow({ records, config, chat, window, context, names, onlyTypes, pocket, known, remoteOf, facePresentOf, presence });
+export async function runWindow({ store = null, records, client, config, chat, window, currentView = null, context, names, onlyTypes = null, pocket = [], known = [], remoteOf = () => [], facePresentOf = () => [], presence = {}, requestBatch = null, onRequestResult = null }) {
+    const prepared = prepareWindow({ store, records, config, chat, window, context, names, onlyTypes, pocket, known, remoteOf, facePresentOf, presence });
     const jobId = records.startJob({ storyId: chat.story_id, chatKey: chat.key, positions: window.map(m => m.pos), model: client.model });
+    const base = { system: prepared.system, user: prepared.user };
+    const verificationOnly = requestBatch?.verificationOnlyPos == null ? ''
+        : `\n附加采用稿中的 ${requestBatch.verificationOnlyPos} 楼只用于「请求核实」。普通记账（包括露面、作废、完成和各行关联）仅按原待记楼与上文判断。不得用这份后楼正文补证、改判或解释前面的普通记账；原待记内容没有应记的条目时照常留空。`;
+    const prompt = requestBatch
+        ? { system: base.system + '\n\n' + requestBatch.system + '\n把核实行另放在同一个记账 JSON 数组里。' + verificationOnly, user: base.user + '\n\n' + requestBatch.user }
+        : base;
+    const started = Date.now(), e = config.extractor;
     let raw = null, usage = null, modelFailed = true;
+    let requestAnswers = null, requestCost = null, requestStatus = 'failed';
     try {
-        const reply = await client.complete({ system: prepared.system, user: prepared.user });
+        const reply = requestBatch
+            ? await client.complete(prompt, { retryPrompt: base })
+            : await client.complete(base);
         modelFailed = false;
         raw = reply.text;
         records.setServed?.(jobId, reply.servedModel);
+        const sent = reply.usedRetryPrompt ? base : prompt;
         usage = {
-            input: reply.usage.input ?? Math.ceil((prepared.system.length + prepared.user.length) * 1.4),
+            input: reply.usage.input ?? Math.ceil((sent.system.length + sent.user.length) * 1.4),
             output: reply.usage.output ?? Math.ceil(raw.length * 1.4),
         };
         const current = currentView?.() ?? { window };
@@ -778,10 +889,22 @@ export async function runWindow({ records, client, config, chat, window, current
             const { chat, remoteOf, facePresentOf, presence: livePresence = {} } = current.positionContext();
             Object.assign(prepared, { presenceOf: windowPresence(chat, names, remoteOf, livePresence), remoteOf, facePresentOf });
         }
-        return { ...applyReply({ records, config, chat, window: live, prepared, jobId, raw, usage, onlyTypes }), measured: reply.usage.input != null };
+        const receiveRequests = !!requestBatch && !reply.usedRetryPrompt;
+        const { requestAnswers: answers, ...result } = applyReply({
+            store, records, config, chat, window: live, prepared, jobId, raw, usage, onlyTypes, receiveRequests,
+            verificationOnlyPos: receiveRequests ? requestBatch.verificationOnlyPos : null,
+        });
+        requestAnswers = answers ?? null;
+        requestCost = result.costUsd;
+        requestStatus = reply.usedRetryPrompt ? 'retry' : requestAnswers ? 'answered' : 'unreadable';
+        return { ...result, measured: reply.usage.input != null };
     } catch (error) {
-        const e = config.extractor;
-        records.failJob(jobId, error.message, raw, { usage, costUsd: usage ? (usage.input * e.priceInPerM + usage.output * e.priceOutPerM) / 1e6 : null, retryable: modelFailed || error.invalidReply === true });
+        const cost = used => (used.input * e.priceInPerM + used.output * e.priceOutPerM) / 1e6;
+        requestCost = usage ? cost(usage) : error.usage?.input != null || error.usage?.output != null ? cost(error.usage) : null;
+        records.failJob(jobId, error.message, rawAfterExtractFailure(raw), { usage, costUsd: usage ? requestCost : null, retryable: modelFailed || error.invalidReply === true });
         throw error;
+    } finally {
+        if (requestBatch) onRequestResult?.(requestAnswers, { entry: 'extract', batches: 1, extraCalls: 0, extraChars: prompt.system.length + prompt.user.length - base.system.length - base.user.length,
+            ms: Date.now() - started, costUsd: requestCost, status: requestStatus, rows: requestAnswers?.length ?? 0 });
     }
 }

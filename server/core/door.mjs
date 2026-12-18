@@ -11,6 +11,7 @@ import { sameName } from './setup.mjs';
 import { normalizeRelations, personOf, leaderOf } from './relations.mjs';
 import { absentPeople, pickContact } from './contacts.mjs';
 import { sharedMatter } from './matters.mjs';
+import { refusalState } from './refusal-dependencies.mjs';
 import { narrationOf, canonicalPart, PARTS } from './timeline.mjs';
 // slot.mjs 也 import 这里（旁白那一格读名单）：两边都只在调用时用对方，循环引用没事
 import { timelineFor, playModeOf, menuDays, paceFor, supplyEligibility, pocketTime, candidateProjection, pocketAvailabilityFor, playerEntryMenuAt } from './slot.mjs';
@@ -148,6 +149,7 @@ export function doorAt(input = {}) {
     const same = (a, b) => !!a && !!b && (sameName(a, b, names) || (!!rel && !!personOf(rel, a, names) && personOf(rel, a, names) === personOf(rel, b, names)));
     const project = candidateProjection({ messages: input.candidateMessages ?? messages, userName, roster, rel });
     const menu = awaitingPockets(input.menu ?? [], { messages, isDone: input.isDone, record: input.record !== false, same });
+    const heldMenus = new Set(input.heldMenus);
     const last = messages.at(-1)?.pos ?? board.pos ?? 0;
     const rowAt = pos => (timeline.firmRows ?? timeline.rows)?.filter(r => r.pos <= pos).at(-1) ?? { day: timeline.firmToday ?? timeline.today ?? board.time?.day ?? 0, part: timeline.firmPart ?? timeline.part ?? board.time?.part };
     const parts = timeline.parts ?? PARTS, now = rowAt(last);
@@ -175,7 +177,7 @@ export function doorAt(input = {}) {
         const comesToDoor = m => (m.playerEntry?.entry !== 'triggered' || m.playerEntry.action?.avatar === card.avatar)
             && (entryOf(m) === '找上门' || ['消息', '电话'].includes(m.entry));
         const notEnteredYet = m => !enteredSince(pocketAt(m), { who, avatar: card.avatar, messages, anchors: input.anchors ?? null, arrivals: input.arrivalHistory ?? input.arrivals ?? [], knockLive: input.knockLive, confirmFloor: input.confirmFloor ?? null });
-        const pockets = (memory ? [] : menu).filter(m => ownIdentity(m) && notVetoed(m) && inPocket(m) && notBlocked(m) && comesToDoor(m) && notEnteredYet(m));
+        const pockets = (memory ? [] : menu).filter(m => !heldMenus.has(m.id) && ownIdentity(m) && notVetoed(m) && inPocket(m) && notBlocked(m) && comesToDoor(m) && notEnteredYet(m));
         const reached = !memory && reach && ownIdentity({...reach,who:reach.person ?? reach.who});
         let playerRequest = (input.playerRequests ?? []).find(r => ownIdentity(r));
         const called = playerRequest ? playerRequest.way === '电话' ? '打来电话' : playerRequest.way === '上门' ? '叫他过来' : '发来消息'
@@ -336,12 +338,16 @@ export function doorFor(store, records, chatKey, { present = [], recentUser = ''
     const rel = relations ? normalizeRelations(relations) : null;
     const sameWho = (a, b) => sameName(a, b, names) || (!!rel && !!personOf(rel, a, names) && personOf(rel, a, names) === personOf(rel, b, names));
     const isDone = typeof records?.isDone === 'function' ? fp => records.isDone(chat.story_id, fp) : null;
-    const visible = records.visible(chatKey).filter(r => r.pos <= messages.at(-1)?.pos);
+    const through = messages.at(-1)?.pos ?? -1;
+    const visible = records.visible(chatKey, { through }).filter(r => r.pos <= through);
+    const refusalHold = refusalState(store, records, chatKey, { through }).hold;
     // 核验耗尽的口袋件（T140b 第三项）：由调用方传入同一份派生资格，只做标记（exhausted）。T173 1b 起谁有资格上门只问 supplyVerdict：
     // 耗尽算未知、按可供，照样挂在门上；什么时候叩门仍由 knock 那套判。只做标记、不滤出目录（后件依赖照旧按全目录判）
     const out = exhausted ?? supplyEligibility(store, records, chatKey, planner);
     const entryMessages = anchor === 'start' || (match && !matched) ? [] : messages;
-    const rawMenu = playerEntryMenuAt(store, records, chatKey, store.menuOf?.(chatKey) ?? [], entryMessages);
+    // 后件仍按完整目录核实前件是否已有独立收尾。
+    const rawMenu = playerEntryMenuAt(store, records, chatKey, store.menuOf?.(chatKey) ?? [], entryMessages, undefined, { includeHeld: true });
+    const heldMenus = rawMenu.filter(m => refusalHold(m.id)).map(m => m.id);
     const availability = pocketAvailabilityFor(store, records, chatKey, { menu: rawMenu, messages: entryMessages, timeline, present, board, exhausted: out, planner });
     const menu = awaitingPockets(earlyLeads(store, rawMenu, timeline, { visible, messages }), { messages, isDone, record: planner?.record !== false, same: sameWho })
         .map(m => {
@@ -359,12 +365,13 @@ export function doorFor(store, records, chatKey, { present = [], recentUser = ''
     const dayOf = timeline?.dayOf ?? (pos => timeline?.rows?.filter(r => r.pos <= pos).at(-1)?.day ?? timeline?.today ?? 0);
     const offers = store.contactOffers?.(chatKey) ?? [];
     const lastPos = messages.at(-1)?.pos ?? 0;
-    const people = absentPeople({ records: records.visible(chatKey), messages, present, userName, roster, dayOf, openIdeaIds: new Set((records.openIdeas?.(chatKey) ?? []).map(r => r.id)) })
+    const contactEvidence = visible.filter(r => !refusalHold(r.matter?.menu));
+    const people = absentPeople({ records: contactEvidence, messages, present, userName, roster, dayOf, openIdeaIds: new Set((records.openIdeas?.(chatKey) ?? []).map(r => r.id)) })
         .filter(p => (!planner?.provider || p.lastPos >= 0) && !(rel && leaderOf(rel, p.person, roster.map(e => e.name))));
     // "可能来联系"得有由头（场记章程 #2）：他和玩家之间有一件碰上了、还没下文的事才挂，label 带那件事的题；没出场过的也一样
     const reachable = people.flatMap(p => {
         // 没出场过的人也一样：门上不随机挑（他该怎么登场由规划、口袋、名册钩子排；旁白那一格里的"此刻可以有这件事"另算）
-        const r = sharedMatter(visible, { person: p.person, userName, same: sameWho });
+        const r = sharedMatter(contactEvidence, { person: p.person, userName, same: sameWho });
         return r ? [{ ...p, id: r.id, matter: String(r.matter?.title || r.text || '').slice(0, 24), matterText: String(r.text ?? '').slice(0, 80) }] : [];
     });
     const already = offers.find(o => o.round === String(recentUser).slice(-300));
@@ -372,7 +379,7 @@ export function doorFor(store, records, chatKey, { present = [], recentUser = ''
     const reach = contacts?.enabled === false || !recentUser || (justBack != null && lastPos - justBack <= 8) ? null
         : already ? reachable.find(p => p.person === already.person) : pickContact({ people: reachable, dayOf, lastPos, offers,
             minGap: contacts?.minGap ?? 16, periodAt: offers.length ? pocketTime(timeline).periodAt : null });
-    const input = { playMode: playModeOf(store, chatKey), board, pending, roster, relations, menu, visible, holds, request, messages, userName, recentUser,
+    const input = { playMode: playModeOf(store, chatKey), board, pending, roster, relations, menu, heldMenus, visible, holds, request, messages, userName, recentUser,
         ...(anchor === 'start' || (match && !matched) ? { candidateMessages: [] } : {}),
         playerRequests: contactRequests(store, chatKey, messages), timeline: timeline ?? {}, present, reach, anchors, arrivals, arrivalHistory, knockLive: store.knockLiveFor?.(chatKey), knocks, members, pace: paceFor(store, chatKey), ...(confirmFloorOf(store, chatKey) == null ? {} : { confirmFloor: confirmFloorOf(store, chatKey) }) };
     const key = `${chatKey}:${createHash('sha1').update(JSON.stringify(input)).digest('hex')}`;

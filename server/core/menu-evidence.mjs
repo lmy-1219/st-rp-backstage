@@ -7,11 +7,22 @@ export const MENU_EVIDENCE_PROTOCOL = 1;
 export const OFFER_HOLD_SPAN = 6;
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const text = value => String(value ?? '').trim().replace(/[。.!！]+$/, '');
+// 摘要随内部对象展开，普通菜单中不携带分项的原文或归属。
+const responsePartsVersion = Symbol('responsePartsVersion');
+const historicalSourceFloor = Symbol('historicalSourceFloor');
+export const bindResponsePartsVersion = (menu, parts) => { menu[responsePartsVersion] = hash(parts); };
+export const matchesResponsePartsVersion = (menu, parts) => menu[responsePartsVersion] === hash(parts);
+// 取权限过滤前的菜单：有效分项的普通行有字，落库应答为空只会是纯专属件。
+export const hasOnlyExclusiveResponse = menu => menu.respond === '' && !!menu[responsePartsVersion];
 export const menuSource = m => m.sourceAt ?? m.anchorAt ?? (Number.isInteger(m.anchor_pos) ? { pos: m.anchor_pos, fp: m.anchor_fp ?? null } : null);
 // 版本只认绑定了那一版的来源（带露面条件的件）；普通件的锚点改了字不算换了一件。
-export const menuEvidenceVersion = m => hash([m.id, m.plan_id, m.sourceAt ?? null, m.who, m.surface, m.showCondition,
+export const bindHistoricalMenuSource = (menu, pos, current) => {
+    menu[historicalSourceFloor] = { pos, fp: current.fp };
+    menu.sourceAt = current;
+};
+export const menuEvidenceVersion = m => hash([m.id, m.plan_id, m[historicalSourceFloor] ?? m.sourceAt ?? null, m.who, m.surface, m.showCondition,
     m.closeText, m.premise, m.conditions, m.entry, m.place, m.goer, m.respond, m.cause, m.entryBasis, m.origin,
-    ...(m.access ? [m.access] : [])]);
+    ...(m.access ? [m.access] : []), ...(m[responsePartsVersion] ? [m[responsePartsVersion]] : [])]);
 // 来源、身份或结构修订，即使正文相同，也不是同一份证明。
 export const menuRecordVersion = r => hash([r.id, r.pos, r.fp, r.raw_text ?? r.text, r.type, r.tense ?? null,
     !!r.todo, r.todo_kind ?? null, r.promise ?? null, !!r.guess, !!r.fabricated, !!r.unfinished,
@@ -71,11 +82,12 @@ export function boundaryRelation(r, m, boundary, messages = []) {
 
 // 正证据必须完整引用；反证据用当前有效的同件全集，不能受模型引用或展示预算影响。
 export function menuBoundaryEvidence(m, boundary, context = {}) {
-    const { messages = [] } = context, rows = currentMenuRecords(context);
+    const { messages = [], index } = context;
     const wanted = boundary === '收尾' ? m.closeText : m.showCondition || m.surface;
     const conflicts = [], proofs = [];
     if (!text(wanted)) return { proofs, conflicts, reason: '没有边界' };
-    const byId = new Map(rows.map(r => [r.id, r]));
+    const rows = index ? new Set([...index.linked(m.id), ...index.negatives(m, wanted)]) : currentMenuRecords(context);
+    const byId = index?.byId ?? new Map(rows.map(r => [r.id, r]));
     // 关联只引入候选；末端菜单号不能覆盖辅助根、别件根或缺失的根。
     // 沿了结链继承最近明示的结果边界。动作根的露面只证明发生，不限定后续履行的结果。
     const related = r => {
@@ -119,6 +131,40 @@ export function menuBoundaryEvidence(m, boundary, context = {}) {
 }
 
 export const citedMenuProof = (pair, records = []) => [pair.action, pair.result].every(r => records.some(p => p.id === r.id));
+
+// 单批回顾可复用同一份实际记录索引。关联链仍沿用 menuBoundaryEvidence 的全量来源判断。
+export function menuEvidenceIndex(rows) {
+    const byId = new Map(rows.map(r => [r.id, r]));
+    const byTarget = Map.groupBy(rows, r => r.matter?.menu);
+    const byProof = Map.groupBy(rows, r => r.matter?.evidence?.menu);
+    const byParent = Map.groupBy(rows, r => r.idea_ref);
+    const byText = Map.groupBy(rows, r => text(r.raw_text ?? r.text));
+    const byGone = Map.groupBy(rows.filter(r => r.type === '改变'), r => JSON.stringify([r.life?.who, text(r.life?.gone)]));
+    const ordinal = new Map(rows.map((r, i) => [r, i]));
+    const cache = new Map();
+    return {
+        byId,
+        linked(menu) {
+            if (!cache.has(menu)) {
+                const group = new Set([...(byTarget.get(menu) ?? []), ...(byProof.get(menu) ?? [])]);
+                for (const r of group) for (const child of byParent.get(r.id) ?? []) group.add(child);
+                cache.set(menu, [...group].sort((a, b) => ordinal.get(a) - ordinal.get(b)));
+            }
+            return cache.get(menu);
+        },
+        negatives: (m, wanted) => [...(byText.get(`并非${text(wanted)}`) ?? []),
+            ...(byGone.get(JSON.stringify([m.who, text(wanted)])) ?? [])],
+    };
+}
+
+// T211：已有主管关联「推掉」的旧记录沿用原范围。菜单状态自身并不证明拒绝。
+export function legacyMenuRefusals(m, visible = []) {
+    if (!['shown', 'used'].includes(m?.status)) return [];
+    return visible.flatMap(target => target.matter?.menu !== m.id || target.matter.kind === '没人接' || target.superseded_by ? []
+        : (target.refused_by ?? []).filter(refusal => refusal.pos >= target.pos && refusal.pos >= m.settled_pos)
+            .map(refusal => ({ target, refusal })));
+}
+export const legacyMenuRefusal = (m, visible = []) => legacyMenuRefusals(m, visible).length > 0;
 
 // 核验依据用：挂在这件上的记录（关联或证明指向本件），连同沿 idea_ref 接上的了结。只决定何时重核，不决定冲突（冲突由上面按当前全集现读）。
 export function menuLinkedRecords(m, rows = []) {

@@ -4,22 +4,24 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { liveEpisodes } from './episodes.mjs';
-import { arrivalBasis, sourceProjection, sourceRows, liveAnchors, cutBranchAnchors, setSourceContext, presenceOpts, presentIn } from './landing.mjs';
+import { arrivalBasis, sourceProjection, sourceRows, liveAnchors, cutBranchAnchors, setSourceContext, presenceOpts, presentIn, situationReceiptBounds, situationReceiptIndex, situationReceiptMessage } from './landing.mjs';
 import { identifyNode, createMenuVerifier } from './held.mjs';
-import { currentMenuRecords, menuRecordVersion, shownMenuProofLive } from './menu-evidence.mjs';
+import { bindHistoricalMenuSource, bindResponsePartsVersion, currentMenuRecords, matchesResponsePartsVersion, menuEvidenceVersion, menuRecordVersion, menuSource, shownMenuProofLive } from './menu-evidence.mjs';
+import { readResponseFacts, responseBasisLive } from './response-facts.mjs';
+import { PARSED_RESPONSE_INITIATOR, PARSED_RESPONSE_PARTS, fullResponse, publicResponse } from './response-parts.mjs';
 import { decideRecordKnowledge, recordAudienceFor, legacyMenuCopies, knowsByName, setRecordCallContexts } from './records.mjs';
 import { callContexts } from './arrival.mjs';
 import { visibilityTag, visOf, visibleTo, wayOf } from './visibility.mjs';
 import { measure } from './request-timing.mjs';
 import { weekOf } from './drift.mjs';
 import { messageBasis } from './source-basis.mjs';
-import { freshChain, freshAncestorIn, legacySame, sourceView, sameText, sameSource, sameFloor } from '../extension/source-valid.mjs';
-import { sameIdentity, cardMeta } from './cast.mjs';
-import { activeRoster, callAudienceOf, statusMark } from '../extension/sync.mjs';
+import { freshChain, freshAncestorIn, legacySame, sourceView, sameText, sameSource, sameFloor, messageIn } from '../extension/source-valid.mjs';
+import { sameIdentity, resolveIdentity, cardMeta } from './cast.mjs';
+import { activeRoster, callAudienceOf, isCard, statusMark } from '../extension/sync.mjs';
 import { HERE, statusStateNotes } from './state.mjs';
 import { scaleOf } from './timescale.mjs';
 import { META } from './state-registry.mjs';
-import { evaluationState, isVerifyVeto, mainScene, EXPIRY_REVIEW, supplyVerdict } from './planner.mjs';
+import { evaluationState, isVerifyVeto, mainScene, EXPIRY_REVIEW, ECHO_PREDECESSOR_MISSING, supplyVerdict } from './planner.mjs';
 
 // 按函数对象登记，不导出；只有正式绑定和统一派生 API 能创建合法的来源读口。
 const KNOCK_READERS = new WeakSet();
@@ -52,7 +54,7 @@ export const HANDOVER_WHY = '新规划接手，未作答';
 // 核验否决（T173 1b）：核验收下「前提没了／演过了／办完了」时记一步，why 写是哪一类。和 handover 一样只留痕：
 // 去留照旧由 menuOf 读核验时现算（来源删了、依据变了又核成还成立，件照样回来），菜单回放和 updateMenu 查最近一步都不认它
 export const VETO = 'veto';
-export const TRACE_ONLY = `'${HANDOVER}', '${VETO}'`;
+export const TRACE_ONLY = `'${HANDOVER}', '${VETO}', 'response_given'`;
 const PLAN_SOURCES = new Set(['auto','auto-retry','behind-reroll','pending-reroll','next-node','panel-repair','panel-abandon','handoff-retry','handoff','supplement','button','repair']);
 const safePlanSource = value => PLAN_SOURCES.has(value) ? value : null;
 // 请求诊断只收时间、长度与固定原因；任何正文、地址或错误原文都不进这格。
@@ -315,7 +317,7 @@ export function openStore(file) {
     };
     db.exec('pragma journal_mode = wal; pragma foreign_keys = on; pragma busy_timeout = 3000;');
     db.exec(SCHEMA);
-    for (const column of ['partial text', 'continuation text', 'partial_kind text', 'repairable integer not null default 0', 'repair_error text', 'repaired integer not null default 0', 'source text']) {
+    for (const column of ['partial text', 'continuation text', 'partial_kind text', 'repairable integer not null default 0', 'repair_error text', 'repaired integer not null default 0', 'source text', 'response_input text']) {
         try { db.exec(`alter table plan_attempts add column ${column}`); } catch {}
     }
     try { db.exec("alter table plan_attempts add column request_timings text not null default '[]'"); } catch {}
@@ -350,6 +352,7 @@ export function openStore(file) {
     try { db.exec('alter table menu add column anchor_pos integer'); } catch {}   // 后来补进节点的几件：挂在哪条消息上（删到它之前就撤回）
     try { db.exec('alter table menu add column anchor_fp text'); } catch {}   // 这件事是哪一类（规划者写，母题账用）   // 在哪件之后（同一份规划里那件的题）
     try { db.exec('alter table plans add column node text'); } catch {}
+    try { db.exec('alter table plans add column response_input text'); } catch {}
     try { db.exec('alter table menu add column promise_ref integer'); } catch {}
     try { db.exec('alter table menu add column offscreen integer'); } catch {}
     // 怎么进场（找上门／到现场／镜头外，质量窗 10/5 方案）；到现场的：在哪、谁去、去的由头
@@ -1051,12 +1054,12 @@ export function openStore(file) {
             if (!chat) return new Map();
             const anchors = fromJson(chat.anchors), members = fromJson(chat.members) ?? [];
             if (!anchors || !members.length) return new Map();
-            const arrivals = fromJson(getMeta(`arrivals:${chatKey}`)) ?? [];
-            const floor = getMeta(`confirm_floor:${chatKey}`);
-            if (floor == null && !Object.values(arrivals).some(e => /电话|来电/.test(e?.how ?? ''))) return new Map();
-            const rows = memo('messages', chatKey, () => readMessages(chatKey)).rows;
             readingCalls.add(chatKey);
             try {
+                const rows = memo('messages', chatKey, () => readMessages(chatKey)).rows;
+                const arrivals = arrivalsAt(chatKey, rows.at(-1)?.pos ?? -1);
+                const floor = getMeta(`confirm_floor:${chatKey}`);
+                if (floor == null && !Object.values(arrivals).some(e => /电话|来电/.test(e?.how ?? ''))) return new Map();
                 return callContexts(rows, { arrivals, anchors, members, confirmFloor: floor == null ? null : Number(floor),
                     presence: presenceOpts(rows, { arrivals, group: !!chat.group_id, members }),
                     notes: stateNotesOf(chatKey), knockLive: knockLiveFor(chatKey) });
@@ -1119,7 +1122,7 @@ export function openStore(file) {
                 const arrivals = memo('authorization_arrivals', prefix, () => (read('arrivals') ?? []).filter(e => e.at <= through + 1).map(e => [e.avatar, e.who, e.at, e.fp, e.how, wayOf(e.way), e.source_basis?.id, knockLive(chatKey, e, { phase: 'fact' })]));
                 const candidates = memo('authorization_sources', prefix, () => {
                     if (!q("select 1 from sqlite_master where type = 'table' and name = 'records'").get()) return [];
-                    const check = memo('source_reader', chatKey, () => sourceReader(chatKey));
+                    const check = memo('source_reader', prefix, () => sourceReader(chatKey, { through }));
                     const audienceFor = memo('record_audience', chatKey, () => recordAudienceFor(db, chatKey, setupKeyOf));
                     return sourceRows(db, chatKey, { through }).rows.flatMap(row => {
                         const bases = [row.source_basis, ...(JSON.parse(row.known ?? '[]') ?? []).map(k => k?.basis)].filter(Boolean);
@@ -1413,10 +1416,14 @@ export function openStore(file) {
             return memo('knock_live', key, () => readKnockLive(chatKey, entry)) ? 'live' : 'dead';
         }
         const projection = sourceProjection(db, chatKey);
+        const basis = projection.arrivalBasis(entry);
+        if (phase === 'prepare' && !basis?.delivery && basis?.sourceStep?.kind === 'pocket') {
+            const sources = candidateEchoSources(basis.sourceStep.id);
+            if (sources.length && !menuEchoSourcesLive(chatKey, sources, { through })) return 'dead';
+        }
         const state = projection.arrival(entry, { ...context, phase, through }).state;
         if (state !== 'unknown') return state === 'live' ? 'live' : 'dead';
         // 凭据查不清，但挂的那条消息（触发楼、保存回复）确实不在了：仍是作废（投影对缺凭据的旧记录先答 unknown，不再看消息）
-        const basis = projection.arrivalBasis(entry);
         return [basis?.trigger, basis?.delivery].some(ref => ref && messageBasis(ref, projection.index, through).state === 'not-live') ? 'dead' : 'unknown';
     }
     function sourceStateFor(chatKey, { through = Infinity } = {}) {
@@ -1472,11 +1479,13 @@ export function openStore(file) {
                 const itemBasis = item && (fromJson(getRawMeta(`event_source:${item.id}`)) ?? sourceProjection(db, chatKey).legacyMenus.get(item.id));
                 const itemLive = item && live.has(item.plan_id) && (itemBasis?.kind === 'arrival'
                     ? sourceProjection(db, chatKey).evaluate(itemBasis, { rawBasis, through }).state === 'live'
-                    : (item.anchor_pos == null || h.sees(item.chat_key, item.anchor_pos, item.anchor_fp, item.anchor_sid, 'floor')) && (!itemBasis || (rawBasis ? h.sees(chatKey, itemBasis.pos, itemBasis.fp) : sourceLive(chatKey, itemBasis))));
+                    : (item.anchor_pos == null || h.sees(item.chat_key, item.anchor_pos, item.anchor_fp, item.anchor_sid, 'floor')) && (!itemBasis || (rawBasis ? h.sees(chatKey, itemBasis.pos, itemBasis.fp) : sourceReader(chatKey, { through, checkPlanEchoes: false })(itemBasis))));
                 if (!itemLive || !Number.isInteger(source.step)) step = false;
                 else {
                     readCells(item);
                     readMenuCondition(chatKey, item, planById(item.plan_id));
+                    // 来源投影不能再从菜单或记账可见记录反查自身。带起因引用的件沿用既有判法。
+                    if (!item.cause_ref && readMenuContract(item, { responsePartsOnly: true })) item.entryBasis = fromJson(item.entry_basis);
                     const steps = sourceMenuSteps(chatKey, [item], plans, { rawBasis }, h, live, replaced).steps.filter(s => s.item_id === item.id && s.pos <= through);
                     let pocket = null, settled = null;
                     for (const s of steps) {
@@ -1506,20 +1515,26 @@ export function openStore(file) {
             return kept.length === Object.keys(plans).length ? value : JSON.stringify(Object.fromEntries(kept));
         } catch { return value; }
     }
-    function readMeta(key) {
+    function arrivalsAt(chatKey, through) {
+        return memo('arrivals_at', `${chatKey}|${through}`, () => fromJson(readMeta(`arrivals:${chatKey}`, { arrivalThrough: through })) ?? []);
+    }
+    function readMeta(key, { arrivalThrough = null } = {}) {
         const value = getRawMeta(key) ?? parentMeta(key);
         const knock = /^(arrived|arrivals|knocks|knock_pending):(.+)$/.exec(key);
         if (knock && value) {
-            try {
-                const data = JSON.parse(value);
-                // 旧 arrived 是同次进场的简报镜像，本身可能没有 recs/menus。
-                // 关联及唯一性由同一个来源适配器处理，镜像不另选首项、末项或按重复数量拒绝。
-                const basis = knock[1] === 'arrived' && data && !data.source_basis
-                    ? sourceProjection(db, knock[2]).arrivalBasis(data) : null;
-                const filtered = Array.isArray(data) ? data.filter(e => knockLive(knock[2], e, { phase: 'prepare' }))
-                    : knockLive(knock[2], basis ? { ...data, source_basis: basis } : data, { phase: 'prepare' }) ? data : null;
-                return JSON.stringify(filtered);
-            } catch { return value; }
+            const data = fromJson(value);
+            if (!data || typeof data !== 'object') return null;
+            // 旧 arrived 是同次进场的简报镜像，本身可能没有 recs/menus。
+            // 关联及唯一性由同一个来源适配器处理，镜像不另选首项、末项或按重复数量拒绝。
+            const basis = knock[1] === 'arrived' && !data.source_basis
+                ? sourceProjection(db, knock[2]).arrivalBasis(data) : null;
+            const live = entry => knockLive(knock[2], entry, { phase: 'prepare', through: arrivalThrough ?? Infinity });
+            // 消息取证只看能覆盖实际楼位的进场，准备中的记录还不能影响已采用的消息。
+            const reachesHistory = entry => arrivalThrough == null || (Number(entry?.at) <= arrivalThrough
+                && (!entry.source_basis || entry.source_basis.delivery != null));
+            const filtered = Array.isArray(data) ? data.filter(entry => reachesHistory(entry) && live(entry))
+                : live(basis ? { ...data, source_basis: basis } : data) ? data : null;
+            return JSON.stringify(filtered);
         }
         const match = /^(settled|settled_contact|crew_pushed):([^:]+):/.exec(key);
         const away = /^away_plan:(.+)$/.exec(key);
@@ -1697,19 +1712,30 @@ export function openStore(file) {
         return { last: view.last, lastFp: view.lastFp, sidFor: view.sidFor, keys: view.keys, limits, sees: view.sees, state: view.state, where: view.where, sameSource: view.sameSource, sameText: view.sameText };
     }
     // 不许把三态混进布尔读口，'unknown' 是 truthy（ASK-004；三态只走 sourceStateFor）
-    function sourceReader(chatKey) {
+    function sourceReader(chatKey, { through = Infinity, excludeRefusalProjection = false, checkPlanEchoes = true } = {}) {
         const history = historyOf(chatKey), currentFps = currentMessages(chatKey).map(m => m.fp), days = new Map();
+        const echoValidity = new Map();
         let confirmed;
         const dayLive = (pos, day, part = null) => part != null ? basisLive(chatKey, pos, day, part)
             : !Number.isFinite(day) || !confirmedDayOf || (Number.isInteger(pos) && (days.has(pos) ? days.get(pos) : (days.set(pos, (confirmed ??= confirmedDaysOf?.(chatKey) ?? null) ? confirmed(pos) : confirmedDayOf(chatKey, pos)), days.get(pos))) >= day);
         return source => {
-        if (source?.kind === 'arrival') return sourceProjection(db, chatKey).evaluate(source).state === 'live';
+        if (source?.kind === 'arrival') return sourceProjection(db, chatKey).evaluate(source, { through }).state === 'live';
+        if (source.pos > through) return false;
         if (!history.sees(chatKey, source.pos, source.fp) || !dayLive(source.pos, source.day, source.part)) return false;
         const current = currentFps[source.pos];
         if (source.exact && current !== source.fp) return false;
         if (source.timeBasis && !timeProofLive(chatKey, source.timeBasis)) return false;
-        if (source.menuStatus) return q(`select chat_key, pos, fp, story_day, basis_part from menu_log where chat_key in (${history.keys.map(() => '?').join(',')}) and item_id = ? and status = ? and pos = ?`).all(...history.keys, source.menu, source.menuStatus, source.pos)
-            .some(row => history.sees(row.chat_key, row.pos, row.fp) && sameMessage(current, row.fp) && dayLive(source.pos, row.story_day, row.basis_part));
+        if (source.menuStatus) {
+            const hasStep = q(`select chat_key, pos, fp, story_day, basis_part from menu_log where chat_key in (${history.keys.map(() => '?').join(',')}) and item_id = ? and status = ? and pos = ?`).all(...history.keys, source.menu, source.menuStatus, source.pos)
+                .some(row => history.sees(row.chat_key, row.pos, row.fp) && sameMessage(current, row.fp) && dayLive(source.pos, row.story_day, row.basis_part));
+            if (!hasStep || !checkPlanEchoes) return hasStep;
+            if (!echoValidity.has(source.menu)) {
+                const sources = candidateEchoSources(source.menu);
+                // 程序按候选生成的经历不能反过来为该候选的拒绝取证。
+                echoValidity.set(source.menu, !sources.length || (!excludeRefusalProjection && menuEchoSourcesLive(chatKey, sources, { through, history })));
+            }
+            return echoValidity.get(source.menu);
+        }
         return true;
         };
     }
@@ -1725,10 +1751,60 @@ export function openStore(file) {
             .sort((a, b) => (a.anchor_pos ?? -1) - (b.anchor_pos ?? -1) || a.id - b.id);
     }
     function lastPlan(chatKey) { return plansOf(chatKey).at(-1) ?? null; }
-    function lastReadyPlan(chatKey) { return plansOf(chatKey).filter(p => p.status === 'ready').at(-1) ?? null; }
-    function readyPlans(chatKey) { return plansOf(chatKey).filter(p => p.status === 'ready'); }
+    const planWithin = (plan, history, through) => {
+        if (through === Infinity) return true;
+        const basis = basisOf(plan);
+        const at = (pos, fp, sid) => history.where({ origin: plan.chat_key, pos, fp, sid, anchor: 'floor' });
+        return at(plan.anchor_pos, plan.anchor_fp, plan.anchor_sid) <= through && (!basis || at(basis.pos, basis.fp, basis.sid) <= through);
+    };
+    function lastReadyPlan(chatKey, options) { return readyPlans(chatKey, options).at(-1) ?? null; }
+    function readyPlans(chatKey, { through = Infinity } = {}) {
+        const history = historyOf(chatKey);
+        return plansOf(chatKey, history).filter(p => p.status === 'ready' && planWithin(p, history, through));
+    }
     function planById(id) { return q('select * from plans where id = ?').get(id) ?? null; }
-    function setPlanBrief(id, brief) { q('update plans set brief = ? where id = ?').run(brief, id); }
+    const responseInputOf = plan => fromJson(plan?.response_input);
+    const briefDigest = brief => createHash('sha256').update(String(brief ?? '')).digest('hex');
+    const planSchedule = (plan, rerollOf = Number(getMeta(`replan_of:${plan.id}`)) || null) =>
+        briefDigest(JSON.stringify([plan.chat_key, plan.reason, plan.anchor_pos, plan.anchor_fp, plan.anchor_sid, rerollOf]));
+    const planInputVersion = (id, brief) => ({ schedule: planSchedule(planById(id)), digest: briefDigest(brief) });
+    const planResponseBasis = id => responseInputOf(planById(id))?.basis ?? null;
+    function planResponseCutoff(plan) {
+        const origin = plan.chat_key;
+        return historyOf(origin).where({ origin, pos: plan.anchor_pos, fp: plan.anchor_fp, sid: plan.anchor_sid, anchor: 'floor' });
+    }
+    const responseStillLive = (records, chatKey, basis) => basis == null || responseBasisLive(api, records, chatKey, basis);
+    const samePlanResponseBasis = (before, after) => JSON.stringify(before ?? null) === JSON.stringify(after ?? null);
+    const lateResponseInput = () => Object.assign(new Error('plan_late：回应依据已改变，请用当前外援包或重新规划'), { status: 409, responseLate: true });
+    function setPlanBrief(id, brief, responseBasis) {
+        const input = responseInputOf(planById(id));
+        const basis = responseBasis === undefined ? input?.basis ?? null : responseBasis;
+        const first = input?.first ?? null;
+        q('update plans set brief = ?, response_input = ? where id = ?').run(brief,
+            basis == null && first == null ? null : JSON.stringify({ basis, first, firstVersion: input?.firstVersion ?? null }), id);
+    }
+    function planDirectInput(id) {
+        const plan = planById(id), input = responseInputOf(plan);
+        const row = q("select payload from handoffs where kind = 'plan' and key = ? and chat_key = ? order by id limit 1").get(String(id), plan.chat_key);
+        const packet = fromJson(row?.payload);
+        // 旧工具只交规划号，按首发外援包核对。尚未出包时看初次请求的依据。
+        const responseBasis = packet ? packet.meta?.responseBasis ?? null : input?.first ?? null;
+        const version = packet ? packet.meta?.inputVersion ?? null : input?.firstVersion ?? null;
+        const brief = packet?.user ?? plan.brief;
+        if (!samePlanResponseBasis(responseBasis, input?.basis)
+            || (version && (version.schedule !== planSchedule(plan) || version.digest !== briefDigest(brief)))) throw lateResponseInput();
+        return { brief, responseBasis, version };
+    }
+    function requireLegacyPlanResponse(plan, records, readBasis) {
+        const through = planResponseCutoff(plan);
+        const facts = readResponseFacts(api, records, plan.chat_key, { through: through ?? Infinity });
+        const answered = [...facts.values()].filter(fact => fact.accepted || fact.refused
+            || fact.choices.length || fact.parts?.some(part => part.accepted || part.refused));
+        if (!answered.length) return;
+        // 只用新简报找相交范围。未绑定的旧答案不能取得新简报的依据。
+        const basis = readBasis(through);
+        if (!basis || answered.some(fact => basis.menuIds.includes(fact.menu))) throw lateResponseInput();
+    }
     // 还在等人写的；要它的那段已经删掉了的，顺手撤回。
     function stillWanted(plan) {
         const h = historyOf(plan.chat_key), b = basisOf(plan);
@@ -1740,11 +1816,16 @@ export function openStore(file) {
         return q("select * from plans where status = 'requested' order by id").all().filter(stillWanted)
             .map(({ id, chat_key, reason, story_day, provider, created_at }) => ({ id, chat_key, reason, story_day, provider, created_at }));
     }
-    function requestPlan({ chatKey, storyDay, reason, provider, brief, basis = null, anchor = null, rerollOf = null }) {
+    function requestPlan({ chatKey, storyDay, reason, provider, brief, responseBasis = null, basis = null, anchor = null, rerollOf = null }) {
         const h = historyOf(chatKey);
-        const pos = anchor?.pos ?? h.last, sid = h.sidFor(pos, anchor?.fp ?? h.lastFp);
-        const id = Number(q("insert into plans(chat_key, status, reason, story_day, provider, brief, anchor_pos, anchor_fp, anchor_sid, created_at) values (?, 'requested', ?, ?, ?, ?, ?, ?, ?, ?)")
-            .run(chatKey, reason, storyDay, provider, brief, pos, anchor?.fp ?? h.lastFp, sid, now()).lastInsertRowid);
+        const pos = anchor?.pos ?? h.last, fp = anchor?.fp ?? h.lastFp, sid = h.sidFor(pos, fp);
+        const firstVersion = responseBasis == null ? null : {
+            schedule: planSchedule({ chat_key: chatKey, reason, anchor_pos: pos, anchor_fp: fp, anchor_sid: sid }, rerollOf),
+            digest: briefDigest(brief),
+        };
+        const id = Number(q("insert into plans(chat_key, status, reason, story_day, provider, brief, anchor_pos, anchor_fp, anchor_sid, created_at, response_input) values (?, 'requested', ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .run(chatKey, reason, storyDay, provider, brief, pos, fp, sid, now(),
+                responseBasis == null ? null : JSON.stringify({ basis: responseBasis, first: responseBasis, firstVersion })).lastInsertRowid);
         if (basis && Number.isInteger(basis.pos) && basis.fp) setMeta(`plan_basis:${id}`, JSON.stringify({ pos: basis.pos, fp: basis.fp, sid: h.sidFor(basis.pos, basis.fp) ?? undefined }));
         if (rerollOf != null) setMeta(`replan_of:${id}`, String(rerollOf));
         return id;
@@ -1790,7 +1871,8 @@ export function openStore(file) {
         const key = flightKey(owner, plan.id);
         if (planFlights.has(key)) return null;
         const id = randomUUID();
-        q('update plan_attempts set repairable = 0 where plan_id = ?').run(plan.id);
+        // 外援和旧直交先核实它拿的是哪份题，通过后才结束已有的修格式入口。
+        if (entry !== 'handoff') clearPlanRepair(plan.id);
         q("insert into plan_attempts(id,plan_id,node_id,chat_key,entry,source,model,thinks,brief_chars,stage,status,started_at) values (?,?,?,?,?,?,?,?,?,'发出','running',?)")
             .run(id, plan.id, nodeOf(plan.id), owner, ['auto','button','supplement','handoff','repair'].includes(entry) ? entry : 'auto', safePlanSource(source) ?? (['handoff','repair','supplement'].includes(entry) ? entry : safePlanSource(getMeta(`plan_source:${plan.id}`))) ?? safePlanSource(entry) ?? 'auto', typeof model === 'string' ? model.slice(0, 200) : null, thinks ? 1 : 0, Math.max(0, Number(briefChars) || 0), now());
         planFlights.set(key, { id, planId: plan.id, supplement, started: Date.now() });
@@ -1801,6 +1883,26 @@ export function openStore(file) {
         if (!attempt || attempt.status !== 'running') return false;
         const flight = activePlanAttempt(attempt.chat_key, attempt.plan_id), plan = planById(attempt.plan_id);
         return flight?.id === id && !!plan && (flight.supplement ? plan.status === 'ready' && lastReadyPlan(attempt.chat_key)?.id === plan.id : stillWanted(plan) && plan.status === 'requested' && lastPlan(plan.chat_key)?.id === plan.id);
+    }
+    const clearPlanRepair = id => q('update plan_attempts set repairable = 0 where plan_id = ?').run(id);
+    const planAttemptInput = id => fromJson(q('select response_input from plan_attempts where id = ?').get(id)?.response_input);
+    function bindPlanAttemptInput(id, brief, responseBasis, original = null, version = null) {
+        const planId = q('select plan_id from plan_attempts where id = ?').get(id)?.plan_id;
+        if (planId == null) return;
+        const input = original ?? { basis: responseBasis ?? null, ...(version ?? planInputVersion(planId, brief)) };
+        q("update plan_attempts set response_input = ? where id = ? and status = 'running' and response_input is null")
+            .run(JSON.stringify(input), id);
+    }
+    function planInputLive(attempt, records, brief) {
+        const input = fromJson(attempt.response_input);
+        return (!input?.digest || brief === undefined || input.digest === briefDigest(brief))
+            && (!input?.schedule || input.schedule === planSchedule(planById(attempt.plan_id)))
+            && responseStillLive(records, attempt.chat_key, input?.basis);
+    }
+    function requirePlanAttemptInput(id, records, brief) {
+        if (!ownsPlanAttempt(id)) throw Object.assign(new Error('plan_late：迟到作废'), { status: 409 });
+        const attempt = q('select chat_key, plan_id, response_input from plan_attempts where id = ?').get(id);
+        if (!planInputLive(attempt, records, brief)) throw lateResponseInput();
     }
     function updatePlanAttempt(id, meta = {}) {
         const columns = { stage: 'stage', outputChars: 'output_chars', internalRetries: 'internal_retries', finishReason: 'finish_reason', briefChars: 'brief_chars', repairable: 'repairable', repairError: 'repair_error', repaired: 'repaired' };
@@ -1830,11 +1932,12 @@ export function openStore(file) {
         const row = q('select * from plan_attempts where chat_key = ? and id = ?').get(chatKey, id);
         return row ? { attemptId: row.id, planId: row.plan_id, partial: row.partial ?? '', continuation: row.continuation ?? '', kind: row.partial_kind } : null;
     }
-    function planRepairCandidate(chatKey) {
+    function planRepairCandidate(chatKey, liveWithRecords) {
         const plan = lastPlan(chatKey);
         if (!plan || plan.status !== 'requested') return null;
         const row = q('select * from plan_attempts where chat_key = ? and plan_id = ? and repairable = 1 order by rowid desc limit 1').get(chatKey, plan.id);
-        return row ? { ...planAttemptText(chatKey, row.id), reason: row.repair_error } : null;
+        if (!row || (liveWithRecords !== undefined && !planInputLive(row, liveWithRecords, plan.brief))) return null;
+        return { ...planAttemptText(chatKey, row.id), reason: row.repair_error };
     }
     function finishPlanAttempt(id, { status = 'done', failure = null, ...meta } = {}) {
         updatePlanAttempt(id, meta);
@@ -1922,48 +2025,89 @@ export function openStore(file) {
         for (const pair of people) q('insert into intimate_stops(chat_key,people,story_day,place,part,pos,fp) values (?,?,?,?,?,?,?)').run(chatKey, JSON.stringify(pair), scene.day, scene.place, scene.part, h.last, h.lastFp);
     }
     const intimateStopsOf = chatKey => intimateEvents('intimate_stops', chatKey);
-    function submitPlan(id, args) {
+    function submitPlan(id, args, { attempt = null, records = null, brief } = {}) {
+        if (attempt != null) {
+            if (q('select plan_id from plan_attempts where id = ?').get(attempt)?.plan_id !== id) throw lateResponseInput();
+            requirePlanAttemptInput(attempt, records, brief);
+        }
         const rerollOf = Number(getMeta(`replan_of:${id}`)) || null;
         return rerollOf ? tx(() => submitPlanCore(id, args, rerollOf)) : submitPlanCore(id, args);
     }
     // 只认当前窗口仍看得见、没有被改掉的事实。菜单结果另查真正落下的「碰上的事」，
     // 单靠 shown/used 的菜单步骤不能证明那件事已有结果。
-    function menuEvidenceRecords(chatKey, { through = Infinity } = {}) {
+    function menuEvidenceRecords(chatKey, { through = Infinity, excludeRefusalProjection = false } = {}) {
         externalVersion();
         // store 也供不启用记账的宿主使用；不在读口建表。
         if (!q("select 1 from sqlite_master where type = 'table' and name = 'records'").get()) return [];
-        return memo('menu_evidence', `${chatKey}|${through}`, () => {
-            const messages = currentMessages(chatKey).filter(m => m.pos <= through), check = sourceReader(chatKey);
-            const rows = sourceRows(db, chatKey, { through }).rows
-                .map(r => ({ ...r, quotes: fromJson(r.quotes) ?? [], audience: fromJson(r.audience) ?? [],
+        return memo('menu_evidence', `${chatKey}|${through}|${excludeRefusalProjection}`, () => {
+            const messages = currentMessages(chatKey).filter(m => m.pos <= through), check = sourceReader(chatKey, { through, excludeRefusalProjection });
+            const { rows: candidates, refusalLinked } = sourceRows(db, chatKey, { through, excludeRefusalProjection });
+            const rows = candidates.map(r => ({ ...r, quotes: fromJson(r.quotes) ?? [], audience: fromJson(r.audience) ?? [],
                     known: fromJson(r.known) ?? [], matter: fromJson(r.matter), life: fromJson(r.life), promise: fromJson(r.promise) }));
             const copies = legacyMenuCopies(db, chatKey);
             const visible = rows.filter(r => !copies.has(r.id) && (!r.source_basis || check(r.source_basis)) && !r.known.some(k => k?.basis && !check(k.basis)));
             const audienceFor = memo('record_audience', chatKey, () => recordAudienceFor(db, chatKey, setupKeyOf));
             for (const r of visible) r.audience = audienceFor(r);
-            const links = q(`select l.* from record_links l join chats c on c.story_id = l.story_id where c.key = ?`).all(chatKey);
+            const links = q(`select l.* from record_links l join chats c on c.story_id = l.story_id where c.key = ?`).all(chatKey)
+                .filter(l => !refusalLinked?.has(l.from_id));
             return currentMenuRecords({ visible, messages, links, through });
         });
     }
-    function causeFor(chatKey, cause) {
+    function causeFor(chatKey, cause, options) {
         if (!cause || !['record', 'menu_result'].includes(cause.type) || !Number.isSafeInteger(cause.id) || cause.id <= 0) return null;
-        const rows = menuEvidenceRecords(chatKey);
+        const rows = menuEvidenceRecords(chatKey, options);
         if (cause.type === 'record') return rows.find(r => r.id === cause.id) ?? null;
         const happened = new Set(rows.filter(r => r.type === '做' && r.matter?.menu === cause.id && !r.matter?.kind).map(r => r.id));
         return rows.find(r => r.type === '了结' && r.outcome && happened.has(r.idea_ref)) ?? null;
     }
-    function putMenuContract(id, item) {
-        if (item.contract === 1 || item.access) setMeta(`menu_contract:${id}`, JSON.stringify({ version: 1, conditions: item.conditions ?? [],
-            ...(item.contract !== 1 ? { legacy: true } : {}), ...(item.access ? { access: item.access } : {}) }));
+    function responsePartsForWrite(item) {
+        const parts = item[PARSED_RESPONSE_PARTS];
+        return parts && fullResponse(parts) === item.respond ? parts : null;
     }
-    function readMenuContract(m) {
+    function menuOwnerAtWrite(chatKey) {
+        const storedMembers = fromJson(requireChat(chatKey).members);
+        const members = Array.isArray(storedMembers) ? storedMembers.filter(m => isCard({ avatar: m?.avatar })) : [];
+        const choices = fromJson(getMeta(`card_choices:${chatKey}`)) ?? {};
+        const byAvatar = new Map(getCast(setupKeyOf(chatKey)).map(person => [person.avatar, person]));
+        for (const member of members) {
+            const old = byAvatar.get(member.avatar);
+            byAvatar.set(member.avatar, { ...old, ...member, role: old?.role ?? member.role });
+        }
+        const roster = activeRoster([...byAvatar.values()], { choices }).filter(person => isCard({ avatar: person.avatar }));
+        return item => {
+            const ref = { name: item[PARSED_RESPONSE_INITIATOR] ?? item.who };
+            const local = resolveIdentity(roster, ref, { members, identityChoices: choices });
+            const owner = local.status === 'unmatched' ? resolveIdentity(roster, ref, { identityChoices: choices }) : local;
+            return owner.person?.avatar ?? null;
+        };
+    }
+    function putMenuContract(id, item, responseParts, responseOwner, echoes = null, echoWrite = null) {
+        const body = item.contract === 1 || item.access || responseParts ? { version: 1, conditions: item.conditions ?? [] } : {};
+        setMeta(`menu_contract:${id}`, JSON.stringify({ ...body, responseOwner,
+            ...(item.contract !== 1 ? { legacy: true } : {}), ...(item.access ? { access: item.access } : {}),
+            ...(responseParts ? { responseParts } : {}), ...(echoes?.length ? { echoes } : {}), ...echoWrite }));
+    }
+    function readMenuContract(m, { responsePartsOnly = false, responseHistory = false } = {}) {
         const contract = fromJson(getMeta(`menu_contract:${m.id}`));
-        if (contract?.version !== 1) return;
+        if (responseHistory && contract && Object.hasOwn(contract, 'responseOwner')) m.responseOwner = contract.responseOwner;
+        const responseParts = contract?.version === 1 && Array.isArray(contract.responseParts);
+        if (contract?.version !== 1 || (responsePartsOnly && !responseParts)) return false;
         if (!contract.legacy) { m.contract = 1; m.conditions = contract.conditions; }
         if (contract.access?.onlyPlayer === true || contract.access?.actionUnverified === true) m.access = contract.access;
+        if (responseParts) bindResponsePartsVersion(m, contract.responseParts);
+        return responseParts;
     }
-    function recordEvidenceLive(chatKey, record) {
-        const current = menuEvidenceRecords(chatKey).find(r => r.id === record?.id);
+    // 私有读取。未存身份的旧主管证据与明确未决的规划分开处理。
+    function menuResponseOwner(id) {
+        return fromJson(getMeta('menu_contract:' + id))?.responseOwner;
+    }
+    function menuResponseParts(menu) {
+        const contract = fromJson(getMeta(`menu_contract:${menu.id}`));
+        const parts = contract?.version === 1 ? contract.responseParts : null;
+        return Array.isArray(parts) && matchesResponsePartsVersion(menu, parts) ? parts : null;
+    }
+    function recordEvidenceLive(chatKey, record, options) {
+        const current = menuEvidenceRecords(chatKey, options).find(r => r.id === record?.id);
         return !!current && current.text === record.text && sameText(current.fp, record.fp)
             && (!record.version || menuRecordVersion(current) === record.version);
     }
@@ -2042,11 +2186,13 @@ export function openStore(file) {
         // 只看新规划落账以后还留着的旧件（旧规划没放出来的本来就由新规划接手，见 menuOf；这里收的是还挂着的口袋、局势排的后续）
         // 规划者答过的旧件照它的答办，不再按这条猜
         (rerollOf ? (fn => fn()) : tx)(() => {
+            const ownerOf = menuOwnerAtWrite(plan.chat_key);
             const ins = q(`insert into menu(plan_id, chat_key, who, title, surface, respond, sink, fit, weight, know, line, after_title, motif, promise_ref, offscreen, ready_day, updated_at, entry, place, goer, errand, origin, signpost, cause_ref, entry_basis, ${CELL_COLS}) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${CELL_MARKS})`);
             for (const m of items) {
-                const itemId = ins.run(id, plan.chat_key, m.who, m.title, m.surface, m.respond, m.sink || null, m.fit || null, m.weight || null, m.know || null, m.line || null, m.after || null, m.motif || null, m.promiseRef ?? null, m.offscreen ? 1 : 0, plan.story_day + m.afterDays, now(), m.entry ?? null, m.place || null, m.goer || null, m.errand || null, m.origin || null, m.signpost || null, causeFor(plan.chat_key, m.cause) ? JSON.stringify(m.cause) : null, m.entryBasis ? JSON.stringify(m.entryBasis) : null, ...cellValues(m)).lastInsertRowid;
+                const parts = responsePartsForWrite(m);
+                const itemId = ins.run(id, plan.chat_key, m.who, m.title, m.surface, parts ? publicResponse(parts) : m.respond, m.sink || null, m.fit || null, m.weight || null, m.know || null, m.line || null, m.after || null, m.motif || null, m.promiseRef ?? null, m.offscreen ? 1 : 0, plan.story_day + m.afterDays, now(), m.entry ?? null, m.place || null, m.goer || null, m.errand || null, m.origin || null, m.signpost || null, causeFor(plan.chat_key, m.cause) ? JSON.stringify(m.cause) : null, m.entryBasis ? JSON.stringify(m.entryBasis) : null, ...cellValues(m)).lastInsertRowid;
                 if (m.showCondition) setMeta(`menu_condition:${itemId}`, String(m.showCondition).slice(0, 120));
-                putMenuContract(itemId, m);
+                putMenuContract(itemId, m, parts, ownerOf(m));
             }
             q("update plans set status = 'ready', goal = ?, node = ?, bring_next = ?, raw = ?, ready_at = ? where id = ?").run(goal ?? null, node ? JSON.stringify(node) : null, JSON.stringify(bringNext ?? []), raw ?? null, now(), id);
             q('update notes set used_in_plan = ? where chat_key = ? and kind = ? and used_in_plan is null').run(id, plan.chat_key, '聊');
@@ -2078,7 +2224,7 @@ export function openStore(file) {
         return menuOf(plan.chat_key);
     }
     // 给眼下这份规划补几件（角色起的新念头，D-107）：挂在 at 那条消息上；从 storyDay 起算第几天后。
-    function appendMenu(planId, items, { chatKey, storyDay, at, intimateProgress = [], source = null, removedTitles = [] }) {
+    function appendMenu(planId, items, { chatKey, storyDay, at, intimateProgress = [], source = null, removedTitles = [], echoSources = null, echoThrough = at?.pos ?? Infinity }) {
         if (typeof chatKey !== 'string' || !chatKey) throw new Error('chat_key_required');
         const plan = planById(planId);
         if (!plan || plan.status !== 'ready') throw Object.assign(new Error('plan_not_ready'), { status: 409 });
@@ -2086,13 +2232,25 @@ export function openStore(file) {
         const h = historyOf(chatKey);
         if (!at || !Number.isInteger(at.pos) || at.pos > h.last || at.pos < -1 || (at.pos === -1 && (h.last !== -1 || at.fp != null)) || !h.sees(chatKey, at.pos, at.fp, h.sidFor(at.pos, at.fp), 'version')) throw new Error('invalid_menu_anchor');
         items = acceptMenuChains(chatKey, planId, items, menuOf(chatKey), removedTitles);
+        const refs = items.flatMap(item => echoSources?.get(item) ?? []);
         tx(() => {
+            const echoLive = menuEchoReader(chatKey, refs, echoThrough);
+            if (refs.some(ref => !echoLive(ref))) throw new Error('plan_late：短拍回响依据已变');
+            const refusalEcho = ref => echoLive(ref)?.refusal_aftermath?.length > 0;
+            const echoWrite = refs.some(refusalEcho) ? { echoEventFloor: planEchoEventFloor() } : null;
+            if (echoWrite && !h.sidFor(at.pos, at.fp)) {
+                const anchor = q('select sent_at, sw from chat_seq where chat_key = ? and pos = ?').get(chatKey, at.pos);
+                echoWrite.echoAnchor = { sentAt: anchor?.sent_at ?? null, sw: anchor?.sw ?? null };
+            }
+            const ownerOf = menuOwnerAtWrite(chatKey);
             const ins = q(`insert into menu(plan_id, chat_key, who, title, surface, respond, sink, fit, weight, know, line, after_title, motif, promise_ref, offscreen, ready_day, anchor_pos, anchor_fp, anchor_sid, updated_at, entry, place, goer, errand, origin, signpost, cause_ref, entry_basis, ${CELL_COLS}) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${CELL_MARKS})`);
             for (const m of items) {
-                const id = ins.run(planId, chatKey, m.who, m.title, m.surface, m.respond, m.sink || null, m.fit || null, m.weight || null, m.know || null, m.line || null, m.after || null, m.motif || null, m.promiseRef ?? null, m.offscreen ? 1 : 0, storyDay + m.afterDays, at.pos, at.fp, h.sidFor(at.pos, at.fp), now(), m.entry ?? null, m.place || null, m.goer || null, m.errand || null, m.origin || null, m.signpost || null, causeFor(chatKey, m.cause) ? JSON.stringify(m.cause) : null, m.entryBasis ? JSON.stringify(m.entryBasis) : null, ...cellValues(m)).lastInsertRowid;
+                const parts = responsePartsForWrite(m);
+                const id = ins.run(planId, chatKey, m.who, m.title, m.surface, parts ? publicResponse(parts) : m.respond, m.sink || null, m.fit || null, m.weight || null, m.know || null, m.line || null, m.after || null, m.motif || null, m.promiseRef ?? null, m.offscreen ? 1 : 0, storyDay + m.afterDays, at.pos, at.fp, h.sidFor(at.pos, at.fp), now(), m.entry ?? null, m.place || null, m.goer || null, m.errand || null, m.origin || null, m.signpost || null, causeFor(chatKey, m.cause) ? JSON.stringify(m.cause) : null, m.entryBasis ? JSON.stringify(m.entryBasis) : null, ...cellValues(m)).lastInsertRowid;
                 if (source) setMeta(`event_source:${id}`, JSON.stringify(source));
                 if (m.showCondition) setMeta(`menu_condition:${id}`, String(m.showCondition).slice(0, 120));
-                putMenuContract(id, m);
+                const echoes = echoSources?.get(m);
+                putMenuContract(id, m, parts, ownerOf(m), echoes, echoes?.some(refusalEcho) ? echoWrite : null);
             }
             if (items.length) putIntimateProgress(chatKey, intimateProgress, { planId, storyDay, at });
         });
@@ -2138,19 +2296,27 @@ export function openStore(file) {
         return chain;
     }
     // 来源步骤与菜单折叠共用同一份日志存续判断，不递归读取 menuOf/visible。"新规划接手"那一步只留痕，不参与回放（T173）。
-    function sourceMenuSteps(chatKey, items, plans, { speaker = null, settledOnly = false, logUpTo = null, rawBasis = false } = {}, h = historyOf(chatKey), live = new Set(plans.map(p => p.id)), replaced = new Set()) {
+    function sourceMenuSteps(chatKey, items, plans, { speaker = null, settledOnly = false, logUpTo = null, rawBasis = false, through = Infinity, responseHistory = false } = {}, h = historyOf(chatKey), live = new Set(plans.map(p => p.id)), replaced = new Set()) {
         const info = q(`select s.pos, m.is_user, m.speaker, m.name from chat_seq s join chats c on c.key = s.chat_key
                          join messages m on m.story_id = c.story_id and m.fp = s.fp where s.chat_key = ? order by s.pos`).all(chatKey);
         const his = hisReply;
+        const atFloor = s => h.where({ origin: s.chat_key, pos: s.pos, fp: s.fp, sid: s.sid, anchor: 'floor' });
         const replied = s => {
             if (!s.pending) return true;
-            const next = info[s.pos + 1];
+            const pos = responseHistory ? atFloor(s) : s.pos;
+            const next = pos == null ? null : info[pos + 1];
+            if (responseHistory && next?.pos > through) return false;
             if (!next) return !settledOnly && (!speaker || speaker === s.by_name);
             return his(next, s.by_name);
         };
         const ids = plans.map(p => p.id), marks = ids.map(() => '?').join(', ');
         const messages = currentMessages(chatKey);
-        const logs = q(`select l.* from menu_log l join menu m on m.id = l.item_id where m.plan_id in (${marks}) and l.status not in (${TRACE_ONLY}) order by l.id`).all(...ids);
+        const rows = q(`select l.* from menu_log l join menu m on m.id = l.item_id where m.plan_id in (${marks}) and l.status not in (${TRACE_ONLY}) order by l.id`).all(...ids);
+        // 先按共同历史里的实际楼位截日志，后续逐条回放仍走原有来源守卫。
+        const logs = through === Infinity ? rows : rows.filter(s => {
+            const pos = h.where({ origin: s.chat_key, pos: s.pos, fp: s.fp, sid: s.sid, anchor: 'floor' });
+            return pos != null && pos <= through;
+        });
         const proofs = new Map(logs.map(s => [s.id, fromJson(getMeta(`menu_proof:${s.id}`))]));
         const baseLive = s => (s.by_plan == null || (live.has(s.by_plan) && !replaced.has(s.by_plan))) && (logUpTo == null || s.id <= logUpTo) && h.sees(s.chat_key, s.pos, s.fp, s.sid, 'floor') && (rawBasis || (proofs.get(s.id)?.timeBasis ? timeProofLive(chatKey, proofs.get(s.id).timeBasis) : basisLive(chatKey, s.pos, s.story_day, s.basis_part))) && replied(s);
         const shownLive = (s, p) => shownMenuProofLive(items.find(m => m.id === s.item_id), s, p, messages);
@@ -2164,37 +2330,228 @@ export function openStore(file) {
         });
         return { steps, logs, proofs };
     }
-    function menuOf(chatKey, { speaker = null, settledOnly = false, logUpTo = null, all = false, replacing = null } = {}) {
-        const opts = { speaker, settledOnly, logUpTo, all, replacing };
-        const key = `${chatKey}|${speaker ?? ''}|${settledOnly ? 1 : 0}|${logUpTo ?? ''}|${all ? 1 : 0}|${replacing ?? ''}`;
+    let readPlanEchoes = null;
+    const setPlanEchoReader = reader => { readPlanEchoes = reader; memoStore.clear(); };
+    const menuEchoContract = id => fromJson(getMeta(`menu_contract:${id}`));
+    const echoKey = ({ origin, id, version }) => JSON.stringify([origin, id, version]);
+    const planEchoEventFloor = () => q('select coalesce(max(id), 0) id from events').get().id;
+    const planEchoBounds = (chatKey, history) => memo('plan_echo_bounds', chatKey, () => situationReceiptBounds(db, history.limits));
+
+    function commitPlanEchoConsumptions(chatKey, rows, writeEvaluation) {
+        return tx(() => {
+            const key = `situation_echo_consumptions:${chatKey}`;
+            const previous = JSON.parse(getRawMeta(key) ?? '[]');
+            const keyOf = ({ echo, at }) => JSON.stringify([echoKey(echo), at.sid ?? [at.pos, at.fp, at.sentAt, at.sw]]);
+            const seen = new Set(previous.map(keyOf));
+            const fresh = rows.filter(row => !seen.has(keyOf(row)));
+            if (fresh.length) {
+                const eventFloor = planEchoEventFloor();
+                setMeta(key, JSON.stringify([...previous, ...fresh.map(row => ({ ...row, eventFloor }))]));
+            }
+            return writeEvaluation();
+        });
+    }
+
+    function planEchoConsumptions(chatKey, { through = Infinity, messages = currentMessages(chatKey) } = {}) {
+        const history = historyOf(chatKey), bounds = planEchoBounds(chatKey, history);
+        const byPos = new Map(messages.map(message => [message.pos, message]));
+        let exactHistory;
+        return history.keys.flatMap(consumer => {
+            const rows = fromJson(getRawMeta(`situation_echo_consumptions:${consumer}`));
+            if (!Array.isArray(rows)) return [];
+            return rows.flatMap(({ echo, at, eventFloor }) => {
+                if (!echo || !at || !Number.isSafeInteger(eventFloor) || eventFloor < 0 || eventFloor >= (bounds.get(consumer) ?? Infinity)) return [];
+                let pos;
+                if (at.sid) pos = history.where({ origin: consumer, ...at, anchor: 'floor' });
+                else if (consumer === chatKey) pos = messageIn(messages, at)?.pos;
+                else if (at.sentAt) {
+                    exactHistory ??= situationReceiptIndex({ messages, limits: history.limits, bounds });
+                    pos = situationReceiptMessage(exactHistory, { ...at, chatKey: consumer, eventFloor }, through)?.pos;
+                }
+                const message = byPos.get(pos);
+                return message && !message.hidden && pos <= through ? [{ echo, pos }] : [];
+            });
+        });
+    }
+
+    function menuEchoReader(chatKey, refs, through) {
+        const live = new Map();
+        for (const [origin, group] of Map.groupBy(refs, ref => ref.origin)) {
+            for (const echo of readPlanEchoes?.(chatKey, { origin, through, ids: new Set(group.map(ref => ref.id)), includeUsed: true }) ?? [])
+                live.set(echoKey(echo), echo);
+        }
+        return ref => live.get(echoKey(ref));
+    }
+    function candidateEchoSources(id) {
+        const source = fromJson(getMeta(`event_source:${id}`));
+        const ids = [id, ...(source?.menuStatus ? [source.menu] : [])];
+        return ids.flatMap(id => {
+            const refs = menuEchoContract(id)?.echoes;
+            return refs?.length ? [{ id, refs }] : [];
+        });
+    }
+    function menuFloor(item, history) {
+        return item.anchor_pos == null ? -1 : history.where({ origin: item.chat_key, pos: item.anchor_pos,
+            fp: item.anchor_fp, sid: item.anchor_sid, anchor: 'floor' });
+    }
+    function menuEchoSourcesLive(chatKey, sources, { through, history = historyOf(chatKey), live = null }) {
+        const floorsLive = sources.every(({ id }) => {
+            const item = q('select id, plan_id, chat_key, anchor_pos, anchor_fp, anchor_sid from menu where id = ?').get(id);
+            const plan = item && planById(item.plan_id);
+            if (plan?.status !== 'ready' || !planSeen(history, plan) || !planWithin(plan, history, through)) return false;
+            const pos = menuFloor(item, history);
+            if (pos == null || pos > through) return false;
+            const { echoEventFloor, echoAnchor } = menuEchoContract(id) ?? {};
+            if (echoEventFloor === undefined) return true;
+            const bounds = planEchoBounds(chatKey, history);
+            if (!Number.isSafeInteger(echoEventFloor) || echoEventFloor < 0
+                || echoEventFloor >= (bounds.get(item.chat_key) ?? Infinity)) return false;
+            if (item.chat_key === chatKey || item.anchor_sid) return true;
+            if (!echoAnchor?.sentAt) return false;
+            const index = memo('plan_echo_receipt_index', chatKey, () => situationReceiptIndex({
+                messages: memo('messages', chatKey, () => readMessages(chatKey)).rows, limits: history.limits, bounds,
+            }));
+            return !!situationReceiptMessage(index, { ...echoAnchor, chatKey: item.chat_key, eventFloor: echoEventFloor,
+                pos: item.anchor_pos, fp: item.anchor_fp }, through);
+        });
+        if (!floorsLive) return false;
+        live ??= menuEchoReader(chatKey, sources.flatMap(source => source.refs), through);
+        return sources.every(({ refs }) => refs.every(live));
+    }
+    function filterMenuEchoes(chatKey, items, through, history = historyOf(chatKey)) {
+        const bound = new Map();
+        for (const item of items) {
+            const sources = candidateEchoSources(item.id);
+            if (sources.length) bound.set(item.id, sources);
+        }
+        if (!bound.size) return items;
+        const live = menuEchoReader(chatKey, [...bound.values()].flatMap(sources => sources.flatMap(source => source.refs)), through);
+        return items.filter(item => {
+            const sources = bound.get(item.id);
+            if (!sources) return true;
+            const pos = menuFloor(item, history);
+            return pos != null && pos <= through && menuEchoSourcesLive(chatKey, sources, { through, history, live });
+        });
+    }
+    const planEchoMenuVersion = menu => menu.filter(item => candidateEchoSources(item.id).length).map(item => item.id).join(',');
+
+    function menuOf(chatKey, { speaker = null, settledOnly = false, logUpTo = null, all = false, replacing = null, readOnly = false, through = Infinity } = {}) {
+        if (readPlanEchoes) externalVersion();
+        const opts = { speaker, settledOnly, logUpTo, all, replacing, readOnly, through };
+        const key = `${chatKey}|${speaker ?? ''}|${settledOnly ? 1 : 0}|${logUpTo ?? ''}|${all ? 1 : 0}|${replacing ?? ''}|${readOnly ? 1 : 0}|${through}`;
         return memo('menu', key, () => readMenuOf(chatKey, opts), list => list.map(m => ({ ...m })));
     }
-    function menuAppearances(chatKey, { logUpTo = null } = {}) {
-        return readMenuOf(chatKey, { logUpTo, settledOnly: true, appearances: true });
+    function menuAppearances(chatKey, { logUpTo = null, through = Infinity } = {}) {
+        return readMenuOf(chatKey, { logUpTo, through, settledOnly: true, appearances: true });
     }
-    function readMenuOf(chatKey, { speaker = null, settledOnly = false, logUpTo = null, all = false, replacing = null, appearances = false } = {}) {
+    function responseMenuHistory(chatKey, { through = Infinity, menuIds = null, includeStaged = false, excludeRefusalProjection = false } = {}) {
+        return readMenuOf(chatKey, { all: true, readOnly: true, settledOnly: true, responseHistory: true, through, menuIds, includeStaged, excludeRefusalProjection });
+    }
+
+    function responseStagedSteps(history, through) {
+        const branchTime = q("select at from events where kind = 'branch' and chat_key = ? order by id limit 1");
+        const read = q("select item_id, pos, fp, sid, why, created_at from menu_log where status = 'response_given' and chat_key = ? order by id");
+        let until = null;
+        const stage = [];
+        for (const origin of history.keys) {
+            for (const step of read.all(origin)) {
+                if (until != null && step.created_at >= until || !step.sid || !step.fp) continue;
+                const pos = history.where({ origin, pos: step.pos, fp: step.fp, sid: step.sid, anchor: 'text' });
+                if (pos != null && pos <= through) stage.push({ ...step, pos });
+            }
+            const cut = branchTime.get(origin)?.at;
+            if (!cut) break;
+            if (until == null || cut < until) until = cut;
+        }
+        return Map.groupBy(stage, step => step.item_id);
+    }
+    function readMenuOf(chatKey, { speaker = null, settledOnly = false, logUpTo = null, all = false, replacing = null, appearances = false, readOnly = false, through = Infinity, responseHistory = false, menuIds = null, includeStaged = false, excludeRefusalProjection = false } = {}) {
         const h = historyOf(chatKey);
-        const plans = plansOf(chatKey, h).filter(p => p.status === 'ready');
+        const plans = plansOf(chatKey, h).filter(p => p.status === 'ready' && planWithin(p, h, through));
         if (!plans.length) return appearances ? { used: [], shown: [] } : [];
         const live = new Set(plans.map(p => p.id)), replaced = new Set();
         for (const p of plans) for (const old of rerollChain(Number(getMeta(`replan_of:${p.id}`)), live)) replaced.add(old);
         // replacing 只供已校验替换目标的落账预读；真实读法仅认锚点/basis 仍有效的 ready 规划。
         if (replacing != null) for (const old of rerollChain(replacing, live)) replaced.add(old);
         const ids = plans.map(p => p.id), marks = ids.map(() => '?').join(', ');
-        const items = q(`select * from menu where plan_id in (${marks}) order by id`).all(...ids)
-            .filter(m => menuItemLive(chatKey, m, h));
+        const requested = menuIds == null ? null : new Set(menuIds);
+        const checkSource = sourceReader(chatKey, { through, excludeRefusalProjection, checkPlanEchoes: excludeRefusalProjection });
+        const catalog = q(`select * from menu where plan_id in (${marks}) order by id`).all(...ids);
+        const candidates = catalog.filter(m => (!requested || requested.has(m.id)) && menuItemLive(chatKey, m, h, checkSource));
+        const items = excludeRefusalProjection ? candidates : filterMenuEchoes(chatKey, candidates, through, h);
+        const liveIds = new Set(items.map(item => item.id));
+        const hiddenEchoMenus = new Set(candidates.filter(item => !liveIds.has(item.id)).map(item => item.id));
+        if (!excludeRefusalProjection) for (const item of catalog) {
+            if (liveIds.has(item.id) || !candidateEchoSources(item.id).length) continue;
+            const pos = menuFloor(item, h) ?? item.anchor_pos;
+            const limit = h.limits.get(item.chat_key);
+            if (limit != null && pos <= through && pos < limit) hiddenEchoMenus.add(item.id);
+        }
+        const byTitle = hiddenEchoMenus.size ? Map.groupBy(catalog.filter(item => {
+            if (!hiddenEchoMenus.has(item.id)) return false;
+            // 分叉后才写入的父窗追加从未进入本窗，不能占住这里的同题前件。
+            const floor = menuEchoContract(item.id)?.echoEventFloor;
+            return floor === undefined || floor < (planEchoBounds(chatKey, h).get(item.chat_key) ?? Infinity);
+        }), item => item.title) : null;
+        for (const item of items) {
+            if (byTitle?.get(item.after_title)?.some(prior => prior.plan_id === item.plan_id && prior.id < item.id))
+                item[ECHO_PREDECESSOR_MISSING] = true;
+        }
+        const historyMessages = responseHistory ? currentMessages(chatKey) : null;
         for (const m of items) {
-            readMenuCondition(chatKey, m, plans.find(p => p.id === m.plan_id));
+            const plan = plans.find(p => p.id === m.plan_id);
+            readMenuCondition(chatKey, m, plan);
+            if (responseHistory) {
+                const anchor = m.anchor_pos == null ? plan : m;
+                const pos = h.where({ origin: anchor.chat_key, pos: anchor.anchor_pos, fp: anchor.anchor_fp,
+                    sid: anchor.anchor_sid, anchor: 'floor' });
+                const here = historyMessages[pos];
+                if (here) {
+                    m.anchorAt = { pos, fp: here.fp };
+                    // 历史稿沿用当时落账的版本位置；正文和截止仍查原编号现在所在的楼。
+                    if (m.showCondition) bindHistoricalMenuSource(m, anchor.anchor_pos, m.anchorAt);
+                }
+            }
             readCells(m);
-            readMenuContract(m);
-            m.cause = causeFor(chatKey, fromJson(m.cause_ref)) ? fromJson(m.cause_ref) : null;
+            readMenuContract(m, { responseHistory });
+            const cause = fromJson(m.cause_ref);
+            m.cause = causeFor(chatKey, cause, { through, excludeRefusalProjection }) ? cause : null;
             m.entryBasis = fromJson(m.entry_basis);
         }
-        const { steps, logs, proofs } = sourceMenuSteps(chatKey, items, plans, { speaker, settledOnly, logUpTo }, h, live, replaced);
+        const { steps, logs, proofs } = sourceMenuSteps(chatKey, items, plans, { speaker, settledOnly, logUpTo, through, responseHistory }, h, live, replaced);
+        if (responseHistory) {
+            const messages = historyMessages.filter(m => m.pos <= through);
+            const resolve = step => h.where({ origin: step.chat_key, pos: step.pos, fp: step.fp, sid: step.sid, anchor: 'floor' });
+            const byItem = Map.groupBy(steps, step => step.item_id);
+            const stage = includeStaged ? responseStagedSteps(h, through) : null;
+            const liveMenus = items.filter(m => {
+                const source = menuSource(m);
+                return source && source.pos <= through;
+            });
+            for (const m of liveMenus) {
+                m.version = menuEvidenceVersion(m);
+                if (stage) m.responseStageSteps = stage.get(m.id) ?? [];
+                const itemSteps = (byItem.get(m.id) ?? []).filter(s => !s.pending || resolve(s) < through);
+                const isSettled = s => ['shown', 'used', 'sunk', 'void', 'expired'].includes(s.status);
+                // 重排会结束旧件的调度。实际作废仍按共同历史中的有效步骤。
+                const rerolled = s => s.by_plan != null && rerollChain(Number(getMeta(`replan_of:${s.by_plan}`)), live).has(m.plan_id);
+                const last = itemSteps.findLast(s => s.status !== 'offered' && s.status !== KEPT && !rerolled(s));
+                m.requestWithdrawn = last?.status === 'void';
+                const cycle = itemSteps.slice(itemSteps.findLastIndex(s => s.status === 'waiting') + 1);
+                const first = cycle.find(isSettled);
+                m.legacyPresentedAt = first && cycle.some(s => ['shown', 'used'].includes(s.status)) ? resolve(first) : null;
+                m.shownProofs = itemSteps.flatMap(s => {
+                    const proof = proofs.get(s.id);
+                    return shownMenuProofLive(m, s, proof, messages) ? [proof] : [];
+                });
+            }
+            return liveMenus;
+        }
         const replyMessages = items.some(m => m.access?.onlyPlayer) ? currentMessages(chatKey) : [];
         if (appearances) {
             const uses = new Map(), shown = new Map();
             for (const s of steps) {
+                if (hiddenEchoMenus.has(s.item_id)) continue;
                 if (s.status === 'waiting') { uses.delete(s.item_id); shown.delete(s.item_id); }
                 const target = s.status === 'used' ? uses : s.status === 'shown' ? shown : null;
                 if (!target || target.has(s.item_id)) continue;
@@ -2210,7 +2567,16 @@ export function openStore(file) {
         // 局势后续和明确留下的旧件，换了规划仍按原状态保留。
         const follow = m => m.motif === '后续' || m.motif === '后续·当下';
         const included = m => m.plan_id === current || ((follow(m) || m.kept_pos != null) && (m.status === 'waiting' || m.status === 'pocket')) || (m.status !== 'waiting' && !(retire && m.status === 'pocket'));
-        const verify = createMenuVerifier({ getMeta, setMeta, currentMessages, requireChat, setupOf, recordEvidenceLive, menuEvidenceRecords, readyPlans, lastReadyPlan }, chatKey);
+        // 仅推导当前材料版本，仍与会保存该版本的普通读口按同一口径核验。
+        const bounded = through < Infinity;
+        const verify = createMenuVerifier({
+            getMeta, setMeta: readOnly ? () => {} : setMeta, requireChat, setupOf,
+            currentMessages: bounded ? key => currentMessages(key).filter(m => m.pos <= through) : currentMessages,
+            menuEvidenceRecords: bounded ? key => menuEvidenceRecords(key, { through }) : menuEvidenceRecords,
+            recordEvidenceLive: bounded ? (key, r) => recordEvidenceLive(key, r, { through }) : recordEvidenceLive,
+            readyPlans: bounded ? key => readyPlans(key, { through }) : readyPlans,
+            lastReadyPlan: bounded ? key => lastReadyPlan(key, { through }) : lastReadyPlan,
+        }, chatKey);
         for (const m of items) {
             if (m.showCondition || logs.some(s => s.item_id === m.id && Object.hasOwn(proofs.get(s.id) ?? {}, 'condition')))
                 m.conditionSteps = steps.filter(s => s.item_id === m.id && Object.hasOwn(proofs.get(s.id) ?? {}, 'condition')).map(s => s.id);
@@ -2220,8 +2586,10 @@ export function openStore(file) {
             // offered：这一件递给了谁（N-277），不改它在哪一步
             // pocket_by：谁把它放进口袋的（"引子"＝活动快到了替它挂上门的；门上按它判引子自己到点没，T073）
             const itemSteps = steps.filter(s => s.item_id === m.id);
+            const unshown = !itemSteps.some(s => s.status === 'shown' || s.status === 'used');
             // 时效核验撤回原证据时，过期与那份核验一起撤回。
-            const expiryVerdict = itemSteps.some(s => s.status === 'expired' && s.by_name === EXPIRY_REVIEW) ? verify(m) : null;
+            const expiryVerdict = itemSteps.some(s => s.status === 'expired' && s.by_name === EXPIRY_REVIEW)
+                ? verify(m, { checkPossession: unshown }) : null;
             const settled = itemSteps.filter(s => s.status !== 'expired' || s.by_name !== EXPIRY_REVIEW || expiryVerdict?.state === '前提没了');
             for (const s of settled) if (s.status === 'offered') {
                 Object.assign(m, { held_by: s.by_name, held_pos: s.pos });
@@ -2240,14 +2608,14 @@ export function openStore(file) {
             if (offeredAt.size) m.offered_n = offeredAt.size;
             // 没有核验日志就不可能改变状态；其余旧件仍先核验，完成/演过可能使它重新进入返回集。
             if (!all && !included(m) && !getMeta(`menu_checks:${chatKey}:${m.id}`)) continue;
-            m.verification = expiryVerdict ?? verify(m);
+            m.verification = expiryVerdict ?? verify(m, { checkPossession: unshown && ['waiting', 'pocket'].includes(m.status) });
             const verdict = m.verification.state;
             if (['办完了', '前提没了'].includes(verdict) && !(m.status === 'expired' && expiryVerdict?.state === '前提没了')) { m.beforeVerification = m.status; m.status = 'void'; }
             else if (m.verification.state === '演过了' && ['waiting', 'pocket'].includes(m.status)) m.status = 'shown';
             if (mainScene(m) && ['expired', 'void'].includes(m.status) && verdict !== '办完了' && verdict !== '演过了'
                 && !settled.some(s => s.status === 'shown' || s.status === 'used')) {
                 const exit = settled.findLast(s => s.status === 'expired' || s.status === 'void');
-                const proof = verdict === '前提没了' ? m.verification.proofs?.[0] : null;
+                const proof = verdict === '前提没了' ? m.verification.proofs?.find(p => !p.possessionBases) : null;
                 const pos = exit ? h.where({ origin: exit.chat_key, pos: exit.pos, fp: exit.fp, sid: exit.sid, anchor: 'floor' }) : proof?.through;
                 if (Number.isInteger(pos)) m.missed = { pos, byPlan: exit?.by_plan, why: exit?.why || (proof && supplyVerdict(m).reason) || '前提不成立' };
             }
@@ -2256,11 +2624,11 @@ export function openStore(file) {
     }
     // 这几份规划里排过的事，不管后来到了哪一步、有没有被新规划接手（menuOf 只留眼下还算数的）——简报数最近两份各类别排了几件用（章程 J1）。
     // 后来补进来的几件照样看它挂的那条消息还在不在
-    function menuItemLive(chatKey, m, h = historyOf(chatKey)) {
+    function menuItemLive(chatKey, m, h = historyOf(chatKey), check = source => sourceLive(chatKey, source)) {
         const source = getMeta(`event_source:${m.id}`);
         const basis = fromJson(source) ?? sourceProjection(db, chatKey).legacyMenus.get(m.id);
-        if (basis?.kind === 'arrival') return sourceLive(chatKey, basis);
-        return (m.anchor_pos == null || h.sees(m.chat_key, m.anchor_pos, m.anchor_fp, m.anchor_sid, 'floor')) && (!source || sourceLive(chatKey, fromJson(source)));
+        if (basis?.kind === 'arrival') return check(basis);
+        return (m.anchor_pos == null || h.sees(m.chat_key, m.anchor_pos, m.anchor_fp, m.anchor_sid, 'floor')) && (!source || check(basis));
     }
     function readMenuCondition(chatKey, m, plan) {
         const condition = getMeta(`menu_condition:${m.id}`);
@@ -2279,8 +2647,10 @@ export function openStore(file) {
         const ids = planIds.filter(Number.isInteger);
         if (!ids.length) return [];
         const h = historyOf(chatKey);
-        return q(`select * from menu where plan_id in (${ids.map(() => '?').join(', ')}) order by id`).all(...ids)
-            .filter(m => menuItemLive(chatKey, m, h)).map(m => { readCells(m); readMenuCondition(chatKey, m, planById(m.plan_id)); m.entryBasis = fromJson(m.entry_basis); return m; });
+        const items = q(`select * from menu where plan_id in (${ids.map(() => '?').join(', ')}) order by id`).all(...ids)
+            .filter(m => menuItemLive(chatKey, m, h));
+        return filterMenuEchoes(chatKey, items, Infinity)
+            .map(m => { readCells(m); readMenuCondition(chatKey, m, planById(m.plan_id)); m.entryBasis = fromJson(m.entry_basis); return m; });
     }
     // 菜单日志走到哪了；某一步之后拿出来、交出去过的那几件（碰上的事从启用那一刻起算，旧的不补，matters.mjs）
     // 菜单项改挂到另一条消息上（landing.relinkArrivals：进场时顺带排的那件挂到他那条回复上）。返回动了几件
@@ -2297,7 +2667,7 @@ export function openStore(file) {
         const plans = new Set(plansOf(chatKey, h).filter(p => p.status === 'ready').map(p => p.id));
         if (!plans.has(planId)) return [];
         const items = new Map();
-        for (const m of rows) {
+        for (const m of filterMenuEchoes(chatKey, rows, through ?? Infinity)) {
             const pos = h.where({ origin: m.log_chat_key, pos: m.log_pos, fp: m.log_fp, sid: m.log_sid, anchor: 'floor' });
             if (pos == null || (through != null && pos > through) || !plans.has(m.plan_id) || !menuItemLive(chatKey, m, h)) continue;
             items.set(m.id, { id: m.id, title: m.title });
@@ -2436,10 +2806,20 @@ export function openStore(file) {
         };
     }
 
-    const sourceContext = chatKey => ({ limits: historyOf(chatKey).limits, dependencies: (basis, options) => memo('arrival_dependencies', JSON.stringify([chatKey, basis, options.rawBasis ?? false, options.through ?? null]), () => arrivalDependencies(chatKey, basis, options)) });
+    let readRefusalState = null;
+    const setRefusalState = fn => { readRefusalState = fn; memoStore.clear(); };
+    const sourceContext = chatKey => ({ limits: historyOf(chatKey).limits,
+        refusalState: ({ through }) => {
+            if (!readRefusalState) return null;
+            externalVersion();
+            return memo('refusal_state', `${chatKey}|${through}`, () => readRefusalState(chatKey, { through }));
+        },
+        dependencies: (basis, options) => memo('arrival_dependencies', JSON.stringify([chatKey, basis, options.rawBasis ?? false, options.through ?? null]), () => arrivalDependencies(chatKey, basis, options)) });
     setSourceContext(db, sourceContext);
     setRecordCallContexts(db, callContextsFor);
-    return { authorizationVersion, authorizationEpoch, externalVersion, changeVersion: () => changesQ.get().n, commitSlot: tx, prepareSlotRollback, declarationsOf: readDeclarations, cachedDeclarations, putDeclarations, awayTailCutRevision,
-        memberNameIndex, recordKnowledgeFor, menuAppearances,
-        deriveReader, arrivalBasis: (chatKey, input) => arrivalBasis({ currentMessages }, chatKey, input), menuEvidenceRecords, recordEvidenceLive, setConfirmedDayOf, confirmedDayAt: (chatKey, pos) => confirmedDayOf?.(chatKey, pos) ?? null, basisLive, sourceLive, sourceReader, knockLive, knockLiveFor, sourceStateFor, getRawMeta, setupKeyOf, setupIdMap, progressKeyOf, setAbsenceMode, planAttemptTimings, planNumber, setPlanSource, abandonPlan, savePlanPartial, planAttemptText, planRepairCandidate, intimateProgressOf, putIntimateProgress, logIntimateStop, intimateStopsOf, beginPlanAttempt, activePlanAttempt, ownsPlanAttempt, updatePlanAttempt, finishPlanAttempt, planAttempts, planningState, moveMenu, putSnapshot, snapshotOf, logEvent: log, menuLogMax, settledSince, putGiven, seeLore, loreOf, setLore, db, markFreshened, sameMessage, historyOf, inheritedMeta, playerNames, putEpisodes, episodesOf, editEpisode, putStateNotes, stateNotesOf, join, open, autoExtract, setEnabled, setOptions, putMessages, sync, syncRevision, alignCastToGroup: (storyId, members, chatKey = null) => tx(() => alignCastToGroup(storyId, members, chatKey)), currentMessages, getSlot, getSlotParts, putSlot, recentSlotIds, putCarry, carryBefore, contactOffers, putContactOffer, getCast, putCast, profileOf, putProfile, putCardText, setInterests, absences, putAbsence, markAbsenceSeen, setAbsenceStory, setAbsenceDays, getMeta, setMeta, lastPlan, lastReadyPlan, readyPlans, planById, setPlanBrief, pendingPlans, requestPlan, failPlan, submitPlan, appendMenu, menuOf, menuHandovers, planItems, updateMenu, addHandoff, handoffById, pendingHandoff, pendingHandoffs, closeHandoff, relationsOf, putRelations, setupOf, setupAt, setupDraft, startSetup, finishSetup, markSetupHandoff, failSetup, saveSetupDraft, confirmSetup, updateSetupData, discardSetupDraft, addNote, clearNotes, notesOf, status, requireChat, close: () => db.close() };
+    const api = { authorizationVersion, authorizationEpoch, externalVersion, changeVersion: () => changesQ.get().n, commitSlot: tx, prepareSlotRollback, declarationsOf: readDeclarations, cachedDeclarations, putDeclarations, awayTailCutRevision,
+        memberNameIndex, recordKnowledgeFor, arrivalsAt, menuAppearances, setPlanEchoReader, planEchoMenuVersion, commitPlanEchoConsumptions, planEchoConsumptions,
+        responseBasisLive: responseStillLive, samePlanResponseBasis, planResponseBasis, planResponseCutoff, planInputVersion, planDirectInput, requireLegacyPlanResponse, planAttemptInput, bindPlanAttemptInput, requirePlanAttemptInput, clearPlanRepair,
+        deriveReader, setRefusalState, arrivalBasis: (chatKey, input) => arrivalBasis({ currentMessages }, chatKey, input), menuEvidenceRecords, recordEvidenceLive, setConfirmedDayOf, confirmedDayAt: (chatKey, pos) => confirmedDayOf?.(chatKey, pos) ?? null, basisLive, sourceLive, sourceReader, knockLive, knockLiveFor, sourceStateFor, getRawMeta, responseMenuHistory, setupKeyOf, setupIdMap, progressKeyOf, setAbsenceMode, planAttemptTimings, planNumber, setPlanSource, abandonPlan, savePlanPartial, planAttemptText, planRepairCandidate, intimateProgressOf, putIntimateProgress, logIntimateStop, intimateStopsOf, beginPlanAttempt, activePlanAttempt, ownsPlanAttempt, updatePlanAttempt, finishPlanAttempt, planAttempts, planningState, moveMenu, putSnapshot, snapshotOf, logEvent: log, menuLogMax, settledSince, putGiven, seeLore, loreOf, setLore, db, markFreshened, sameMessage, historyOf, inheritedMeta, playerNames, putEpisodes, episodesOf, editEpisode, putStateNotes, stateNotesOf, join, open, autoExtract, setEnabled, setOptions, putMessages, sync, syncRevision, alignCastToGroup: (storyId, members, chatKey = null) => tx(() => alignCastToGroup(storyId, members, chatKey)), currentMessages, getSlot, getSlotParts, putSlot, recentSlotIds, putCarry, carryBefore, contactOffers, putContactOffer, getCast, putCast, profileOf, putProfile, putCardText, setInterests, absences, putAbsence, markAbsenceSeen, setAbsenceStory, setAbsenceDays, getMeta, setMeta, lastPlan, lastReadyPlan, readyPlans, planById, setPlanBrief, pendingPlans, requestPlan, failPlan, submitPlan, appendMenu, menuOf, menuResponseOwner, menuResponseParts, menuHandovers, planItems, updateMenu, addHandoff, handoffById, pendingHandoff, pendingHandoffs, closeHandoff, relationsOf, putRelations, setupOf, setupAt, setupDraft, startSetup, finishSetup, markSetupHandoff, failSetup, saveSetupDraft, confirmSetup, updateSetupData, discardSetupDraft, addNote, clearNotes, notesOf, status, requireChat, close: () => db.close() };
+    return api;
 }

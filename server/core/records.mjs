@@ -3,7 +3,7 @@ import { sameText } from '../extension/source-valid.mjs';
 import { callAudienceOf, isPrivate, visibilityTag, visOf, visibleTo } from './visibility.mjs';
 import { isSelfLabel } from '../extension/sync.mjs';
 import { parseOutput } from './extract.mjs';
-import { sourceRows, presenceOpts, presentIn } from './landing.mjs';
+import { SITUATION_RECIPIENT, programMissedMenu, sourceRows, presenceOpts, presentIn } from './landing.mjs';
 import { menuMatterNeedsResult } from './menu-evidence.mjs';
 import { setupKeyOfChat } from './setup-key.mjs';
 
@@ -208,7 +208,7 @@ export function recordAudienceFor(db, chatKey, setupKeyOf = null) {
 // 知情主件的名字读法（没有卡身份的读者、旧档）：全系统只这一处。same 由调用方给（各自的认人口径）。
 const eq = (a, b) => a === b;
 export const knownIn = (names, name, same = eq) => !!name && (names ?? []).some(n => same(n, name));
-export const knowsByName = (r, name, same = eq) => !!r && !!name && (same(r.holder_name, name) || knownIn(r.audience, name, same));
+export const knowsByName = (r, name, same = eq) => !!r && !r[SITUATION_RECIPIENT] && !!name && (same(r.holder_name, name) || knownIn(r.audience, name, same));
 // 开局单那一行（玩家写的话，名字只用来找人，总规则集第 2 条）：他是那人、「谁知道」里有他、或写着所有人
 export const knowsSetupRow = (x, name, same = eq) => !!name && (same(x?.谁, name) || (x?.谁知道 ?? []).includes('所有人') || knownIn(x?.谁知道, name, same));
 
@@ -229,6 +229,12 @@ export function validOffstageExchange(exchange) {
 export function decideRecordKnowledge(record, reader, { speakerName, names, sourceOf, same: compareNames, userName, projected, stableNameAt = () => projected, presentAt = null }) {
     if (!Array.isArray(record.audience)) return { allow: false, reason: 'source-pending' };
     const { avatar, kind } = reader;
+    const recipient = record[SITUATION_RECIPIENT];
+    if (recipient) {
+        const allowed = projected && !record.source_unknown && recipient === avatar && record.holder === avatar
+            && (kind !== 'user' || record.holder_name === userName);
+        return { allow: allowed, reason: allowed ? 'situation-delivery' : 'denied' };
+    }
     let evidence = record.known;
     if (typeof evidence === 'string') {
         try { evidence = JSON.parse(evidence); } catch { return { allow: false, reason: 'source-pending' }; }
@@ -287,12 +293,13 @@ export function decideRecordKnowledge(record, reader, { speakerName, names, sour
 
 export function openRecords(db) {
     db.exec(SCHEMA);
-    let sourceLive = null, sourceReader = null, setupKeyOf = null;
+    let sourceLive = null, sourceReader = null, setupKeyOf = null, refusalBasisForWrite = null;
     const setSourceLive = (fn, reader = null, keyOf = null) => { sourceLive = fn; sourceReader = reader; setupKeyOf = keyOf; };
     const liveSource = (known, chatKey, check) => !sourceLive || !known?.some(k => k?.basis && !(check ? check(k.basis) : sourceLive(chatKey, k.basis)));
     // 读缓存（10/16 提速，和 store.memo 一个道理）：同一连接上写过就清；visible 一轮里被叫几十次
     const changesQ = db.prepare('select total_changes() n'), externalQ = db.prepare('pragma data_version');
     const memoStore = new Map();
+    const setRefusalBasisWriter = fn => { refusalBasisForWrite = fn; memoStore.clear(); };
     const memo = (name, key, fn, copy = v => v) => {
         const ver = `${changesQ.get().n}:${externalQ.get().data_version}`;
         let slot = memoStore.get(name);
@@ -306,6 +313,9 @@ export function openRecords(db) {
     try { db.exec('alter table records add column keys text'); } catch {}
     try { db.exec('alter table records add column source_basis text'); } catch {}
     try { db.exec('alter table records add column source_instance text'); } catch {}
+    try { db.exec('alter table records add column refusal_basis text'); } catch {}
+    try { db.exec('alter table records add column refusal_aftermath text'); } catch {}
+    db.exec("create index if not exists records_refusal_basis on records(story_id) where refusal_basis is not null and status = 'ok'");
     db.exec(`update records as r set source_instance = coalesce((
         select json_object('fp', r.fp, 'pos', s.pos, 'sentAt', s.sent_at, 'sw', s.sw, 'legacy', 1)
         from extract_jobs j join chat_seq s on s.chat_key = j.chat_key and s.fp = r.fp
@@ -341,17 +351,20 @@ export function openRecords(db) {
     const q = sql => db.prepare(sql);
     const now = () => new Date().toISOString();
     // 记录的写入统一走这里（新写入与重核共用）。
-    const COLUMNS = 'source_instance, story_id, fp, job_id, type, text, about, tense, quotes, todo, todo_kind, fabricated, duration, elapsed, idea_ref, outcome, holder, holder_name, audience, keys, money, relation, wide, faction, standing, clock, unfinished, promise, lasting, known, lesson, life, rep, guess, matter, reach, source_basis, status, reason, created_at';
+    const COLUMNS = 'source_instance, story_id, fp, job_id, type, text, about, tense, quotes, todo, todo_kind, fabricated, duration, elapsed, idea_ref, outcome, holder, holder_name, audience, keys, money, relation, wide, faction, standing, clock, unfinished, promise, lasting, known, lesson, life, rep, guess, matter, reach, source_basis, refusal_aftermath, status, reason, created_at';
     // 被拦下的记录可能对不上任何一条消息（模型报错了消息号），指纹记成 '-' 照样留痕。
-    const valuesOf = (storyId, jobId, r, status, reason) => [
+    const valuesOf = (storyId, jobId, r, status, reason, aftermath = null) => [
         r.sourceInstance ? JSON.stringify(r.sourceInstance) : null, storyId, r.fp ?? '-', jobId, r.type ?? '?', r.text ?? '', r.about ?? null, r.tense ?? null,
         JSON.stringify(r.quotes ?? []), r.todo ? 1 : 0, r.todoKind ?? null, r.fabricated ? 1 : 0, r.duration ?? null, r.elapsed ?? null,
         r.ideaRef ?? null, r.outcome ?? null, r.holder ?? '?', r.holderName ?? null, JSON.stringify(r.audience ?? []),
-        r.keys?.length ? JSON.stringify(r.keys) : null, r.money ? JSON.stringify(r.money) : null, r.relation ? JSON.stringify(r.relation) : null, r.wide?.length ? JSON.stringify(r.wide) : null, r.faction ? JSON.stringify(r.faction) : null, r.standing ? 1 : 0, r.clock ? JSON.stringify(r.clock) : null, r.unfinished ? 1 : 0, r.promise ? JSON.stringify(r.promise) : null, r.lasting ? 1 : 0, r.known?.length ? JSON.stringify(r.known) : null, r.lesson ? JSON.stringify(r.lesson) : null, r.life ? JSON.stringify(r.life) : null, r.rep ? JSON.stringify(r.rep) : null, r.guess ? 1 : 0, r.matter ? JSON.stringify(r.matter) : null, r.reach ?? null, r.source_basis ? JSON.stringify(r.source_basis) : null, status, reason, now()];
+        r.keys?.length ? JSON.stringify(r.keys) : null, r.money ? JSON.stringify(r.money) : null, r.relation ? JSON.stringify(r.relation) : null, r.wide?.length ? JSON.stringify(r.wide) : null, r.faction ? JSON.stringify(r.faction) : null, r.standing ? 1 : 0, r.clock ? JSON.stringify(r.clock) : null, r.unfinished ? 1 : 0, r.promise ? JSON.stringify(r.promise) : null, r.lasting ? 1 : 0, r.known?.length ? JSON.stringify(r.known) : null, r.lesson ? JSON.stringify(r.lesson) : null, r.life ? JSON.stringify(r.life) : null, r.rep ? JSON.stringify(r.rep) : null, r.guess ? 1 : 0, r.matter ? JSON.stringify(r.matter) : null, r.reach ?? null, r.source_basis ? JSON.stringify(r.source_basis) : null, aftermath?.length ? JSON.stringify(aftermath) : null, status, reason, now()];
+    const hasRefusalBases = chatKey => !!q("select 1 from chats c join records r on c.story_id = r.story_id where c.key = ? and r.refusal_basis is not null and r.status = 'ok' limit 1").get(chatKey);
     const insertRecord = () => q(`insert into records(${COLUMNS}) values (${COLUMNS.split(',').map(() => '?').join(', ')})`);
     // 同一段里接上的、了结的（extract.verify 存的是那条在 accepted 里的位置）：落账后换成记录号。
     const withSelf = (r, ids) => [...(r.links ?? []), ...(r.selfLinks ?? []).filter(l => ids[l.at] != null).map(l => ({ to: ids[l.at], kind: l.kind }))];
-    const selfIdeas = (accepted, ids) => accepted.forEach((r, i) => { if (r.selfIdea != null && ids[r.selfIdea] != null) q('update records set idea_ref = ? where id = ?').run(ids[r.selfIdea], ids[i]); });
+    const selfIdeas = (accepted, ids, updated = ids) => accepted.forEach((r, i) => {
+        if (updated[i] != null && r.selfIdea != null && ids[r.selfIdea] != null) q('update records set idea_ref = ? where id = ?').run(ids[r.selfIdea], ids[i]);
+    });
     // 一条新账接上的旧账（r.links＝[{to, kind}]，核对时已经只留给过的编号和认识的关系）
     const putLinks = (storyId, fromId, links) => {
         const insert = q('insert into record_links(story_id, from_id, to_id, kind, created_at) values (?, ?, ?, ?, ?)');
@@ -378,33 +391,85 @@ export function openRecords(db) {
             .run(retryable ? 'failed' : 'aborted', String(error).slice(0, 2000), raw, usage?.input ?? null, usage?.output ?? null, costUsd, now(), jobId);
     }
 
+    // 同批只沿明确的本段记录引用传播拒收。未通过的行和它的依赖不能先进入来源核验。
+    function dependentJobRows(accepted) {
+        const dependents = accepted.map(() => []);
+        accepted.forEach((r, i) => {
+            if (r.selfIdea != null) dependents[r.selfIdea]?.push(i);
+            for (const link of r.selfLinks ?? []) dependents[link.at]?.push(i);
+        });
+        return starting => {
+            const affected = new Set(starting);
+            for (const i of affected) for (const dependent of dependents[i]) affected.add(dependent);
+            return affected;
+        };
+    }
+
     // 一次抽取的结果整体落账：记录（含被拦下的，留痕不丢）＋这些消息标记为已记账。
     // markDone=false：补记某一型时不改"这条消息由哪段记下"（重核按它找回原来那一段）。
-    function finishJob({ jobId, storyId, fps, accepted, rejected, usage, costUsd, raw, markDone = true }) {
+    function finishJob({ jobId, storyId, fps, accepted, rejected, usage, costUsd, raw, markDone = true, bindSameBatchRefusal = null, finalizeRaw = null }) {
         const insert = insertRecord();
-        const candidates = q(`select s.pos from chat_seq s join extract_jobs j on j.chat_key = s.chat_key
+        const candidates = q(`select s.pos, s.sid from chat_seq s join extract_jobs j on j.chat_key = s.chat_key
             where j.id = ? and s.fp = ? and s.sent_at is ?`);
-        const put = (r, status, reason = null) => {
+        const put = (r, status, reason = null, token = r.refusalBasis) => {
+            const basis = status === 'ok' && token && refusalBasisForWrite?.(token, r, { retainSources: true });
+            if (status === 'ok' && token && !basis) throw new Error('拒绝依赖凭据无效');
             const ref = r.sourceInstance;
             if (ref) {
                 const matches = candidates.all(jobId, r.fp, ref.sentAt ?? null);
                 if (matches.length !== 1 || matches[0].pos !== ref.pos) r = { ...r, sourceInstance: { ...ref, ambiguous: true } };
+                else if (basis || r.matter || r.links?.some(l => l.kind === '推掉') || r.selfLinks?.some(l => l.kind === '推掉')) {
+                    r = { ...r, sourceInstance: { ...ref, sid: matches[0].sid, ...(Number.isSafeInteger(r._n) ? { output: r._n } : {}) } };
+                }
             }
-            return insert.run(...valuesOf(storyId, jobId, r, status, reason));
+            const id = Number(insert.run(...valuesOf(storyId, jobId, r, status, reason)).lastInsertRowid);
+            if (basis) q('update records set refusal_basis = ? where id = ?').run(JSON.stringify(basis), id);
+            return id;
         };
         db.exec('begin immediate');
         try {
-            const ids = accepted.map(r => Number(put(r, 'ok').lastInsertRowid));
-            accepted.forEach((r, i) => putLinks(storyId, ids[i], withSelf(r, ids)));
+            const deferred = new Map();
+            accepted.forEach((r, i) => { if (r.sameBatchRefusal) deferred.set(i, r); });
+            const affected = deferred.size ? dependentJobRows(accepted) : null;
+            const waiting = affected?.(deferred.keys()) ?? new Set();
+            const ids = accepted.map((r, i) => waiting.has(i) ? null : put(r, 'ok'));
+            accepted.forEach((r, i) => { if (ids[i] != null) putLinks(storyId, ids[i], withSelf(r, ids)); });
             selfIdeas(accepted, ids);
-            relinkEdited(storyId, fps, accepted.map((r, i) => ({ ...r, id: ids[i] })), jobId);
+
+            // 推掉必须已经有本次真实编号及链接。判完所有声明前，依赖行动一律不写入。
+            const tokens = new Map(), invalid = new Set();
+            if (deferred.size) {
+                const byOrdinal = Map.groupBy(accepted.keys(), i => accepted[i]._n);
+                for (const [i, r] of deferred) {
+                    const candidates = byOrdinal.get(r.sameBatchRefusal.refusalN);
+                    const refusalId = candidates?.length === 1 ? ids[candidates[0]] : null;
+                    const basis = refusalId == null ? null : bindSameBatchRefusal?.(r, { refusalId });
+                    if (basis && refusalBasisForWrite?.(basis, r)) tokens.set(i, basis);
+                    else invalid.add(i);
+                }
+            }
+            const failed = affected?.(invalid) ?? invalid;
+            if (waiting.size) {
+                const late = accepted.map((r, i) => waiting.has(i) && !failed.has(i));
+                accepted.forEach((r, i) => { if (late[i]) ids[i] = put(r, 'ok', null, tokens.get(i) ?? r.refusalBasis); });
+                accepted.forEach((r, i) => { if (late[i]) putLinks(storyId, ids[i], withSelf(r, ids)); });
+                selfIdeas(accepted, ids, ids.map((id, i) => late[i] ? id : null));
+            }
+
+            relinkEdited(storyId, fps, accepted.flatMap((r, i) => ids[i] == null ? [] : [{ ...r, id: ids[i] }]), jobId);
             for (const r of rejected) put(r.record, 'rejected', r.reason);
+            for (const i of failed) put(accepted[i], 'rejected', invalid.has(i) ? '同批拒绝与后续行动的原稿依据未通过核验' : '本段引用的拒绝依赖行动未通过核验');
+            const acceptedCount = accepted.length - failed.size, rejectedCount = rejected.length + failed.size;
+            const boundOrdinals = new Set(accepted.flatMap((r, i) => ids[i] != null && (r.refusalBasis || tokens.has(i)) ? [r._n] : []));
+            const rejectedOrdinals = new Set([...failed].map(i => accepted[i]._n));
+            const savedRaw = finalizeRaw ? finalizeRaw({ boundOrdinals, rejectedOrdinals }) : deferred.size ? null : raw;
             const done = q('insert or replace into extract_done(story_id, fp, job_id) values (?, ?, ?)');
             if (markDone) for (const fp of fps) done.run(storyId, fp, jobId);
             q(`update extract_jobs set status = 'done', input_tokens = ?, output_tokens = ?, cost_usd = ?, accepted = ?, rejected = ?,
                raw = ?, finished_at = ? where id = ?`)
-                .run(usage?.input ?? null, usage?.output ?? null, costUsd ?? null, accepted.length, rejected.length, raw, now(), jobId);
+                .run(usage?.input ?? null, usage?.output ?? null, costUsd ?? null, acceptedCount, rejectedCount, savedRaw, now(), jobId);
             db.exec('commit');
+            return { accepted: acceptedCount, rejected: rejectedCount, rejectedOrdinals };
         } catch (error) { db.exec('rollback'); throw error; }
     }
 
@@ -418,7 +483,7 @@ export function openRecords(db) {
             const olds = [...freshChain(fp, prevOf)].slice(1);
             if (!olds.length) continue;
             const marks = olds.map(() => '?').join(', ');
-            const before = q(`select id, type, text, promise from records where story_id = ? and status = 'ok' and fp in (${marks})`).all(storyId, ...olds);
+            const before = q(`select id, type, text, promise, refusal_basis from records where story_id = ? and status = 'ok' and fp in (${marks})`).all(storyId, ...olds);
             if (!before.length) continue;
             const mine = fresh.filter(r => sameText(r.fp, fp));
             const kept = new Set();
@@ -426,7 +491,7 @@ export function openRecords(db) {
                 // 说法换了一点的也算还在（0.3）；接了结、规划要更像才接（0.4）
                 if (mine.some(n => similar(o.text, n.text) >= 0.3)) kept.add(o.id);
                 const best = mine.filter(n => n.type === o.type).map(n => [n, similar(o.text, n.text)]).filter(([, s]) => s >= 0.4).sort((a, b) => b[1] - a[1])[0]?.[0];
-                if (!best || !['想法', '说'].includes(o.type)) continue;
+                if (!best || o.refusal_basis != null || !['想法', '说'].includes(o.type)) continue;
                 q("update records set idea_ref = ? where idea_ref = ? and type = '了结'").run(best.id, o.id);
                 q('update record_links set to_id = ? where to_id = ?').run(best.id, o.id);
                 try { q('update menu set promise_ref = ? where promise_ref = ?').run(best.id, o.id); } catch {}
@@ -483,16 +548,25 @@ export function openRecords(db) {
     // 对账以后每条还带：closed_by（被看得见的"了结"或"回答"关上了：{id, pos}）、superseded_by（被看得见的"改掉"换掉了，以后不算数）。
     // 被改掉的默认不给（那一格、规划、账本都只拿活着的）；all=true 时连它们一起给（面板上划线显示）。
     function visible(chatKey, { status = 'ok', type = null, all = false, rawBasis = false, through = null } = {}) { return memo('visible', `${chatKey}|${status}|${type ?? ''}|${all ? 1 : 0}|${rawBasis ? 1 : 0}|${through ?? ''}`, () => readVisible(chatKey, { status, type, all, rawBasis, through }), a => [...a]); }
-    function readVisible(chatKey, { status = 'ok', type = null, all = false, rawBasis = false, through = null } = {}) {
-        const reader = sourceReader && memo('sourceReader', chatKey, () => sourceReader(chatKey));
-        const check = rawBasis ? null : reader;
-        const rows = sourceRows(db, chatKey, { status, type, through: through ?? Infinity, rawBasis }).rows;
+    const refusalSnapshot = (chatKey, through, read) => memo('refusal_snapshot', `${chatKey}|${through}`, read);
+    function refusalBase(chatKey, { through = Infinity } = {}) {
+        return memo('refusal_base', `${chatKey}|${through}`, () => {
+            const basisDetails = {};
+            const rows = readVisible(chatKey, { through, basisDetails, excludeRefusalProjection: true });
+            const { bases, boundTargets } = basisDetails;
+            return { rows, bases: new Map(rows.filter(r => bases.has(r.id)).map(r => [r.id, bases.get(r.id)])), boundTargets };
+        });
+    }
+    function readVisible(chatKey, { status = 'ok', type = null, all = false, rawBasis = false, through = null, basisDetails = null, excludeRefusalProjection = false } = {}) {
+        const check = !rawBasis && sourceReader ? memo('sourceReader', `${chatKey}|${through ?? Infinity}|${excludeRefusalProjection}`, () => sourceReader(chatKey, { through: through ?? Infinity, excludeRefusalProjection })) : null;
+        const { rows, bases, boundTargets } = sourceRows(db, chatKey, { status, type, through: through ?? Infinity, rawBasis, excludeRefusalProjection });
+        if (basisDetails) Object.assign(basisDetails, { bases, boundTargets });
         const copies = memo('legacyMenuCopies', chatKey, () => legacyMenuCopies(db, chatKey));
         const out = rows.filter(r => !copies.has(r.id)).map(r => ({ ...r, quotes: JSON.parse(r.quotes), audience: JSON.parse(r.audience), keys: r.keys ? JSON.parse(r.keys) : [], money: r.money ? JSON.parse(r.money) : null, relation: r.relation ? JSON.parse(r.relation) : null, clock: r.clock ? JSON.parse(r.clock) : null, wide: r.wide ? JSON.parse(r.wide) : [], faction: r.faction ? JSON.parse(r.faction) : null, promise: r.promise ? JSON.parse(r.promise) : null, known: r.known ? JSON.parse(r.known) : [], lesson: r.lesson ? JSON.parse(r.lesson) : null, life: r.life ? JSON.parse(r.life) : null, rep: r.rep ? JSON.parse(r.rep) : null, matter: r.matter ? JSON.parse(r.matter) : null })).filter(r => rawBasis || (liveSource(r.known, chatKey, check) && (!r.source_basis || !check || check(r.source_basis))));
         const audience = memo('recordAudience', chatKey, () => recordAudienceFor(db, chatKey, setupKeyOf));
         for (const r of out) r.audience = audience(r);
         if (status !== 'ok') return out;
-        const { closed, answered, refused, superseded, outgoing } = linksOf(chatKey, rawBasis, through);
+        const { closed, answered, refused, superseded, outgoing } = linksOf(chatKey, rawBasis, through, excludeRefusalProjection);
         const byId = new Map(out.map(r => [r.id, r]));
         const targetOf = id => {
             if (byId.has(id)) return byId.get(id);
@@ -530,7 +604,7 @@ export function openRecords(db) {
         }
         // 证实账可能排在猜测之后；引用共享来源容器，等同一轮正文生成完再接上其完整依据。
         for (const proof of proofs) {
-            const row = byId.get(proof.id) ?? sourceRecord(chatKey, proof.id);
+            const row = byId.get(proof.id) ?? targetOf(proof.id);
             if (row) proof.sources.push({ parts: recordParts(row) });
         }
         return all ? out : out.filter(r => !r.superseded_by);
@@ -538,18 +612,22 @@ export function openRecords(db) {
 
     // 仅供材料追溯来源；旧账已不可见时仍返回保存的指纹，不能把失效来源当成没有来源。
     function sourceRecord(chatKey, id) {
-        const current = visible(chatKey, { all: true, rawBasis: true }).find(r => r.id === id);
-        if (current) return current;
-        const row = q('select r.id, r.fp, r.known from records r join chats c on c.story_id = r.story_id where c.key = ? and r.id = ?').get(chatKey, id);
-        return row ? { ...row, known: row.known ? JSON.parse(row.known) : [] } : null;
+        const row = q(`select r.id, r.fp, r.known, r.job_id, r.type, r.quotes, r.source_basis, r.matter, r.holder_name, r.about, r.text,
+            r.refusal_basis is not null or r.refusal_aftermath is not null or action.refusal_basis is not null as bound
+            from records r join chats c on c.story_id = r.story_id
+            left join records action on r.type = '了结' and action.id = r.idea_ref where c.key = ? and r.id = ?`).get(chatKey, id);
+        if (!row) return null;
+        const bound = row.bound || programMissedMenu(row) != null;
+        const current = visible(chatKey, { all: true, rawBasis: !bound }).find(r => r.id === id);
+        return current ?? { id: row.id, fp: row.fp, known: row.known ? JSON.parse(row.known) : [], ...(bound ? { source_unknown: true } : {}) };
     }
 
     // 看得见的了结和链接：关上了谁（了结、回答）、换掉了谁（改掉）。只认发起那条记录还看得见的。
-    function linksOf(chatKey, rawBasis = false, through = null) { return memo('links', `${chatKey}|${rawBasis ? 1 : 0}|${through ?? ''}`, () => readLinks(chatKey, rawBasis, through)); }
-    function readLinks(chatKey, rawBasis = false, through = null) {
+    function linksOf(chatKey, rawBasis, through, excludeRefusalProjection) { return memo('links', `${chatKey}|${rawBasis ? 1 : 0}|${through ?? ''}|${excludeRefusalProjection}`, () => readLinks(chatKey, rawBasis, through, excludeRefusalProjection)); }
+    function readLinks(chatKey, rawBasis, through, excludeRefusalProjection) {
         const closed = new Map(), answered = new Map(), refused = new Map(), superseded = new Map(), outgoing = new Map();
-        const candidates = sourceRows(db, chatKey, { through: through ?? Infinity, rawBasis }).rows;
-        const check = !rawBasis && sourceReader ? memo('sourceReader', chatKey, () => sourceReader(chatKey)) : null;
+        const { rows: candidates, refusalLinked } = sourceRows(db, chatKey, { through: through ?? Infinity, rawBasis, excludeRefusalProjection });
+        const check = !rawBasis && sourceReader ? memo('sourceReader', `${chatKey}|${through ?? Infinity}|${excludeRefusalProjection}`, () => sourceReader(chatKey, { through: through ?? Infinity, excludeRefusalProjection })) : null;
         const rows = candidates.filter(r => rawBasis || (liveSource(r.known ? JSON.parse(r.known) : [], chatKey, check)
             && (!r.source_basis || !check || check(r.source_basis))));
         const byId = new Map(rows.map(r => [r.id, r]));
@@ -557,7 +635,7 @@ export function openRecords(db) {
             const links = q('select to_id, kind from record_links where from_id = ?').all(r.id);
             return (links.length ? links : r.type === '了结' ? [{ to_id: r.idea_ref, kind: null }] : []).flatMap(link => {
                 const target = byId.get(link.to_id);
-                if (!target) return [];
+                if (!target || refusalLinked?.has(r.id) && ['改掉', '否定'].includes(link.kind)) return [];
                 return [{ ...r, ...link, target_kind: target.todo_kind, target_promise: target.promise, target_matter: target.matter }];
             });
         });
@@ -605,12 +683,34 @@ export function openRecords(db) {
     function replaceJobRecords({ jobId, storyId, accepted, rejected }) {
         db.exec('begin immediate');
         try {
-            const existing = q('select id, fp, type, text, keys, wide, promise, created_at, status, reason, source_instance from records where job_id = ?').all(jobId);
+            const existing = q('select * from records where job_id = ?').all(jobId);
+            const original = row => row.source_instance && JSON.parse(row.source_instance);
+            const sameRow = (e, r) => sameText(e.fp, r.fp) && e.type === r.type && e.text === r.text;
+            const sameVersion = (old, next) => !!old && !!next && !old.ambiguous && !!old.sentAt
+                && old.sentAt === next.sentAt && old.sw === next.sw && old.revision === next.revision;
+            const sameOriginal = (e, r) => {
+                const old = original(e), next = r.sourceInstance;
+                if (!sameRow(e, r) || !sameVersion(old, next) || e.holder !== r.holder || e.holder_name !== r.holderName
+                    || e.quotes !== JSON.stringify(r.quotes ?? [])) return false;
+                const sid = old.sid ?? (e.refusal_basis && JSON.parse(e.refusal_basis)?.action?.source?.sid);
+                if (!sid) return old.pos === next.pos;
+                const current = q(`select s.sid from chat_seq s join extract_jobs j on j.chat_key = s.chat_key
+                    where j.id = ? and s.pos = ?`).get(jobId, next.pos);
+                return current?.sid === sid;
+            };
+            const legacyLinks = Map.groupBy(q(`select l.id, l.from_id, l.to_id, l.kind from record_links l
+                join records source on source.id = l.from_id join records target on target.id = l.to_id
+                where source.job_id = ? and l.kind = '推掉' and json_type(target.matter, '$.menu') = 'integer'`).all(jobId), l => l.from_id);
+            const protectedRows = new Set(existing.filter(e => e.refusal_basis != null || e.matter != null || legacyLinks.has(e.id)));
+            const protect = r => [...protectedRows].find(e => {
+                const n = original(e)?.output;
+                return n != null && r._n != null ? n === r._n : sameRow(e, r);
+            });
             const claim = r => {
                 const i = existing.findIndex(e => {
-                    if (!sameText(e.fp, r.fp) || e.type !== r.type || e.text !== r.text) return false;
+                    if (protectedRows.has(e) || !sameRow(e, r)) return false;
                     if (!e.source_instance || !r.sourceInstance) return true;
-                    const old = JSON.parse(e.source_instance), next = r.sourceInstance;
+                    const old = original(e), next = r.sourceInstance;
                     return old.sentAt === next.sentAt && old.sw === next.sw && old.revision === next.revision;
                 });
                 return i < 0 ? null : existing.splice(i, 1)[0];
@@ -618,27 +718,60 @@ export function openRecords(db) {
             const values = (r, status, reason) => valuesOf(storyId, jobId, r, status, reason);
             const insert = insertRecord();
             const update = q(`update records set ${COLUMNS.split(',').map(c => `${c.trim()} = ?`).join(', ')} where id = ?`);
+            const unchanged = new Set(), keepLinks = new Map();
             const put = (r, status, reason = null) => {
-                const old = claim(r);
+                const saved = protect(r);
+                // 私有归因在原答中已脱敏，不能由这次普通重核改写或换成本稿的新独立记录。
+                if (saved) {
+                    const admissible = sameOriginal(saved, r);
+                    if (saved.refusal_basis != null || !admissible) {
+                        unchanged.add(saved.id);
+                        return status === 'ok' && saved.status === 'ok' && admissible ? saved.id : null;
+                    }
+                    const i = existing.indexOf(saved);
+                    if (i < 0) return null;
+                    existing.splice(i, 1);
+                    // 原目标暂时不可见时，重核没有它的编号可供校验。原版推掉链留着，读时仍核两端。
+                    if (status === 'ok' && saved.status === 'ok' && legacyLinks.has(saved.id)
+                        && !r.guess && !r.fabricated && !r.unfinished && r.tense !== '将来') keepLinks.set(saved.id, legacyLinks.get(saved.id));
+                }
+                const old = saved ?? claim(r);
                 if (!old) return Number(insert.run(...values(r, status, reason)).lastInsertRowid);
                 // 检索词可能是事后补的（tools/tag-records.mjs），原始输出里没有：重核时留着，别冲掉；记下的时间也不改。
                 // 约定那一格也可能是事后补认的（tools/promises-recheck.mjs）：原始输出里没有就留着
-                const kept = { ...r, sourceInstance: old.source_instance ? JSON.parse(old.source_instance) : null,
+                const matter = old.matter && JSON.parse(old.matter);
+                const sameMatter = status === 'ok' && old.status === 'ok' && matter && r.menuClaim && matter.menu === r.menuClaim.id
+                    && matter.boundary === r.menuClaim.boundary && sameOriginal(old, r)
+                    && !!old.guess === !!r.guess && !!old.fabricated === !!r.fabricated
+                    && !!old.unfinished === !!r.unfinished && old.tense === (r.tense ?? null);
+                const kept = { ...r, sourceInstance: original(old),
+                    ...(sameMatter ? { matter } : {}),
                     ...(r.keys?.length || !old.keys ? {} : { keys: JSON.parse(old.keys) }), ...(r.wide?.length || !old.wide ? {} : { wide: JSON.parse(old.wide) }), ...(r.promise || !old.promise ? {} : { promise: JSON.parse(old.promise) }) };
                 // 玩家作废、改过的（void_user）重核也不复活
+                // 私有绑定只留在仍沿用的编号上。读时继续核对这条行动的原稿、人物和记录版本。
                 const row = old.status === 'void_user' ? values(kept, 'void_user', old.reason) : values(kept, status, reason);
                 row[row.length - 1] = old.created_at;
                 update.run(...row, old.id);
                 return old.id;
             };
-            // 接上的链接跟着这一段重来（只认这次核对留下的）
-            q(`delete from record_links where from_id in (select id from records where job_id = ?)`).run(jobId);
             const ids = accepted.map(r => put(r, 'ok'));
-            accepted.forEach((r, i) => putLinks(storyId, ids[i], withSelf(r, ids)));
-            selfIdeas(accepted, ids);
             for (const r of rejected) put(r.record, 'rejected', r.reason);
-            for (const e of existing) q('delete from records where id = ?').run(e.id);
-            q('update extract_jobs set accepted = ?, rejected = ? where id = ?').run(accepted.length, rejected.length, jobId);
+            for (const e of protectedRows) if (existing.includes(e)) unchanged.add(e.id);
+            // 只重建这次覆盖的链接。未获原稿核验的保护行仍保留自己的审计链。
+            q(`delete from record_links where from_id in (select id from records where job_id = ?
+                and id not in (select value from json_each(?))) and id not in (select value from json_each(?))`)
+                .run(jobId, JSON.stringify([...unchanged]), JSON.stringify([...keepLinks.values()].flat().map(l => l.id)));
+            const updated = ids.map(id => unchanged.has(id) ? null : id);
+            accepted.forEach((r, i) => {
+                if (updated[i] == null) return;
+                const kept = keepLinks.get(ids[i]) ?? [];
+                putLinks(storyId, ids[i], withSelf(r, ids).filter(l => !kept.some(old => old.to_id === l.to && old.kind === l.kind)));
+            });
+            selfIdeas(accepted, ids, updated);
+            for (const e of existing) if (!unchanged.has(e.id)) q('delete from records where id = ?').run(e.id);
+            const counts = unchanged.size ? q(`select count(*) filter (where status = 'ok') accepted, count(*) filter (where status = 'rejected') rejected
+                from records where job_id = ?`).get(jobId) : { accepted: accepted.length, rejected: rejected.length };
+            q('update extract_jobs set accepted = ?, rejected = ? where id = ?').run(counts.accepted, counts.rejected, jobId);
             db.exec('commit');
         } catch (error) { db.exec('rollback'); throw error; }
     }
@@ -688,8 +821,13 @@ export function openRecords(db) {
     // 程序替人补的记录（局势推演里传到他耳朵里的"听说"）：不属于哪次记账，重核不会删它；挂在给的那条消息上，删到它之前就看不见。
     // 程序记的"了结"（约定过了好几天没人再提，promises.mjs）：带上对应哪条、结果。
     // links：[{to, kind}]，这条接上的旧账（跨天收尾判"不再算数"的，用"改掉"把那条换下）
-    function addDerived({ storyId, fp, type, text, holder, holderName = null, audience = [], about = null, quotes = [], keys = [], ideaRef = null, outcome = null, life = null, duration = null, money = null, rep = null, matter = null, promise = null, known = null, lasting = false, links = [], source_basis = null }) {
-        const id = Number(insertRecord().run(...valuesOf(storyId, null, { fp, type, text, holder, holderName, audience, about, quotes, keys, ideaRef, outcome, life, duration, money, rep, matter, promise, known, lasting, source_basis }, 'ok', null)).lastInsertRowid);
+    function addDerived({ storyId, fp, type, text, holder, holderName = null, audience = [], about = null, quotes = [], keys = [], ideaRef = null, outcome = null, life = null, duration = null, money = null, rep = null, matter = null, promise = null, known = null, lasting = false, links = [], source_basis = null, refusal_aftermath = null, situation_delivery = null }) {
+        if (refusal_aftermath != null && !Array.isArray(refusal_aftermath)) throw new TypeError('refusal_aftermath');
+        if (situation_delivery && (!refusal_aftermath?.length || !Number.isSafeInteger(situation_delivery.spreadId)
+            || !sameText(situation_delivery.fp, fp) || situation_delivery.target !== holderName
+            || situation_delivery.targetAvatar && situation_delivery.targetAvatar !== holder)) throw new TypeError('situation_delivery');
+        const sourceInstance = situation_delivery ? { ...situation_delivery, kind: 'situation-delivery' } : null;
+        const id = Number(insertRecord().run(...valuesOf(storyId, null, { fp, type, text, holder, holderName, audience, about, quotes, keys, ideaRef, outcome, life, duration, money, rep, matter, promise, known, lasting, source_basis, sourceInstance }, 'ok', null, refusal_aftermath)).lastInsertRowid);
         if (links.length) putLinks(storyId, id, links);
         return id;
     }
@@ -714,6 +852,7 @@ export function openRecords(db) {
     function correct(id, text = null, why = '') {
         const old = q('select * from records where id = ?').get(id);
         if (!old) throw Object.assign(new Error('没有这条记录'), { status: 404 });
+        if (old.status === 'ok' && old.refusal_basis != null && text && String(text).slice(0, 200) === old.text) return id;
         db.exec('begin immediate');
         try {
             q("update records set status = 'void_user', reason = ? where id = ?").run(String(why || '玩家改了').slice(0, 300), id);
@@ -723,8 +862,11 @@ export function openRecords(db) {
                 const pick = c => (c === 'job_id' ? 'null' : c === 'text' ? '?' : c === 'status' ? "'ok'" : c === 'reason' ? '?' : c === 'created_at' ? '?' : c);
                 fresh = Number(q(`insert into records(${cols.join(', ')}) select ${cols.map(pick).join(', ')} from records where id = ?`)
                     .run(String(text).slice(0, 200), `玩家改的；原来是：${old.text}`.slice(0, 300), now(), id).lastInsertRowid);
-                q("update records set idea_ref = ? where idea_ref = ? and type = '了结'").run(fresh, id);
-                q('update record_links set to_id = ? where to_id = ?').run(fresh, id);
+                // 改写过的行动是玩家的新修正，原行动的办结和链接仍认原编号及其依据。
+                if (old.refusal_basis == null) {
+                    q("update records set idea_ref = ? where idea_ref = ? and type = '了结'").run(fresh, id);
+                    q('update record_links set to_id = ? where to_id = ?').run(fresh, id);
+                }
             }
             db.exec('commit');
             return fresh;
@@ -744,5 +886,5 @@ export function openRecords(db) {
         q('update chats set extract = ? where key = ?').run(on ? 1 : 0, chatKey);
     }
 
-    return { sourceDiagnostics: chatKey => sourceRows(db, chatKey).rejected, sourceRecord, setSourceLive, setPromise, correct, isDone, startJob, setServed, failJob, finishJob, replaceJobRecords, spentToday, spentTodayOn, logAssemble, assembleCalls, visible, openIdeas, openTodos, jobs, failures, recentFailures, skipped, unskip, skip, retireDerived, setKeys, setWide, setExtract, addDerived, seedsAt, retire, moveDerived };
+    return { refusalBase, refusalSnapshot, hasRefusalBases, setRefusalBasisWriter, sourceDiagnostics: chatKey => sourceRows(db, chatKey).rejected, sourceRecord, setSourceLive, setPromise, correct, isDone, startJob, setServed, failJob, finishJob, replaceJobRecords, spentToday, spentTodayOn, logAssemble, assembleCalls, visible, openIdeas, openTodos, jobs, failures, recentFailures, skipped, unskip, skip, retireDerived, setKeys, setWide, setExtract, addDerived, seedsAt, retire, moveDerived };
 }

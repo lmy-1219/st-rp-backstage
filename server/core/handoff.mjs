@@ -86,13 +86,30 @@ export function createHandoffs({ store, home, log = () => {} }) {
     const self = {
         dir,
         register(kind, spec) { kinds.set(kind, spec); },
-        // 同一件活（kind＋key）已经在等了就不再开一份，返回原来那份。
+        // 同一件活（kind＋key）复用原包。规划的回应依据改变时，旧编号随原题一起退役。
         request({ kind, key = null, chatKey = null, why = '', system, user, task = null, checks = null, extra = null, meta = {} }) {
             const existing = store.pendingHandoff(kind, key);
-            if (existing) return existing.id;
-            const id = store.addHandoff({ kind, key, chatKey, payload: { why, system, user, task, checks, extra, meta } });
+            const prior = existing?.payload.meta;
+            if (existing && (kind !== 'plan' || (prior?.inputVersion?.schedule === meta.inputVersion?.schedule
+                && store.samePlanResponseBasis(prior?.responseBasis, meta.responseBasis)))) return existing.id;
             fs.mkdirSync(dir, { recursive: true });
-            fs.writeFileSync(file(id), renderPacket(store.handoffById(id)));
+            let id;
+            const create = () => {
+                id = store.addHandoff({ kind, key, chatKey, payload: { why, system, user, task, checks, extra, meta } });
+                fs.writeFileSync(file(id), renderPacket(store.handoffById(id)));
+            };
+            if (existing) {
+                try {
+                    store.commitSlot(() => {
+                        create();
+                        store.closeHandoff(existing.id, 'dropped', { reason: 'stale' });
+                    });
+                } catch (error) {
+                    if (id != null) remove(id);
+                    throw error;
+                }
+                remove(existing.id);
+            } else create();
             log(`handoff ${id} (${kind}) requested: ${why}`);
             return id;
         },
@@ -136,7 +153,9 @@ export function createHandoffs({ store, home, log = () => {} }) {
                 log(`handoff ${h.id} (${h.kind}) done`);
                 return result;
             } catch (error) {
-                release(h.id);
+                if (error.stalePlanPacket) {
+                    if (finish(h.id, 'dropped', { reason: 'stale' })) remove(h.id);
+                } else release(h.id);
                 throw error;
             }
         },

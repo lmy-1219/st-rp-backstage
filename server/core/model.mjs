@@ -74,12 +74,12 @@ export function createModelClient({ baseUrl, apiKey, model, temperature = null, 
     const firstMax = thinks ? Math.max(maxOutputTokens, 8000) : maxOutputTokens;
     const firstIdle = thinks ? Math.max(idleMs, THINK_IDLE_MS) : idleMs;
     const total = Math.max(Number(timeoutMs) || 0, TOTAL_MS);
-    async function once(max, prompt, observe, signal) {
+    async function once(max, promptForSend, observe, signal) {
         const native = stream && usesNativeMessages(baseUrl, extraBody);
-        const { url, init } = modelRequest({ baseUrl, apiKey, model, max, native, stream, temperature, extraBody, heartbeat }, prompt);
         // 响应头 idleMs 还不来（实测中转偶尔整个挂住，底层要干等五分钟才报 fetch failed），就当这次没连上，再连一次。
         const send = async () => {
             signal?.throwIfAborted();
+            const { url, init } = modelRequest({ baseUrl, apiKey, model, max, native, stream, temperature, extraBody, heartbeat }, promptForSend());
             observe({ stage: '发出', outputChars: 0, finishReason: null, send: true });
             const gave = new AbortController();
             const first = setTimeout(() => gave.abort(new Error('model_no_response')), idleMs);
@@ -107,7 +107,7 @@ export function createModelClient({ baseUrl, apiKey, model, temperature = null, 
             response = await send();
         }
         if (native) {
-            if ([404, 405].includes(response.status)) { noNative.add(baseUrl); return once(max, prompt, observe, signal); }   // 中转没有原生接口：退回兼容接口
+            if ([404, 405].includes(response.status)) { noNative.add(baseUrl); return once(max, promptForSend, observe, signal); }   // 中转没有原生接口：退回兼容接口
             if (!response.ok) throw new Error(`model_http_${response.status}: ${(await readBody(response, observe, signal)).slice(0, 300)}`);
             return readNative(response, idleMs, firstIdle, observe, signal);
         }
@@ -133,9 +133,11 @@ export function createModelClient({ baseUrl, apiKey, model, temperature = null, 
 
     return {
         model,
-        async complete(prompt, { onMeta = null, signal = null } = {}) {
+        async complete(prompt, { onMeta = null, signal = null, retryPrompt = null } = {}) {
             let max = firstMax, recut = 0;
             let sends = 0;
+            // 实际发出的第一份带附加材料。所有重发都回到原提示，回包也按原请求处理。
+            const promptForSend = () => sends && retryPrompt ? retryPrompt : prompt;
             const telemetry = { stage: '发出', outputChars: 0, finishReason: null, internalRetries: 0 };
             const timings = [];
             const snapshot = () => ({ ...telemetry, requestTimings: timings.map(t => ({ ...t })) });
@@ -171,7 +173,7 @@ export function createModelClient({ baseUrl, apiKey, model, temperature = null, 
                 let r;
                 try {
                     signal?.throwIfAborted();
-                    r = await measure('modelWait', () => once(max, prompt, observe, signal));
+                    r = await measure('modelWait', () => once(max, promptForSend, observe, signal));
                     signal?.throwIfAborted();
                 }
                 catch (error) {
@@ -190,7 +192,7 @@ export function createModelClient({ baseUrl, apiKey, model, temperature = null, 
                 if (!hitLimit(r.finishReason) && !ate) {
                     if (max > firstMax) tally.stretched++;
                     observe({ outputChars: r.text.length, finishReason: r.finishReason });
-                    return { ...r, usage: used, ...observed(), ...(max > firstMax ? { stretchedTo: max } : {}) };
+                    return { ...r, usage: used, ...observed(), ...(retryPrompt ? { usedRetryPrompt: sends > 1 } : {}), ...(max > firstMax ? { stretchedTo: max } : {}) };
                 }
                 if (max >= maxCap) {
                     const message = ate ? `model_truncated（想的部分把输出上限 ${max} 吃光了，正文只有 ${r.text.length} 字）` : `model_truncated（写到输出上限 ${max} 还没写完，已收 ${r.text.length} 字）`;

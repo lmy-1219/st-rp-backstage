@@ -23,6 +23,7 @@ import { pendingFor } from './pending.mjs';
 import { hasPocketAccess } from './planner.mjs';
 import { timelineFor, paceFor, playModeOf, intimateSetup, intimateStopped, pocketTime, lazyBoardAt, confirmedSceneChange, pocketAvailabilityFor } from './slot.mjs';
 import { isOpenMatter, INTENT, closeIntents } from './matters.mjs';
+import { refusalState } from './refusal-dependencies.mjs';
 import { sameName, activeIntimate } from './setup.mjs';
 
 import { narrationOf } from './timeline.mjs';
@@ -762,15 +763,20 @@ export function waitingKnock(store, records, chatKey) {
 // 每人此刻要说的（给调度排"插"）：来意没说（记账里还开着的来意）、口袋到了（进了口袋还没拿出来）、等的回音有了、兴头（最近三十条里他的想法）
 export function wantsFor(store, records, chatKey, { messages = null, timeline = null, present = [], board = null } = {}) {
     const rows = messages ?? live(store.currentMessages(chatKey));
+    const through = rows.at(-1)?.pos ?? -1;
+    const refusalHold = refusalState(store, records, chatKey, { through }).hold;
     const lastPos = rows.at(-1)?.pos ?? 0;
     const out = [];
     const active = activeRoster(store.getCast?.(setupKeyFor(store, chatKey)) ?? []);
     const cardAvatar = avatar => isCard(active.find(e => e.avatar === avatar)) ? avatar : null;   // 「不用」卡的 avatar 不在在用名册里，不算有卡
-    for (const r of records?.visible?.(chatKey) ?? []) if (isOpenMatter(r) && r.matter?.kind === INTENT && r.holder_name) out.push({ who: r.holder_name, avatar: cardAvatar(r.holder), kind: '来意', text: r.matter.title ?? '' });
+    for (const r of records?.visible?.(chatKey, { through }) ?? []) {
+        if (!isOpenMatter(r) || r.matter.kind !== INTENT || !r.holder_name || refusalHold(r.matter.menu)) continue;
+        out.push({ who: r.holder_name, avatar: cardAvatar(r.holder), kind: '来意', text: r.matter.title ?? '' });
+    }
     const menu = store.menuOf?.(chatKey) ?? [];
     const here = board ? (board.people ?? []).filter(p => ['present', 'remote'].includes(p.status)).map(p => p.name) : present;
     const availability = pocketAvailabilityFor(store, records, chatKey, { menu, messages: rows, timeline, present: here, board });
-    for (const m of menu) if (m.status === 'pocket' && m.who && (!hasPocketAccess(m) || availability.get(m.id)?.allowed === true))
+    for (const m of menu) if (m.status === 'pocket' && m.who && !refusalHold(m.id) && (!hasPocketAccess(m) || availability.get(m.id)?.allowed === true))
         out.push({ who: m.who, kind: '口袋', text: m.title ?? '' });
     try { for (const p of pendingFor(store, records, chatKey, { present, timeline }).items) if (p.kind === '等回音' && p.status === '有回音' && p.owner) out.push({ who: p.owner, kind: '等回音', text: p.text ?? '' }); } catch {}
     for (const r of records?.openIdeas?.(chatKey) ?? []) if (r.type === '想法' && r.holder_name && lastPos - (r.pos ?? 0) <= 30) out.push({ who: r.holder_name, avatar: cardAvatar(r.holder), kind: '兴头', text: r.text ?? '' });

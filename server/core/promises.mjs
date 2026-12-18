@@ -1,3 +1,4 @@
+import { acceptedLegacyOverrides } from './response-facts.mjs';
 import { personWord } from './pronoun.mjs';
 // 约定（N-268、D-140，用户 10/1）：角色和玩家自己说好要办的事。按类记、按类给、按类收——
 //   眼前（这会儿、等会儿就办）／定了日子（明早九点、后天、下周）／有条件（等某件事成了再办）／畅想（没准日子也没准条件的往后）。
@@ -130,6 +131,21 @@ export function timingStageOf(p, { today, part = null, balance = () => null, tim
 }
 
 // 回报只取当前窗的约定了结、推掉链接和时钟。明确做了的了结优先于某个当事人推掉。
+export function promiseRefusalView(store, records, chatKey, visible, through) {
+    const menuIds = [...new Set(visible.filter(r => r.promise && r.refused_by?.length && Number.isSafeInteger(r.matter?.menu))
+        .map(r => r.matter.menu))];
+    if (!menuIds.length) return visible;
+    const accepted = acceptedLegacyOverrides(store, records, chatKey, { through, menuIds });
+    if (!accepted.size) return visible;
+    return visible.map(r => {
+        const replacements = r.promise && r.refused_by?.length && accepted.get(r.id);
+        if (!replacements) return r;
+        const descriptors = Object.getOwnPropertyDescriptors(r);
+        descriptors.refused_by.value = r.refused_by.filter(link => !replacements.has(link.id));
+        return Object.defineProperties({}, descriptors);
+    });
+}
+
 export function promiseProgress(p, time, end = null) {
     if (end?.outcome === '做了') return { stage: 'report', outcome: '兑现了', cause: 'done', evidence: end };
     if (end?.outcome === '没办成') return { stage: 'report', outcome: '落空了', cause: 'undone', evidence: end };

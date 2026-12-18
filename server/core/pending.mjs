@@ -3,7 +3,8 @@
 import { createHash } from 'node:crypto';
 import { assertKnockReader } from './store.mjs';
 import { validAwayPlan } from './arrival.mjs';
-import { promiseOf, promiseProgress, settledTwins, settledByDoing, relatedTo } from './promises.mjs';
+import { choseBeforeMissed, refusalState } from './refusal-dependencies.mjs';
+import { promiseOf, promiseProgress, promiseRefusalView, settledTwins, settledByDoing, relatedTo } from './promises.mjs';
 import { expiredTodo, timedOut, askedOther, answeredTodo } from './recall.mjs';
 import { knowsByName } from './records.mjs';
 import { buildLedger, namedParties } from './money.mjs';
@@ -23,6 +24,7 @@ import { setupKeyFor, setupKeyOfChat } from './setup-key.mjs';
 import { activeRoster, isCard } from '../extension/sync.mjs';
 import { cardMeta } from './cast.mjs';
 import { sameText, messageIn } from '../extension/source-valid.mjs';
+import { readResponseFacts } from './response-facts.mjs';
 
 const arr = value => Array.isArray(value) ? value : value && typeof value === 'object' ? Object.values(value) : [];
 const num = value => Number.isFinite(Number(value)) ? Number(value) : null;
@@ -162,13 +164,57 @@ function moneyItems(ledger) {
     });
 }
 
-function menuItems(menu) {
-    const map = { waiting: '排着', pocket: '到了', offered: '递过', shown: '用上了', used: '用上了', sunk: '沉了', sunk_told: '沉了', void: '撤了', expired: '过期了' };
-    // next（章程 F2，面板那一格）：沉了的给"没接会怎样"，接了的给"往后"
-    const next = m => (/^sunk/.test(m.status) && ifSunkOf(m) ? { label: '没接会怎样', text: ifSunkOf(m) } : ['used', 'shown'].includes(m.status) && ifTakenOf(m) ? { label: '往后', text: ifTakenOf(m) } : null);
-    return arr(menu).map(m => withNext(next(m), { id: `pocket:${m.id}`, kind: '口袋', text: m.title ?? m.surface ?? '', who: [m.goer ?? m.who].filter(Boolean), with: m.promise_ref != null ? [`promise:${m.promise_ref}`] : [], owner: m.who ?? m.goer, place: m.place, entry: entryOf(m), when: m.ready_day == null ? null : { day: m.ready_day, end: m.ready_day, part: null, cond: null, soon: false }, since: m.pocket_pos ?? m.pos ?? 0, source: { type: 'menu', id: m.id }, status: map[m.status] ?? '排着', statusAt: m.settled_pos ?? m.pocket_pos ?? null, why: m.why || m.status }));
+const floorOf = pos => Number.isSafeInteger(pos) && pos >= 0 ? pos : null;
+
+function managementRefusals(fact) {
+    const refusals = new Map();
+    for (const source of fact?.legacyRefusalSources ?? []) {
+        // 只用共用读口核实的采用稿序号。合同分项下标不能代替原稿次序。
+        const order = Number.isSafeInteger(source.order) && source.order > 0 ? source.order : null;
+        const requestPos = source.part != null && (order != null || source.order === null) ? floorOf(source.requestPos) : null;
+        const row = { pos: floorOf(source.pos), requestPos, order: requestPos == null ? null : order };
+        refusals.set(JSON.stringify(row), row);
+    }
+    return [...refusals.values()];
 }
-const withNext = (next, fields) => (b => (next ? { ...b, next } : b))(base(fields));
+
+function managementResult(m, fact) {
+    return {
+        // 最终场记保留的痕迹，实际发出由 G15/EG07f 另验。
+        stagedAt: floorOf(m.held_pos ?? (m.status === 'offered' ? m.settled_pos : null)),
+        markedUsed: m.status === 'used' || m.beforeVerification === 'used',
+        responseStagedAt: floorOf(fact?.responseStagedAt),
+        shown: fact?.shown ? { pos: floorOf(fact.shownAt?.pos) } : null,
+        completed: fact?.completed ? { pos: floorOf(fact.completedAt?.pos) } : null,
+        response: fact?.accepted ? 'accepted' : fact?.refused && !fact.legacyRefused ? 'refused' : null,
+        legacyRefusals: managementRefusals(fact),
+        choices: (fact?.choices ?? []).map(c => ({
+            order: c.order ?? null, choice: c.choice, pos: c.pos, requestPos: c.receivedAt?.pos ?? null,
+        })),
+    };
+}
+
+function menuItems(menu, responseFacts, refusalHold = () => false) {
+    const map = { waiting: '排着', pocket: '到了', offered: '递过', shown: '用上了', used: '用上了', sunk: '沉了', sunk_told: '沉了', void: '撤了', expired: '过期了' };
+    return arr(menu).filter(m => responseFacts || !refusalHold(m.id)).map(m => {
+        const fact = responseFacts?.get(m.id);
+        const held = refusalHold(m.id);
+        const missed = /^sunk/.test(m.status);
+        const answered = missed && (m.answeredBeforeSinking || fact?.choices?.some(choice => choice.pos <= m.settled_pos));
+        const item = base({
+            id: `pocket:${m.id}`, kind: '口袋', text: m.title ?? m.surface ?? '',
+            who: [m.goer ?? m.who].filter(Boolean), with: m.promise_ref != null ? [`promise:${m.promise_ref}`] : [],
+            owner: m.who ?? m.goer, place: m.place, entry: entryOf(m),
+            when: m.ready_day == null ? null : { day: m.ready_day, end: m.ready_day, part: null, cond: null, soon: false },
+            since: m.pocket_pos ?? m.pos ?? 0, source: { type: 'menu', id: m.id }, status: map[m.status] ?? '排着',
+            statusAt: m.settled_pos ?? m.pocket_pos ?? null, why: held ? '相关安排待核' : answered ? '' : m.why || (responseFacts ? '' : m.status),
+        });
+        if (!held && missed && !answered && ifSunkOf(m)) item.next = { label: '没接会怎样', text: ifSunkOf(m) };
+        else if (!held && fact?.accepted && ['used', 'shown'].includes(m.status) && ifTakenOf(m)) item.next = { label: '往后', text: ifTakenOf(m) };
+        if (responseFacts) item.eventResult = managementResult(m, fact);
+        return item;
+    });
+}
 
 function errandItems(awayPlans, board) {
     const out = [];
@@ -208,7 +254,7 @@ export function foldPending(input = {}) {
     const same = input.same ?? ((a, b) => a === b);
     const records = [...(input.records ?? [])].sort((a, b) => (a.pos ?? 0) - (b.pos ?? 0));
     const moneyLedger = buildLedger(records, { named: input.named, roster: input.rosterNames, cast: input.cast, relation: input.relation, messages: input.messages, history: input.history });
-    const items = [...promiseItems(records, input.timeline ?? {}, same), ...todoItems(records, input.messages ?? [], input.board ?? {}, input.timeline ?? {}, input.userName, same, input.boardAt ?? null, input.rosterNames ?? []), ...ruleItems(records, input.timeline ?? {}), ...moneyItems(moneyLedger), ...menuItems(input.menu), ...errandItems(input.awayPlans, input.board), ...contactItems(input.contacts, input.messages ?? [], { anchors: input.anchors ?? null, arrivals: input.arrivals ?? [], knockLive: input.knockLive, confirmFloor: input.confirmFloor ?? null }), ...matterItems(records)];
+    const items = [...promiseItems(records, input.timeline ?? {}, same), ...todoItems(records, input.messages ?? [], input.board ?? {}, input.timeline ?? {}, input.userName, same, input.boardAt ?? null, input.rosterNames ?? []), ...ruleItems(records, input.timeline ?? {}), ...moneyItems(moneyLedger), ...menuItems(input.menu, input.responseFacts, input.refusalHold), ...errandItems(input.awayPlans, input.board), ...contactItems(input.contacts, input.messages ?? [], { anchors: input.anchors ?? null, arrivals: input.arrivals ?? [], knockLive: input.knockLive, confirmFloor: input.confirmFloor ?? null }), ...matterItems(records)];
     const byId = new Map(items.map(item => [item.id, item]));
     // 同一件几处来源：口袋和约定对得上（规划者写明了跟着哪件，或题目、露面、用在和约定说的是一回事），两边互相记着对方的编号
     for (const p of items.filter(x => x.kind === '约定')) for (const row of arr(input.menu)) {
@@ -233,15 +279,18 @@ function contactOwnerCardFirstThenRoster(cast, key, same) {
 }
 
 // 给前台的事账读口：所有输入从同一窗口的只读状态取，失败时由调用方退回旧逻辑。
-export function pendingFor(store, records, chatKey, { anchor = null, present = [], recentUser = '', timeline = null, knowsRefusal = null } = {}) {
+export function pendingFor(store, records, chatKey, { anchor = null, present = [], recentUser = '', timeline = null, knowsRefusal = null, management = false } = {}) {
     const chat = store.requireChat(chatKey);
     const all = store.currentMessages(chatKey);
-    const menu = store.menuOf(chatKey);
     const messages = anchor ? (() => {
         const m = /^(\d+):(.+)$/.exec(String(anchor));
         return m && messageIn(all, { pos: Number(m[1]) - 1, fp: m[2] }) ? all.slice(0, Number(m[1])) : all;
     })() : all;
-    let visible = records.visible(chatKey, { through: anchor ? messages.at(-1)?.pos ?? -1 : null });
+    const through = messages.at(-1)?.pos ?? -1;
+    const menu = store.menuOf(chatKey).map(m => /^sunk/.test(m.status) && m.settled_pos <= through
+        ? { ...m, answeredBeforeSinking: choseBeforeMissed(store, records, chatKey, m.id, m.settled_pos) } : m);
+    const refusals = refusalState(store, records, chatKey, { through });
+    let visible = promiseRefusalView(store, records, chatKey, records.visible(chatKey, { through }), through);
     if (knowsRefusal) {
         const byId = new Map(visible.map(r => [r.id, r]));
         visible = visible.map(r => {
@@ -263,8 +312,8 @@ export function pendingFor(store, records, chatKey, { anchor = null, present = [
     // 版本里带上口袋各件的状态（进口袋、用上了是菜单日志变的，条数不变）
     const seqHash = createHash('sha1').update(messages.map(m => `${m.pos}:${m.fp}:${m.boardMark ?? ''}`).join('|')).digest('hex').slice(0, 16);
     const rowsHash = createHash('sha1').update((timeline?.rows ?? []).map(r => `${r.pos}:${r.day}:${r.part ?? ''}`).join('|')).digest('hex').slice(0, 16);
-    const key = JSON.stringify({ chatKey, seqHash, time: [timeline?.timeView ?? 'firm', timeline?.today, timeline?.part, rowsHash], records: visible.map(r => `${r.id}:${r.closed_by?.id ?? ''}:${r.answered_by?.id ?? ''}:${r.superseded_by?.id ?? ''}:${r.promise ? r.refused_by?.map(link => link.id).join('/') ?? '' : ''}`).join(','), menu: menu.map(m => `${m.id}:${m.status}:${m.held_by ?? ''}`).join(','), meta, anchor, present });
-    if (pendingCache.has(key)) {
+    const key = JSON.stringify({ chatKey, seqHash, refusal: refusals.signature, time: [timeline?.timeView ?? 'firm', timeline?.today, timeline?.part, rowsHash], records: visible.map(r => `${r.id}:${r.closed_by?.id ?? ''}:${r.answered_by?.id ?? ''}:${r.superseded_by?.id ?? ''}:${r.promise ? r.refused_by?.map(link => link.id).join('/') ?? '' : ''}`).join(','), menu: menu.map(m => `${m.id}:${m.status}:${m.held_by ?? ''}:${m.answeredBeforeSinking ? 1 : 0}`).join(','), meta, anchor, present });
+    if (!management && pendingCache.has(key)) {
         const value = pendingCache.get(key); pendingCache.delete(key); pendingCache.set(key, value); return value;
     }
     const board = boardFor(store, records, chatKey, { anchor, present, recentUser, timeline });
@@ -300,7 +349,11 @@ export function pendingFor(store, records, chatKey, { anchor = null, present = [
     let anchors = null, arrivals = [];
     try { anchors = meta.anchors ? JSON.parse(meta.anchors) : null; } catch {}
     try { arrivals = JSON.parse(meta.arrivals || '[]') ?? []; } catch {}
-    const value = foldPending({ records: visible, menu, awayPlans, contacts, anchors, arrivals, knockLive: store.knockLiveFor?.(chatKey), confirmFloor: confirmFloorOf(store, chatKey), board, boardAt, timeline: timeline ?? {}, messages, userName, rosterNames, cast, relation, named: namedParties(cast, userName), history: store.historyOf?.(chatKey), same, homes: lifeSheet(visible).homes });
+    const responseFacts = management ? readResponseFacts(store, records, chatKey, {
+        through, menuIds: menu.map(m => m.id), includeStaged: true,
+    }) : null;
+    const value = foldPending({ records: visible, menu, responseFacts, refusalHold: refusals.hold, awayPlans, contacts, anchors, arrivals, knockLive: store.knockLiveFor?.(chatKey), confirmFloor: confirmFloorOf(store, chatKey), board, boardAt, timeline: timeline ?? {}, messages, userName, rosterNames, cast, relation, named: namedParties(cast, userName), history: store.historyOf?.(chatKey), same, homes: lifeSheet(visible).homes });
+    if (management) return value;
     pendingCache.set(key, value);
     while (pendingCache.size > 32) pendingCache.delete(pendingCache.keys().next().value);
     return value;

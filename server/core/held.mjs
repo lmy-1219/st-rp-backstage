@@ -1,7 +1,8 @@
+import { resolveIdentity, sameIdentity } from './cast.mjs';
 import { personWord } from './pronoun.mjs';
 import { setupKeyFor, progressKeyFor, correctionCount } from './setup-key.mjs';
-import { MENU_EVIDENCE_PROTOCOL, menuEvidenceVersion, menuBoundaryEvidence, citedMenuProof } from './menu-evidence.mjs';
-import { activeRoster } from '../extension/sync.mjs';
+import { MENU_EVIDENCE_PROTOCOL, actualMenuRecord, menuEvidenceVersion, menuRecordVersion, menuBoundaryEvidence, citedMenuProof } from './menu-evidence.mjs';
+import { activeRoster, isCard } from '../extension/sync.mjs';
 import { messageIn } from '../extension/source-valid.mjs';
 import { knowsByName, knownIn } from './records.mjs';
 // 心里压着的事（用户 10/16，小说转卡那边做开局单时的发现："不止是误会，主要是认知错位和角色性格以及剧情条件的关系，这是剧情节奏和拉扯的来源……
@@ -150,24 +151,62 @@ export function nodeBasis(node, store, chatKey, planId) {
     if (material !== old) store.setMeta(key, JSON.stringify({ ...state, material }));
     return JSON.stringify(material);
 }
+// 只接受采用稿中本人实际做出的状态变化。核验负责解释持续条件，程序只对同一人和物。
+function witnessedPossession(record, object, messages) {
+    const holder = { avatar: record.holder, name: record.holder_name };
+    if (!object || record.life?.kind !== '东西' || !resolveIdentity([holder], { name: record.life.who }).person
+        || !['做', '改变'].includes(record.type) || record.todo || record.promise || !actualMenuRecord(record)) return false;
+    const source = messageIn(messages, record);
+    return !!source && !source.hidden && sameIdentity({ avatar: source.speaker }, holder)
+        && !!resolveIdentity([source], { name: holder.name }).person
+        && (source.is_user ? sameIdentity(holder, { avatar: 'user' }) : isCard(holder))
+        && record.quotes?.some(quote => typeof quote === 'string' && quote.includes(object) && source.text?.includes(quote));
+}
+
+export function possessionLossBases(item, quotes, { menuRecords = [], messages = [] }, saved = null) {
+    if (!quotes?.length) return [];
+    const bound = new Set((item.conditions ?? []).filter(c => c.basis?.type === 'record').map(c => c.basis.id));
+    if (!bound.size) return [];
+    const cited = new Map(quotes.map(q => [q.source, q.quote]));
+    const valid = [];
+    for (const base of menuRecords) {
+        if (!bound.has(base.id)) continue;
+        const object = str(base.life?.now);
+        if (!witnessedPossession(base, object, messages) || base.life.gone === object) continue;
+        const version = menuRecordVersion(base);
+        if (saved && !saved.some(b => b.id === base.id && b.version === version)) continue;
+        const holder = { avatar: base.holder, name: base.holder_name };
+        const same = r => sameIdentity({ avatar: r.holder }, holder) && !!resolveIdentity([holder], { name: r.holder_name }).person;
+        const changes = menuRecords.filter(r => r.pos >= base.pos && same(r) && (r.life?.gone === object || r.life?.now === object)
+            && witnessedPossession(r, object, messages));
+        if (changes.some(r => r.pos === base.pos && r.life.gone === object)) continue;
+        const loss = changes.find(r => r.pos > base.pos && r.life.gone === object && cited.get(r.id)?.includes(object)
+            && !changes.some(next => next.pos >= r.pos && next.life.now === object));
+        if (loss) valid.push({ id: base.id, version });
+    }
+    return valid;
+}
+
 // 只在这一次菜单读取中共用；下一次读取仍重新核对来源、证据和修订。
 export function createMenuVerifier(store, chatKey, ctx) {
     const context = ctx ?? nodeContext(store, chatKey);
     const plan = store.lastReadyPlan(chatKey);
     // nodeBasis 会维护材料版本；必须在空日志、终结证据或旧件过滤之前执行，整次读取只做一次。
     const basis = nodeBasis(effectivePlanNode(store, chatKey, plan, context), store, chatKey, plan?.id);
-    return item => verifyMenuItem(store, chatKey, item, context, basis);
+    return (item, { checkPossession = false } = {}) => verifyMenuItem(store, chatKey, item, context, basis, checkPossession);
 }
 export function menuVerification(store, chatKey, item, ctx) {
     return createMenuVerifier(store, chatKey, ctx)(item);
 }
-function verifyMenuItem(store, chatKey, item, context, basis) {
+function verifyMenuItem(store, chatKey, item, context, basis, checkPossession) {
     let rows;
     try { rows = JSON.parse(store.getMeta(`menu_checks:${chatKey}:${item.id}`) ?? '[]'); } catch { return { state: '未核' }; }
     if (!Array.isArray(rows) || !rows.length) return { state: '未核' };
     const valid = rows.filter(r => {
         const completion = ['办完了', '演过了'].includes(r.state);
         if (r.source !== JSON.stringify(item.sourceAt ?? null) || !verificationProofLive(r, context)) return false;
+        if (r.possessionBases) return checkPossession && r.candidateVersion === menuEvidenceVersion(item)
+            && possessionLossBases(item, r.quotes, context, r.possessionBases).length > 0;
         if (!completion) return true;
         if (r.protocol !== MENU_EVIDENCE_PROTOCOL || r.candidateVersion !== menuEvidenceVersion(item)) return false;
         return menuBoundaryEvidence(item, r.state === '办完了' ? '收尾' : '露面', {
@@ -175,7 +214,9 @@ function verifyMenuItem(store, chatKey, item, context, basis) {
         }).proofs.some(pair => citedMenuProof(pair, r.records));
     });
     if (!valid.length) return { state: '未核' };
-    const completed = valid.filter(r => ['办完了', '前提没了', '演过了'].includes(r.state));
+    // 已经演过或办完时，持有条件只影响新上场，不能覆盖正面的正文结论。
+    const presented = valid.some(r => ['办完了', '演过了'].includes(r.state));
+    const completed = valid.filter(r => ['办完了', '前提没了', '演过了'].includes(r.state) && (!presented || !r.possessionBases));
     const candidates = completed.length ? completed : valid.filter(r => r.nodeBasis === basis);
     const last = candidates.length ? Math.max(...candidates.map(r => r.through ?? -1)) : -1;
     const latest = candidates.filter(r => (r.through ?? -1) === last);

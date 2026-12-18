@@ -6,7 +6,8 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { projectSource, sourceIndex, sourceMessage } from './source-basis.mjs';
-import { sameIdentity, messageIsPerson, resolveIdentity } from './cast.mjs';
+import { sameIdentity, messageIsPerson, resolveIdentity, identityRoster } from './cast.mjs';
+import { isCard } from '../extension/sync.mjs';
 import { assertKnockReader } from './store.mjs';
 import { cutBranchAnchors, presenceAt } from '../extension/presence.mjs';
 import { sameSource, sameText, messageIn } from '../extension/source-valid.mjs';
@@ -53,14 +54,66 @@ export function arrivalState(e, messages, entries = [], anchors = null, sourceLi
 }
 
 const json = (v, fallback = null) => { try { return JSON.parse(v ?? 'null') ?? fallback; } catch { return fallback; } };
+export function situationRecipientOf(name, { roster, members, principal, choices } = {}) {
+    const people = [...new Map([...identityRoster(roster, { cardChoices: choices }), ...(members ?? [])]
+        .filter(person => person?.avatar).map(person => [person.avatar, person])).values()];
+    const cardInRoom = resolveIdentity(people, name, { members, identityChoices: choices });
+    const result = cardInRoom.status === 'unmatched' && !choices?.[name] ? resolveIdentity(people, name) : cardInRoom;
+    const avatar = result.person?.avatar;
+    const realCard = isCard(result.person) || result.status === 'chosen' && isCard({ avatar });
+    if (result.status === 'ambiguous' || choices?.[name] && !avatar || name === principal && realCard) return false;
+    return name && name === principal ? 'user' : realCard ? avatar : null;
+}
+
+export const SITUATION_RECIPIENT = Symbol('situation recipient');
+
+// 历史分支界限依次是本窗、父窗，再往上到各祖先窗。
+export function situationReceiptBounds(db, limits) {
+    const bounds = new Map();
+    if (limits.size <= 1 || !db?.prepare("select 1 from sqlite_master where type = 'table' and name = 'events'").get()) return bounds;
+    const branch = db.prepare("select id from events where chat_key = ? and kind = 'branch' order by id limit 1");
+    let ceiling = Infinity;
+    for (const origin of limits.keys()) {
+        bounds.set(origin, ceiling);
+        ceiling = Math.min(ceiling, branch.get(origin)?.id ?? Infinity);
+    }
+    return bounds;
+}
+
+export function situationReceiptIndex({ messages, limits, bounds = new Map() }) {
+    const byPos = new Map(messages.map(message => [message.pos, message]));
+    const bySid = Map.groupBy(messages.filter(message => message.sid), message => message.sid);
+    return { byPos, bySid, limits, bounds };
+}
+
+export function situationTickReference(tick) {
+    const basis = json(tick.time_basis);
+    return { chatKey: tick.chat_key, pos: tick.anchor_pos, fp: tick.anchor_fp,
+        sid: basis?.sid ?? null, sw: basis?.sw, sentAt: basis?.sentAt, eventFloor: basis?.eventFloor };
+}
+
+export function situationReceiptMessage(index, ref, through = Infinity, { exact = true } = {}) {
+    const cut = index.limits.get(ref?.chatKey);
+    if (cut == null || !Number.isInteger(ref.pos) || ref.pos < 0 || ref.pos >= cut) return null;
+    const eventCeiling = index.bounds.get(ref.chatKey) ?? Infinity;
+    if (ref.eventFloor !== undefined && (!Number.isSafeInteger(ref.eventFloor) || ref.eventFloor < 0 || ref.eventFloor >= eventCeiling)) return null;
+    const numbered = ref.sid ? index.bySid.get(ref.sid) : null;
+    const message = ref.sid ? (numbered?.length === 1 ? numbered[0] : null) : index.byPos.get(ref.pos);
+    if (!message || message.hidden || message.pos >= cut || message.pos > through || !sameText(ref.fp, message.fp)) return null;
+    if ((exact || ref.sw != null) && (message.sw ?? null) !== (ref.sw ?? null)) return null;
+    if ((exact || ref.sentAt != null) && (message.sent_at ?? null) !== (ref.sentAt ?? null)) return null;
+    return message;
+}
+
 // 存储适配器只取原始数据；判定交给纯模块，不回调 menuOf/visible/时间线。
 const projections = new WeakMap();
 const contexts = new WeakMap();
 export function setSourceContext(db, context) { contexts.set(db, context); projections.delete(db); }
 export function sourceProjection(db, chatKey) {
-    const version = db.prepare('select total_changes() n').get().n;
+    const version = db.prepare('select total_changes() n, data_version from pragma_data_version').get();
     let cache = projections.get(db);
-    if (!cache || cache.version !== version) projections.set(db, cache = { version, values: new Map() });
+    if (!cache || cache.version.n !== version.n || cache.version.data_version !== version.data_version)
+        projections.set(db, cache = { version, values: new Map() });
     if (!cache.values.has(chatKey)) cache.values.set(chatKey, readSourceProjection(db, chatKey));
     return cache.values.get(chatKey);
 }
@@ -72,7 +125,7 @@ function readSourceProjection(db, chatKey) {
     const limits = context?.limits ?? new Map();
     const meta = key => json(q('select value from meta where key = ?').get(key)?.value);
     const drafts = meta(`door_handoffs:${chatKey}`) ?? [];
-    const messages = q(`select s.pos, s.fp, s.hidden, s.sw, s.sent_at, m.is_user, m.speaker from chat_seq s
+    const messages = q(`select s.pos, s.fp, s.sid, s.hidden, s.sw, s.sent_at, m.is_user, m.speaker, m.name from chat_seq s
         join chats c on c.key = s.chat_key join messages m on m.story_id = c.story_id and m.fp = s.fp where s.chat_key = ? order by s.pos`).all(chatKey)
         .map(m => ({ ...m, doorRevision: drafts.find(d => sameSource(d, m))?.revision ?? null }));
     const entries = chats.flatMap(c => (meta(`arrivals:${c.key}`) ?? []).map(e => ({ ...e, origin: c.key })));
@@ -140,7 +193,48 @@ function readSourceProjection(db, chatKey) {
         const basis = arrivalBasis(entry);
         return basis ? evaluate(basis, options) : { state: 'unknown', reason: '缺唯一进场来源', pos: null };
     };
-    const record = (row, options) => {
+    let bySid, receiptIndex, legacyDeliveries, receiptPeople;
+    const readLegacyDeliveries = () => {
+        if (!q("select 1 from sqlite_master where type = 'table' and name = 'situation_spreads'").get()) return new Map();
+        const columns = q('pragma table_info(situation_spreads)').all();
+        if (!columns.some(column => column.name === 'delivery_basis')) return new Map();
+        const rows = q(`select t.chat_key, t.anchor_pos, t.anchor_fp, t.time_basis, s.id spread_id, s.record_id, s.delivery_basis
+            from situation_ticks t join situation_spreads s on s.tick_id = t.id
+            where t.story_id = ? and s.delivery_basis is not null`).all(chat.story_id);
+        const receipts = new Map();
+        for (const row of rows) {
+            const refs = json(row.delivery_basis);
+            if (row.record_id != null) receipts.set(row.record_id, {});
+            if (Array.isArray(refs)) for (const ref of refs) {
+                if (Number.isSafeInteger(ref?.record_id)) receipts.set(ref.record_id, { ...ref, tick: situationTickReference(row) });
+            }
+        }
+        return receipts;
+    };
+    const situationReceipt = row => {
+        const saved = json(row.source_instance);
+        return saved?.kind === 'situation-delivery' ? saved : (legacyDeliveries ??= readLegacyDeliveries()).get(row.id);
+    };
+    const record = (row, options = {}) => {
+        if (options.receipt) {
+            const ref = options.receipt;
+            const receipts = receiptIndex ??= situationReceiptIndex({ messages, limits, bounds: situationReceiptBounds(db, limits) });
+            const tick = situationReceiptMessage(receipts, ref.tick, options.through, { exact: false });
+            const delivery = tick && situationReceiptMessage(receipts, ref, options.through);
+            if (delivery && ref.kind === 'situation-delivery') {
+                receiptPeople ??= {
+                    roster: q('select avatar, name, role from cast where story_id = ?').all(meta(`setup_split:${chatKey}`) ? chatKey : chat.story_id),
+                    members: json(chat.members, []), choices: meta(`card_choices:${chatKey}`) ?? {},
+                };
+                const principal = messages.findLast(message => message.pos <= options.through && !message.hidden && message.is_user)?.name;
+                const recipient = situationRecipientOf(ref.target, { ...receiptPeople, principal });
+                if (recipient === false || recipient !== ref.targetAvatar || ref.targetAvatar && ref.targetAvatar !== row.holder)
+                    return { state: 'not-live', reason: '传开收件身份已经改变', pos: null };
+            }
+            if (!delivery || !sameText(row.fp, ref.fp))
+                return { state: 'not-live', reason: '传开交付不属于当前窗口或原稿', pos: null };
+            return { state: 'live', pos: delivery.pos };
+        }
         const basis = typeof row.source_basis === 'string' ? json(row.source_basis) : row.source_basis;
         if (row.source_basis != null && !basis) return { state: 'unknown', reason: '来源 JSON 无效', pos: null };
         const source = basis ?? legacy.get(row.id);
@@ -148,11 +242,17 @@ function readSourceProjection(db, chatKey) {
         if (row.job_id == null) return { state: 'live', reason: '普通正文来源', pos: row.pos };
         const ref = json(row.source_instance), candidates = index.byFp.get(row.fp) ?? [];
         const positions = ref?.pos == null ? json(q('select positions from extract_jobs where id = ?').get(row.job_id)?.positions, []) : [];
+        if (ref?.sid) {
+            bySid ??= Map.groupBy(messages, m => m.sid);
+            const exact = (bySid.get(ref.sid)?.length === 1 ? candidates : []).filter(m => m.sid === ref.sid);
+            const instance = uniqueOrdinarySource(row, exact, ref, Array.isArray(positions) ? positions : []);
+            return instance ? { state: 'live', pos: instance.pos } : { state: 'not-live', reason: '普通账来源原稿已失效' };
+        }
         const instance = uniqueOrdinarySource(row, candidates, ref, Array.isArray(positions) ? positions : []);
         if (instance && !meta(`ordinary_collision:${chatKey}:${row.fp}:${instance.sent_at}`)) return { state: 'live', pos: instance.pos };
         return { state: 'unknown', reason: '普通账来源实例不唯一', pos: ref?.pos ?? (positions.length === 1 ? positions[0] : null) };
     };
-    return { index, entries, legacy, legacyMenus, arrivalBasis, evaluate, arrival, record };
+    return { index, entries, legacy, legacyMenus, arrivalBasis, evaluate, arrival, record, situationReceipt, refusalState: context?.refusalState };
 }
 
 function uniqueOrdinarySource(row, candidates, ref, positions) {
@@ -162,24 +262,74 @@ function uniqueOrdinarySource(row, candidates, ref, positions) {
     return m && !duplicate && (m.sw === ref.sw || ref.legacy && ref.sw == null) && (ref.revision == null || m.doorRevision === ref.revision) ? m : null;
 }
 
+export function supportsRequestChoice(value) {
+    const contract = json(value);
+    return contract?.version === 1 && Array.isArray(contract.responseParts)
+        && contract.responseParts.some(part => typeof part?.request === 'string' && part.request.trim());
+}
+
+// 仅识别 settleMatters 写的旧派生形态。实际采用稿与同题的其他记录仍按各自来源。
+export function programMissedMenu(row) {
+    if (row.job_id != null || row.type !== '心里' || row.quotes !== '[]' || row.source_basis) return null;
+    const matter = json(row.matter);
+    if (matter?.kind !== '没人接' || !Number.isSafeInteger(matter.menu) || !matter.who
+        || matter.who !== row.holder_name || matter.who !== row.about) return null;
+    const sentence = `${matter.who}排的「${matter.title ?? ''}」没人接`;
+    return row.text === sentence || row.text.startsWith(sentence + '：') ? matter.menu : null;
+}
+
 // 基础候选先补入有明确旧关联的 ID；gone: / 被搬过的 fp 不能在 SQL join 时丢失。
-export function sourceRows(db, chatKey, { status = 'ok', type = null, through = Infinity, rawBasis = false } = {}) {
+export function sourceRows(db, chatKey, { status = 'ok', type = null, through = Infinity, rawBasis = false, excludeRefusalProjection = false } = {}) {
     const projection = sourceProjection(db, chatKey), ids = [...projection.legacy.keys()];
     const rows = db.prepare(`select r.*, min(s.pos) pos from records r join chats c on c.key = ? and c.story_id = r.story_id
         left join chat_seq s on s.chat_key = c.key and s.fp = r.fp
         where r.status = ? ${type ? 'and r.type = ?' : ''}
         and (s.pos is not null or r.source_basis is not null ${ids.length ? `or r.id in (${ids.map(() => '?').join(',')})` : ''})
         group by r.id`).all(chatKey, status, ...(type ? [type] : []), ...ids);
-    const visible = [], rejected = [];
-    for (const row of rows) {
-        const state = projection.record(row, { through, rawBasis });
+    const visible = [], rejected = [], bases = new Map(), candidateBases = new Map(), aftermath = new Map();
+    let readContract;
+    const missedHadChoice = (id, through) => {
+        if (id == null) return false;
+        readContract ??= db.prepare('select value from meta where key = ?');
+        return supportsRequestChoice(readContract.get(`menu_contract:${id}`)?.value)
+            && projection.refusalState?.({ through })?.hasExplicitChoice?.(id);
+    };
+    for (const { refusal_basis, refusal_aftermath, ...row } of rows) {
+        if (refusal_aftermath != null && excludeRefusalProjection) continue;
+        candidateBases.set(row.id, refusal_basis != null);
+        const receipt = refusal_aftermath != null && row.job_id == null ? projection.situationReceipt(row) : null;
+        const state = projection.record(row, { through, rawBasis, receipt });
         if (state.state !== 'live') rejected.push({ id: row.id, fp: row.fp, status: row.status, ...state, recoverable: state.state !== 'unknown' });
         if (state.pos == null || state.pos > through || state.state === 'not-live') continue;
         const source_basis = json(row.source_basis) ?? projection.legacy.get(row.id) ?? null;
-        visible.push({ ...row, original_fp: row.fp, fp: source_basis?.delivery?.fp ?? row.fp, pos: state.pos, source_basis, source_unknown: state.state === 'unknown' });
+        const missed = status === 'ok' && !rawBasis && !excludeRefusalProjection && !source_basis ? programMissedMenu(row) : null;
+        if (missedHadChoice(missed, state.pos)) continue;
+        if (refusal_aftermath != null) aftermath.set(row.id, json(refusal_aftermath));
+        if (refusal_basis != null) bases.set(row.id, excludeRefusalProjection ? json(refusal_basis) : null);
+        visible.push({ ...row, ...(receipt ? { source_instance: null, [SITUATION_RECIPIENT]: receipt.targetAvatar ?? null } : {}),
+            original_fp: row.fp, fp: source_basis?.delivery?.fp ?? row.fp, pos: state.pos, source_basis, source_unknown: state.state === 'unknown' });
     }
     visible.sort((a, b) => a.pos - b.pos || a.id - b.id);
-    return { rows: visible, rejected, projection };
+    // 明确办结指向的行动可能已离开本窗或晚于截止。按原记录号核查，不能拿同名行动补证。
+    const targets = [...new Set(visible.filter(r => r.type === '了结' && r.idea_ref != null).map(r => r.idea_ref))];
+    const unresolved = rows[0] && Object.hasOwn(rows[0], 'refusal_basis') ? targets.filter(id => !candidateBases.has(id)) : [];
+    const boundTargets = new Set(targets.filter(id => candidateBases.get(id)));
+    if (unresolved.length) for (const row of db.prepare('select r.id, r.refusal_basis from json_each(?) ids join records r on r.id = ids.value').all(JSON.stringify(unresolved))) {
+        if (row.refusal_basis != null) boundTargets.add(row.id);
+    }
+    if (excludeRefusalProjection) {
+        const refusalLinked = new Set(bases.keys());
+        for (const r of visible) if (r.type === '了结' && boundTargets.has(r.idea_ref)) refusalLinked.add(r.id);
+        return { rows: visible, rejected, projection, bases, refusalLinked, boundTargets };
+    }
+    // 原始时间线无须读行动。若没有接上依赖核查，带绑定的记录及其办结不得充当事实。
+    if (!bases.size && !boundTargets.size && !aftermath.size) return { rows: visible, rejected, projection };
+    const state = rawBasis ? null : projection.refusalState?.({ through });
+    const live = state?.liveRecords;
+    const aftermathLive = proofs => Array.isArray(proofs) && proofs.length > 0 && proofs.every(proof => state?.aftermath?.live(proof));
+    return { rows: visible.filter(r => (!bases.has(r.id) || live?.has(r.id))
+        && (!aftermath.has(r.id) || aftermathLive(aftermath.get(r.id)))
+        && (r.type !== '了结' || !boundTargets.has(r.idea_ref) || live?.has(r.idea_ref))), rejected, projection };
 }
 
 export function arrivalBasis(store, chatKey, { avatar, trigger, sourceStep = null, handoff = null, basisDay = null }) {

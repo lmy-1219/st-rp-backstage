@@ -10,6 +10,7 @@ import { personWord } from './pronoun.mjs';
 import { entryOf, reachedFor, weakPair, WORLD, ifSunkOf, ifTakenOf } from './planner.mjs';
 import { plainOf } from './promises.mjs';
 import { knowsByName } from './records.mjs';
+import { choseBeforeMissed } from './refusal-dependencies.mjs';
 
 export const MATTER_FRESH_DAYS = 3;   // 只有他知道的，这几天里他每次开口都带着
 const MATTER_MAX = 4, FRESH_MAX = 3, HIT_MAX = 3;
@@ -83,7 +84,7 @@ export function talksOf(r, text) {
 // arrivedAt(pos, 名字)：返回选中进场的 { how, source_basis }，不是则为 null；旧人工区间的字符串回调仍兼容。
 // 他牵头的消息、电话类口袋在他当面进场那一下用掉（场记章程第 11 条，试玩 10/10）：那条消息没发出去过，人直接来了——
 // 不记成"他发来过消息"的牵头，改记成他这回的来意（只他知道；说了、办了由记账了结，离场就过去了）
-export function settleMatters({ store, records, chatKey, storyId, messages, presentAt = () => [], remoteAt = () => [], placeAt = () => null, arrivedAt = () => null, holderOf = n => `name:${n}`, userName = null, player = [], camera = null, same = (a, b) => a === b }) {
+export function settleMatters({ store, records, chatKey, storyId, messages, presentAt = () => [], remoteAt = () => [], placeAt = () => null, arrivedAt = () => null, holderOf = n => `name:${n}`, userName = null, player = [], camera = null, refusalHold = () => false, same = (a, b) => a === b }) {
     if (!records?.addDerived) return [];
     // 从启用那一刻起算：那时菜单日志走到哪、最后一条在哪；之后拿出来、交出去的才记（删回去重来的也算之后）
     let since = null;
@@ -104,8 +105,9 @@ export function settleMatters({ store, records, chatKey, storyId, messages, pres
     }
     const made = [];
     // 沉了（章程 F2）：牵头的人心里记一笔"他排的事没人接：没接会怎样"，挂在沉底那条上。玩家牵头的、"世界"牵头的不记；过期的（时机过了）不是沉底，不记
-    for (const m of items.filter(m => /^sunk/.test(m.status) && Number.isFinite(m.settled_pos) && (!since || m.settled_pos >= since.pos))) {
+    for (const m of items.filter(m => !refusalHold(m.id) && /^sunk/.test(m.status) && Number.isFinite(m.settled_pos) && (!since || m.settled_pos >= since.pos))) {
         if (m.who === WORLD || player.includes(m.who) || m.who === camera || !m.who) continue;
+        if (choseBeforeMissed(store, records, chatKey, m.id, m.settled_pos)) continue;
         if (all.some(r => r.matter?.menu === m.id && r.matter.kind === MISSED)) continue;
         const at = messages.find(x => x.pos === m.settled_pos);
         if (!at) continue;
@@ -115,7 +117,7 @@ export function settleMatters({ store, records, chatKey, storyId, messages, pres
             matter: { menu: m.id, title: m.title ?? '', entry: entryOf(m), who: m.who, kind: MISSED } });
         made.push({ id, menu: m.id, pos: at.pos, holderName: m.who, audience: [m.who], missed: true });
     }
-    const menu = items.filter(m => SETTLED.has(m.status) && Number.isFinite(m.settled_pos) && (!since || m.settled_pos >= since.pos || after?.has(m.id)));
+    const menu = items.filter(m => !refusalHold(m.id) && SETTLED.has(m.status) && Number.isFinite(m.settled_pos) && (!since || m.settled_pos >= since.pos || after?.has(m.id)));
     if (!menu.length) return made;
     const have = new Set(all.filter(r => r.matter?.menu != null && r.matter.kind !== LEAD).map(r => r.matter.menu));
     const led = new Set(all.filter(r => r.matter?.kind === LEAD).map(r => r.matter.menu));
@@ -166,7 +168,7 @@ export function settleMatters({ store, records, chatKey, storyId, messages, pres
 // 他牵头的那几件，他后来当面开过口：当面办过了，收起来（用户 10/8：包厢那件一直标着还没下文，她发消息时又从"先辨真假"演起）。
 // 每次折都看（场记章程第 11 条，试玩 10/10：原来只在他离场那一下看——那时他开口的那几条常还没进账、牵头的那件也可能离场以后才补记，就一直开着）。
 // wide：连他是"谁"、却不是他牵头那份的旁人那几件也看他开过口没有——只在他离场那一下用；他人还在场时这么收，场上刚拿出来的事他一开口就没了
-export function closeLed({ records, chatKey, storyId, who, fp, same = (a, b) => a === b, wide = true }) {
+export function closeLed({ records, chatKey, storyId, who, fp, same = (a, b) => a === b, wide = true, mayAutoClose = () => true }) {
     const vis = records.visible(chatKey);
     // 已经有了结记录指着它的（做了、不做了……）不再记第二条：只看 isOpenMatter 不够——了结和原记录的链接可能下一次同步才接上、
     // 也可能先被一条"回答"占了（带 kind 的不算了结），每折一次就多记一条"当面办过了"（三家对比：同一句重复了二十来行）
@@ -175,10 +177,11 @@ export function closeLed({ records, chatKey, storyId, who, fp, same = (a, b) => 
     const acted = r => vis.some(x => x.pos > r.pos && x.job_id != null && same(x.holder_name, who) && ['说', '做'].includes(x.type));
     // 他牵头的那份：旧的"牵头"记录，或记账绑在这件上、他自己名下的实际记录（T140b 起不再照抄计划补记"牵头"）
     const mine = r => r.matter.kind === LEAD || (!r.matter.kind && r.matter.evidence && same(r.matter.who, who));
-    const done = vis.filter(r => open(r) && mine(r) && same(r.holder_name, who) && acted(r));
+    const done = vis.filter(r => open(r) && mine(r) && same(r.holder_name, who) && acted(r) && mayAutoClose(r.matter.menu));
     // 接到这件事的那一边（电话是谁接的、场面是谁看见的）跟着收：他当面把这件事接着办了
     const menus = new Set(done.map(r => r.matter.menu).filter(x => x != null));
-    const theirs = vis.filter(r => open(r) && !done.includes(r) && !PRIVATE.has(r.matter.kind) && (menus.has(r.matter.menu) || (wide && same(r.matter.who, who) && acted(r))));
+    const theirs = vis.filter(r => open(r) && !done.includes(r) && !PRIVATE.has(r.matter.kind)
+        && (menus.has(r.matter.menu) || (wide && same(r.matter.who, who) && acted(r))) && mayAutoClose(r.matter.menu));
     for (const r of [...done, ...theirs]) records.addDerived({ storyId, fp, type: '了结', ideaRef: r.id, outcome: '做了', text: `${who}当面办过了：「${r.matter.title}」`, holder: r.holder, holderName: r.holder_name, audience: r.audience ?? [who] });
     return [...done, ...theirs].map(r => r.id);
 }

@@ -5,6 +5,9 @@
 // 只有一眼要看时照旧单独调（main.runState／runScene），解析失败的那一格照单独调失败处理。面板能关（glance.enabled）。题材无关。
 import { STATE_SYSTEM, parseState } from './state.mjs';
 import { SCENE_SYSTEM, parseScene } from './scene.mjs';
+import { claimRequestRound, commitRequests, prepareRequests } from './request-evidence.mjs';
+import { playModeOf } from './slot.mjs';
+import { requestReplyRows } from './request-reply.mjs';
 
 const OUT = /^只输出一个 JSON[：:]/;
 // 各自那条"只输出一个 JSON：{…}"改成"这一眼的答案是一个 JSON：{…}"（格式说明留着，字段都在里面）
@@ -84,15 +87,55 @@ export function leftPrompt({ doubts = [], messages = [], userName = '玩家', re
 }
 
 // 合并关着时仍可只问第三眼；注入 complete，测试不接真模型。
-export async function completeGlance({ config, spentToday = 0, state = null, scene = null, doubts = [], came = [], messages = [], userName = '玩家', complete }) {
+export async function completeGlance({ config, spentToday = 0, state = null, scene = null, doubts = [], came = [], messages = [], userName = '玩家', complete, requestContext = null }) {
     if (config.glance?.enabled === false) { state=null; scene=null; }
     if (!state && !scene && !doubts.length && !came.length) return null;
     const stage=config.stages?.scene;
     if (!stage?.baseUrl || !stage.apiKey || !stage.model || spentToday >= (config.extractor?.dailyBudgetUsd ?? Infinity)) return null;
     const modelCandidates = rows => rows.map(d => ({ ...d, who: d.candidateId ?? d.who, aliases: [...new Set([d.who, ...(d.aliases ?? [])])] }));
-    return complete({ system:glanceSystem({state:!!state,scene:!!scene,left:!!doubts.length,came:!!came.length}),
+    const base = { system:glanceSystem({state:!!state,scene:!!scene,left:!!doubts.length,came:!!came.length}),
         user:glancePrompt({state,scene,left:doubts.length?leftPrompt({doubts:modelCandidates(doubts),messages,userName}):null,
-            came:came.length?camePrompt({doubts:modelCandidates(came),messages,userName}):null}) });
+            came:came.length?camePrompt({doubts:modelCandidates(came),messages,userName}):null}) };
+    const parts = [state, scene, doubts.length, came.length].filter(Boolean).length;
+    if (!requestContext || config.glance?.enabled === false || parts < 2) return complete(base);
+    const { store, records, chatKey, log } = requestContext;
+    const latest = messages.at(-1);
+    let batch = null;
+    try {
+        if (latest && !latest.is_user && store.requireChat(chatKey).enabled && playModeOf(store, chatKey, config) === 'full') {
+            batch = prepareRequests(store, records, chatKey, [latest], { urgent: true });
+            if (batch && !claimRequestRound(store, chatKey, batch)) batch = null;
+        }
+    } catch (error) {
+        log?.('request check prepare failed: ' + error.message);
+        batch = null;
+    }
+    if (!batch) return complete(base);
+
+    const prompt = { system: base.system + '\n\n' + batch.system + '\n在同一个外层 JSON 中另加顶层「请求核实」数组，逐行填写。', user: base.user + '\n\n' + batch.user };
+    const started = Date.now();
+    let usage = null, status = 'failed', rows = 0;
+    try {
+        const reply = await complete(prompt, { retryPrompt: base });
+        usage = reply.usage;
+        const answers = reply.usedRetryPrompt ? null : parseGlance(reply.text).requestAnswers;
+        status = reply.usedRetryPrompt ? 'retry' : answers ? 'answered' : 'unreadable';
+        rows = answers?.length ?? 0;
+        if (rows) try {
+            if (store.requireChat(chatKey).enabled) commitRequests(store, records, chatKey, batch, answers);
+        } catch (error) { log?.('request check commit failed: ' + error.message); }
+        return reply;
+    } catch (error) {
+        usage = error.usage;
+        throw error;
+    } finally {
+        const costUsd = usage?.input != null || usage?.output != null
+            ? ((usage.input ?? 0) * stage.priceInPerM + (usage.output ?? 0) * stage.priceOutPerM) / 1e6 : null;
+        try {
+            store.logEvent?.(chatKey, 'request_check', { entry: 'glance', batches: 1, extraCalls: 0, extraChars: prompt.system.length + prompt.user.length - base.system.length - base.user.length,
+                ms: Date.now() - started, costUsd, status, rows });
+        } catch (error) { log?.('request check tally failed: ' + error.message); }
+    }
 }
 
 // → { state: parseState 的结果（[] 也算答了）| null（没答、答坏了）, scene: parseScene 的结果 | null（没答）, left: { 名字: 走了没 } | null }
@@ -104,8 +147,9 @@ export function parseGlance(text) {
     Object.defineProperty(none, 'came', { value: null });
     const a = s.indexOf('{'), b = s.lastIndexOf('}');
     if (a < 0 || b <= a) return none;
+    const body = s.slice(a, b + 1);
     let v;
-    try { v = JSON.parse(s.slice(a, b + 1)); } catch { return none; }
+    try { v = JSON.parse(body); } catch { return none; }
     if (!v || typeof v !== 'object') return none;
     const has = k => Object.prototype.hasOwnProperty.call(v, k);
     let st = null, sc = null, lf = null;
@@ -125,5 +169,8 @@ export function parseGlance(text) {
         left,
         came: parsedCame,
     };
-    return result.state === null && result.scene === null && result.left === null && !has('来了') ? none : result;
+    const parsed = result.state === null && result.scene === null && result.left === null && !has('来了') ? none : result;
+    const answers = requestReplyRows(body, v, { cell: '请求核实' });
+    if (answers) Object.defineProperty(parsed, 'requestAnswers', { value: answers });
+    return parsed;
 }
