@@ -151,7 +151,7 @@ export function createWorker({ store, records, getConfig, clientFactory = create
             kind: 'extract', key: `${chat.key}:${window[0].fp}:${window.length}`, chatKey: chat.key, why,
             system: prepared.system, user: prepared.user,
             checks: '原文片段逐字核对、持有人和在场的人由程序定、每条消息最多记几条；不合格的条目会被拦下留痕',
-            meta: { chatKey: chat.key, fps: window.map(m => m.fp), positions: window.map(m => m.pos), ...(prepared.refusalSnapshot ? { refusalSnapshot: prepared.refusalSnapshot } : {}), ...(budget ? { budget: true } : {}), ...(transient ? { transient: true } : {}) },
+            meta: { chatKey: chat.key, fps: window.map(m => m.fp), positions: window.map(m => m.pos), ...(prepared.refusalSnapshot ? { refusalSnapshot: prepared.refusalSnapshot } : {}), ...(prepared.arrangementSnapshot ? { arrangementSnapshot: prepared.arrangementSnapshot } : {}), ...(budget ? { budget: true } : {}), ...(transient ? { transient: true } : {}) },
         });
     }
     // 今天的花费到没到上限；到了而且能交给窗口（没设 fallback: off）：记账交给窗口接着记（试玩 10/12：到了上限就停，落了八十多条）
@@ -172,7 +172,7 @@ export function createWorker({ store, records, getConfig, clientFactory = create
             const start = messages.findIndex(m => m.pos === window[0].pos);
             const context = messages.slice(Math.max(0, start - 2), start);
             const config = getConfig();
-            const prepared = prepareWindow({ store, records, config, chat, window, refusalSnapshot: meta.refusalSnapshot ?? null, context, names: { user: userName(messages) }, pocket: candidatesOf(meta.chatKey), known: knownOf(chat, userName(messages)), remoteOf: remoteOf(chat, messages), facePresentOf: facePresentOf(chat), presence: presenceFor(chat, messages) });
+            const prepared = prepareWindow({ store, records, config, chat, window, refusalSnapshot: meta.refusalSnapshot ?? null, arrangementSnapshot: meta.arrangementSnapshot ?? null, context, names: { user: userName(messages) }, pocket: candidatesOf(meta.chatKey), known: knownOf(chat, userName(messages)), remoteOf: remoteOf(chat, messages), facePresentOf: facePresentOf(chat), presence: presenceFor(chat, messages) });
             const jobId = records.startJob({ storyId: chat.story_id, chatKey: chat.key, positions: meta.positions, model: 'window', provider: 'window' });
             try {
                 const r = applyReply({ store, records, config, chat, window, prepared, jobId, raw: text });

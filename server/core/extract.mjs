@@ -11,6 +11,7 @@ import { rankByOverlap } from './recall.mjs';
 import { LIFE_KINDS } from './life.mjs';
 import { callAudienceOf, isPrivate, visOf, visibleTo } from './visibility.mjs';
 import { sourceMessage } from './source-basis.mjs';
+import { eventGroupDeclaration } from './event-groups.mjs';
 import { presentIn } from './landing.mjs';
 import { MENU_EVIDENCE_PROTOCOL, menuEvidenceVersion, menuSource, actualMenuRecord, quotedMenuRecord } from './menu-evidence.mjs';
 import { inspectRequestRows } from './request-reply.mjs';
@@ -19,6 +20,9 @@ import { messageIn, sameSource } from '../extension/source-valid.mjs';
 
 import { registerPromptDefaults, promptText } from './prompt-slots.mjs';
 export const TYPES = ['说', '心里', '做', '想法', '改变', '时间', '了结', '钱', '关系', '协议', '归属', '立场', '余波'];
+const ARRANGEMENT_INSTRUCTION = '某条「说」另记一个已经谈妥的新约时，同时核对玩家本人是否确实同意这一项。若本次给出了旧约和玩家答复，在该条新约上写「改约确认」：{"原约":当次给出的旧约数字编号,"答复楼":玩家消息号,"判定":"明确同意/未同意/待核","原句":"包含语气和同句上下文的玩家完整原句","条件":"该原句中本次改变的连续原文"}。按完整答复判断；拿不准填待核。前文引文仅供这一格核实，不能给前文另记普通记录。';
+const DELIVERY_INSTRUCTION = '某条「做」记到交付且能指出本楼发生的动作时，在该条加「交付依据」：{"判定":"本人交付/他人交付/待核","施事":"原文中完整动作者","动作":"本楼连续原动作分句","对象":"原文中的完整物件","去向":"原文中的实际去向"}。动作分句保留身份、动作、对象及去向。按实际动作判断，拿不准填待核。';
+
 const TENSES = ['当时', '现在', '将来'];
 const DURATIONS = ['当场', '几天', '几周', '直到被改变', '永久'];
 const QUOTE_MAX = 40;
@@ -741,7 +745,21 @@ function windowPresence(chat, names, remoteOf, presence = {}) {
     return (m, rec = null) => presentAt(m.pos, { members, anchors, presence, userName: names.user, speakerName: m.displayName, remote: remoteOf(m.pos), type: rec?.type ?? null, holderName: rec?.holderName ?? null, message: m });
 }
 
-export function prepareWindow({ store = null, records, config, chat, window, context, names, onlyTypes = null, pocket = [], known = [], remoteOf = () => [], facePresentOf = () => [], presence = {}, refusalSnapshot = undefined }) {
+function arrangementSources(window, context, clean, openItems) {
+    if (!window.some(message => !message.is_user)) return null;
+    const oldIds = openItems.filter(row => row.promise).map(row => row.id);
+    if (!oldIds.length) return null;
+    const sources = [...context, ...window].flatMap((message, index) => {
+        if (message.hidden || !message.is_user || message.speaker !== 'user' || !message.sent_at || !Number.isInteger(message.sw)) return [];
+        const cleanText = clean(message.text);
+        const shown = index < context.length ? cleanText.slice(0, 800) : cleanText;
+        if (!shown || shown !== message.text) return [];
+        return [{ ...sourceMessage(message), sid: message.sid, visibleEnd: shown.length }];
+    });
+    return sources.length ? { sources, oldIds } : null;
+}
+
+export function prepareWindow({ store = null, records, config, chat, window, context, names, onlyTypes = null, pocket = [], known = [], remoteOf = () => [], facePresentOf = () => [], presence = {}, refusalSnapshot = undefined, arrangementSnapshot = undefined }) {
     const clean = stripper(config.strip);
     const presenceOf = windowPresence(chat, names, remoteOf, presence);
     const openIdeas = records.openIdeas(chat.key);
@@ -757,13 +775,18 @@ export function prepareWindow({ store = null, records, config, chat, window, con
     const refusal = !onlyTypes && refusalSnapshot === undefined ? prepareRefusalEvidence(store, records, chat.key, { window, context, openItems }) : null;
     const user = refusal ? `${baseUser}\n\n【本窗有效拒绝及可用原稿】\n${refusal.user}` : baseUser;
     const system = refusal ? `${baseSystem}\n\n${refusal.system}` : baseSystem;
+    const arrangement = arrangementSnapshot !== undefined ? arrangementSnapshot
+        : store && !onlyTypes ? arrangementSources(window, context, clean, openItems) : null;
+    const evidenceUser = arrangement ? '\n\n【可核改约的玩家楼】' + arrangement.sources.map(source => source.pos).join('、') : '';
+    const evidenceInstructions = store && !onlyTypes ? [DELIVERY_INSTRUCTION, ...(arrangement ? [ARRANGEMENT_INSTRUCTION] : [])] : [];
+    const eventSystem = evidenceInstructions.length ? [system, ...evidenceInstructions].join('\n\n') : system;
     const conditionItems = new Map(pocket.filter(m => String(m.showCondition ?? '').trim()).map(m => [m.id,
         { condition: m.showCondition, source: m.sourceAt ? { ...m.sourceAt } : null }]));
     // 待核对象（同一次调用里给的那几件）：版本按给出时的样子定，计划后来改了，这次的绑定就不算数
     const menuRefs = new Map(pocket.map(m => [m.id, { id: m.id, who: m.who, title: m.title ?? '', status: m.status ?? 'pocket', entry: m.entry ?? null, origin: m.origin ?? null,
         source: menuSource(m) ? { ...menuSource(m) } : null, version: menuEvidenceVersion(m),
         show: String(m.showCondition || m.surface || '').trim(), close: String(m.closeText ?? '').trim(), conditioned: !!String(m.showCondition ?? '').trim() }]));
-    return { clean, presenceOf, remoteOf, facePresentOf, openIdeas, linkIds: new Set(openItems.map(r => r.id)), linkRows: new Map(openItems.map(r => [r.id, { holder: r.holder_name ?? r.holder, guess: !!r.guess, matter: !!r.matter }])), recent, known: givenKnown, pocketIds: new Set(pocket.filter(m => (m.status ?? 'pocket') === 'pocket').map(m => m.id)), menuIds: new Set(pocket.filter(m => ['pocket', 'waiting'].includes(m.status ?? 'pocket')).map(m => m.id)), conditionItems, menuRefs, user, system, refusalSnapshot: refusal?.snapshot ?? refusalSnapshot ?? null };
+    return { clean, presenceOf, remoteOf, facePresentOf, openIdeas, linkIds: new Set(openItems.map(r => r.id)), linkRows: new Map(openItems.map(r => [r.id, { holder: r.holder_name ?? r.holder, guess: !!r.guess, matter: !!r.matter }])), recent, known: givenKnown, pocketIds: new Set(pocket.filter(m => (m.status ?? 'pocket') === 'pocket').map(m => m.id)), menuIds: new Set(pocket.filter(m => ['pocket', 'waiting'].includes(m.status ?? 'pocket')).map(m => m.id)), conditionItems, menuRefs, user: user + evidenceUser, system: eventSystem, refusalSnapshot: refusal?.snapshot ?? refusalSnapshot ?? null, arrangementSnapshot: arrangement };
 }
 
 // 露面：要有本楼引文，证明里存候选版本；只证明露面，不升级成收尾。没认的带上原因，交给 worker 留痕。
@@ -808,6 +831,32 @@ function bindMenuClaim(r, window, prepared) {
     return own ? null : '不是这件的牵头人做的：只挂关联，不算证明';
 }
 
+const evidenceObject = (value, fields) => value && typeof value === 'object' && !Array.isArray(value)
+    && fields.every(field => typeof value[field] === 'string' && value[field].trim() !== '');
+
+function eventCaptureClaims(items, arrangement) {
+    const confirmations = new Map(), deliveries = new Map();
+    const declares = (item, type, key) => item?.型 === type && Object.hasOwn(item, key);
+    const confirmationRows = items.filter(item => declares(item, '说', '改约确认'));
+    const targetOf = item => JSON.stringify([Number(item.消息号), item.改约确认?.原约]);
+    const claimsByTarget = Map.groupBy(confirmationRows, targetOf);
+    for (const item of confirmationRows) {
+        const claim = item.改约确认;
+        const valid = evidenceObject(claim, ['判定', '原句', '条件']) && ['明确同意', '未同意', '待核'].includes(claim.判定)
+            && Number.isSafeInteger(claim.答复楼) && arrangement?.oldIds.includes(claim.原约)
+            && claimsByTarget.get(targetOf(item)).length === 1;
+        const source = valid && arrangement.sources.find(source => source.pos === claim.答复楼);
+        confirmations.set(item.__n, source ? { claim, source } : null);
+    }
+    for (const item of items.filter(item => declares(item, '做', '交付依据'))) {
+        const claim = item.交付依据;
+        const valid = evidenceObject(claim, ['判定', '施事', '动作', '对象', '去向'])
+            && ['本人交付', '他人交付', '待核'].includes(claim.判定);
+        deliveries.set(item.__n, valid ? claim : null);
+    }
+    return { confirmations, deliveries };
+}
+
 // 拿到回答以后：解析、核对、落账。模型答的和窗口交回的走同一条路。
 export function applyReply({ store = null, records, config, chat, window, prepared, jobId, raw, usage = null, onlyTypes = null, receiveRequests = false, verificationOnlyPos = null }) {
     let decoded;
@@ -848,6 +897,10 @@ export function applyReply({ store = null, records, config, chat, window, prepar
     const quarantined = new Set(rejected.filter(row => row.refusalQuarantined).map(row => row.record._n));
     const write = { jobId, storyId: chat.story_id, fps: window.map(m => m.fp), accepted, rejected, usage: used, costUsd,
         raw: withoutRefusalClaims(raw, decoded.items, bound, quarantined), markDone: !onlyTypes };
+    if (store && !onlyTypes && !decoded.repaired) {
+        const declarations = new Map(items.map(item => [item?.__n, eventGroupDeclaration(item)]).filter(([, value]) => value));
+        write.eventCapture = { store, chatKey: chat.key, declarations, ...eventCaptureClaims(items, prepared.arrangementSnapshot) };
+    }
     if (accepted.some(row => row.sameBatchRefusal)) {
         write.bindSameBatchRefusal = sameBatchRefusalBinder(store, records, chat.key, window, decoded.items, accepted);
         write.finalizeRaw = ({ boundOrdinals, rejectedOrdinals }) => withoutRefusalClaims(raw, decoded.items,

@@ -12,6 +12,7 @@ import { normalizeRelations, personOf, leaderOf } from './relations.mjs';
 import { absentPeople, pickContact } from './contacts.mjs';
 import { sharedMatter } from './matters.mjs';
 import { refusalState } from './refusal-dependencies.mjs';
+import { travelContactFor } from './travel-contact.mjs';
 import { narrationOf, canonicalPart, PARTS } from './timeline.mjs';
 // slot.mjs 也 import 这里（旁白那一格读名单）：两边都只在调用时用对方，循环引用没事
 import { timelineFor, playModeOf, menuDays, paceFor, supplyEligibility, pocketTime, candidateProjection, pocketAvailabilityFor, playerEntryMenuAt } from './slot.mjs';
@@ -177,7 +178,7 @@ export function doorAt(input = {}) {
         const comesToDoor = m => (m.playerEntry?.entry !== 'triggered' || m.playerEntry.action?.avatar === card.avatar)
             && (entryOf(m) === '找上门' || ['消息', '电话'].includes(m.entry));
         const notEnteredYet = m => !enteredSince(pocketAt(m), { who, avatar: card.avatar, messages, anchors: input.anchors ?? null, arrivals: input.arrivalHistory ?? input.arrivals ?? [], knockLive: input.knockLive, confirmFloor: input.confirmFloor ?? null });
-        const pockets = (memory ? [] : menu).filter(m => !heldMenus.has(m.id) && ownIdentity(m) && notVetoed(m) && inPocket(m) && notBlocked(m) && comesToDoor(m) && notEnteredYet(m));
+        const pockets = (memory ? [] : menu).filter(m => !m.travelContactPending && !heldMenus.has(m.id) && ownIdentity(m) && notVetoed(m) && inPocket(m) && notBlocked(m) && comesToDoor(m) && notEnteredYet(m));
         const reached = !memory && reach && ownIdentity({...reach,who:reach.person ?? reach.who});
         let playerRequest = (input.playerRequests ?? []).find(r => ownIdentity(r));
         const called = playerRequest ? playerRequest.way === '电话' ? '打来电话' : playerRequest.way === '上门' ? '叫他过来' : '发来消息'
@@ -347,11 +348,16 @@ export function doorFor(store, records, chatKey, { present = [], recentUser = ''
     const entryMessages = anchor === 'start' || (match && !matched) ? [] : messages;
     // 后件仍按完整目录核实前件是否已有独立收尾。
     const rawMenu = playerEntryMenuAt(store, records, chatKey, store.menuOf?.(chatKey) ?? [], entryMessages, undefined, { includeHeld: true });
+    const userName = [...messages].reverse().find(m => m.is_user)?.name ?? '玩家';
+    const contact = travelContactFor(store, records, chatKey, {
+        menu: rawMenu, messages: entryMessages, anchor, board, reader: 'user', readerName: userName,
+    });
     const heldMenus = rawMenu.filter(m => refusalHold(m.id)).map(m => m.id);
     const availability = pocketAvailabilityFor(store, records, chatKey, { menu: rawMenu, messages: entryMessages, timeline, present, board, exhausted: out, planner });
     const menu = awaitingPockets(earlyLeads(store, rawMenu, timeline, { visible, messages }), { messages, isDone, record: planner?.record !== false, same: sameWho })
         .map(m => {
             const entry = hasPocketAccess(m) ? availability.get(m.id) : null;
+            if (!contact(m)) return { ...m, travelContactPending: true };
             return entry || out(m) ? { ...m, ...(entry ? { playerEntry: { allowed: entry.allowed, entry: entry.entry, action: entry.action } } : {}), ...(out(m) ? { exhausted: true } : {}) } : m;
         });
     const holds = read(store, `arrival_hold:${chatKey}`, []);
@@ -361,7 +367,6 @@ export function doorFor(store, records, chatKey, { present = [], recentUser = ''
     try { anchors = chat.anchors ? JSON.parse(chat.anchors) : null; } catch {}
     try { members = (chat.members ? JSON.parse(chat.members) : []).map(m => ({ avatar: m?.avatar ?? null, name: m?.name ?? null, disabled: !!m?.disabled })); } catch {}
     const request = read(store, `arrival_request:${chatKey}`);
-    const userName = [...messages].reverse().find(m => m.is_user)?.name ?? '玩家';
     const dayOf = timeline?.dayOf ?? (pos => timeline?.rows?.filter(r => r.pos <= pos).at(-1)?.day ?? timeline?.today ?? 0);
     const offers = store.contactOffers?.(chatKey) ?? [];
     const lastPos = messages.at(-1)?.pos ?? 0;

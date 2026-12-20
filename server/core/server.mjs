@@ -327,8 +327,28 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
         'POST /v1/extract-retry-skipped': b => needWorker().retrySkipped({ chatKey: str(b.chatKey, 'chatKey') }),
         'POST /v1/records': b => {
             if (!records) bad('records unavailable');
-            const chatKey = str(b.chatKey, 'chatKey');
-            store.requireChat(chatKey);
+            const chatKey = str(b.chatKey, 'chatKey'), chat = store.requireChat(chatKey);
+            if (Object.hasOwn(b, 'eventCorrection')) {
+                const edit = b.eventCorrection;
+                if (!edit || typeof edit !== 'object' || Array.isArray(edit)
+                    || Object.keys(b).some(key => !['chatKey', 'window', 'eventCorrection'].includes(key))) {
+                    bad('按组纠正须单独提交纠正操作。');
+                }
+                const { action, version, groupId, recordId, field, value } = edit;
+                if (!['view', 'correct', 'undo'].includes(action)) bad('请选择查看、纠正或撤销。');
+                const keys = ['action'];
+                if (action !== 'view') keys.push('version', 'groupId', 'recordId', 'field');
+                if (action === 'correct') keys.push('value');
+                if (Object.keys(edit).some(key => !keys.includes(key))) bad('请求包含无法核对的纠正字段。');
+                if (!chat.enabled) throw Object.assign(new Error('当前窗口未启用。'), { status: 409 });
+                if (!records.eventCorrections || !records.correctEvent) throw Object.assign(new Error('后台暂不支持按组纠正记录。'), { status: 503 });
+                if (action === 'view') return records.eventCorrections(chatKey);
+                const tokens = action === 'correct' ? [version, groupId, field, value] : [version, groupId, field];
+                if (tokens.some(token => typeof token !== 'string' || !token.trim()) || !Number.isSafeInteger(recordId) || recordId <= 0) {
+                    bad('请选择有效的记录和纠正值。');
+                }
+                return records.correctEvent(chatKey, { action, version, groupId, recordId, field, ...(action === 'correct' ? { value } : {}) });
+            }
             // 面板上连被改掉的一起给（带 superseded_by／closed_by，划线显示）
             return { records: records.visible(chatKey, { status: b.rejected ? 'rejected' : 'ok', type: str(b.type, 'type', { optional: true }), all: true }) };
         },
@@ -1414,7 +1434,8 @@ export function dispatchRequest(store, routes, name, body, headers = {}) {
     if (key != null && window?.groupId === false) mismatch();
     if (operation === 'absence' && body.mode !== undefined && body.chatKey == null) mismatch();
     const declaration = operation === 'declarations' || operation === 'declarations-save';
-    if ((tool && !declaration) || globalRoutes.has(operation)) return route(body);
+    const eventCorrection = operation === 'records' && Object.hasOwn(body, 'eventCorrection');
+    if ((tool && !declaration && !eventCorrection) || globalRoutes.has(operation)) return route(body);
     if (operation === 'handoff' || operation === 'plan-submit' || (operation === 'advise' && body.planId != null)) mismatch();
     if (key == null && (
         (operation === 'preset' && body.apply === undefined && body.save === undefined)

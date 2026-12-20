@@ -7,7 +7,7 @@ import { choseBeforeMissed, refusalState } from './refusal-dependencies.mjs';
 import { promiseOf, promiseProgress, promiseRefusalView, settledTwins, settledByDoing, relatedTo } from './promises.mjs';
 import { expiredTodo, timedOut, askedOther, answeredTodo } from './recall.mjs';
 import { knowsByName } from './records.mjs';
-import { buildLedger, namedParties } from './money.mjs';
+import { amountsIn, buildLedger, namedParties } from './money.mjs';
 import { entryOf, ifTakenOf, ifSunkOf } from './planner.mjs';
 import { settledMatter } from './matters.mjs';
 import { settledBy, paceFor, timelineFor } from './slot.mjs';
@@ -94,6 +94,23 @@ function promiseItems(records, timeline, same) {
         list.push(base({ id: `promise:${r.id}`, kind: '约定', text: r.text, who: p.doers, with: p.with, owner: p.doers[0] ?? r.holder_name ?? r.holder, when: p.due, since: r.pos, source: { type: r.type, id: r.id }, status, statusAt, why, settledBy: evidence?.id ?? close?.id ?? inferred?.id }));
     }
     return [...open, ...done.sort((a, b) => (b.statusAt ?? b.since) - (a.statusAt ?? a.since))];
+}
+
+// 事件取材只把同一用途的完整可用记录交给两本账，之后才按归属编号取其中的结果。
+export function eventMaterialState(context, visible) {
+    const { store, records, chatKey, through, timeline = {}, messages = [], userName, cast = [],
+        rosterNames = cast.map(r => r.name).filter(Boolean), relation = null, same = (a, b) => a === b,
+        history = store?.historyOf?.(chatKey) } = context;
+    const ids = new Set(visible.map(r => r.id));
+    const projected = store && records ? promiseRefusalView(store, records, chatKey, visible, through) : visible;
+    // 拒绝链接也须有可用原记录，不能从隐藏的行推知约定已黄。
+    const promiseRecords = projected.map(r => !r.refused_by?.some(link => !ids.has(link.id)) ? r
+        : { ...r, refused_by: r.refused_by.filter(link => ids.has(link.id)) });
+    const whenOf = new Map(promiseRecords.filter(r => r.promise).map(r => [r.id, promiseOf(r)?.when]));
+    const promises = new Map(promiseItems(promiseRecords, timeline, same).map(item => [item.source.id, { item, when: whenOf.get(item.source.id) }]));
+    const ledger = buildLedger(visible, { named: namedParties(cast, userName), roster: rosterNames, cast, relation,
+        messages: messages.filter(m => m.pos <= (through ?? Infinity)), history });
+    return { promises, ledger, moves: new Set(ledger.moves.map(r => r.id)), amountsIn };
 }
 
 function todoItems(records, messages, board, timeline, userName, same, boardAt = null, rosterNames = []) {
@@ -312,7 +329,7 @@ export function pendingFor(store, records, chatKey, { anchor = null, present = [
     // 版本里带上口袋各件的状态（进口袋、用上了是菜单日志变的，条数不变）
     const seqHash = createHash('sha1').update(messages.map(m => `${m.pos}:${m.fp}:${m.boardMark ?? ''}`).join('|')).digest('hex').slice(0, 16);
     const rowsHash = createHash('sha1').update((timeline?.rows ?? []).map(r => `${r.pos}:${r.day}:${r.part ?? ''}`).join('|')).digest('hex').slice(0, 16);
-    const key = JSON.stringify({ chatKey, seqHash, refusal: refusals.signature, time: [timeline?.timeView ?? 'firm', timeline?.today, timeline?.part, rowsHash], records: visible.map(r => `${r.id}:${r.closed_by?.id ?? ''}:${r.answered_by?.id ?? ''}:${r.superseded_by?.id ?? ''}:${r.promise ? r.refused_by?.map(link => link.id).join('/') ?? '' : ''}`).join(','), menu: menu.map(m => `${m.id}:${m.status}:${m.held_by ?? ''}:${m.answeredBeforeSinking ? 1 : 0}`).join(','), meta, anchor, present });
+    const key = JSON.stringify({ chatKey, seqHash, correction: records.eventCorrectionVersion?.(chatKey, { through }), refusal: refusals.signature, time: [timeline?.timeView ?? 'firm', timeline?.today, timeline?.part, rowsHash], records: visible.map(r => `${r.id}:${r.closed_by?.id ?? ''}:${r.answered_by?.id ?? ''}:${r.superseded_by?.id ?? ''}:${r.promise ? r.refused_by?.map(link => link.id).join('/') ?? '' : ''}`).join(','), menu: menu.map(m => `${m.id}:${m.status}:${m.held_by ?? ''}:${m.answeredBeforeSinking ? 1 : 0}`).join(','), meta, anchor, present });
     if (!management && pendingCache.has(key)) {
         const value = pendingCache.get(key); pendingCache.delete(key); pendingCache.set(key, value); return value;
     }

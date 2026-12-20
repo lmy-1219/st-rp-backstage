@@ -1,11 +1,14 @@
 import { freshChain, memberReaderKind } from './store.mjs';
 import { sameText } from '../extension/source-valid.mjs';
 import { callAudienceOf, isPrivate, visibilityTag, visOf, visibleTo } from './visibility.mjs';
-import { isSelfLabel } from '../extension/sync.mjs';
+import { activeRoster, isCard, isSelfLabel } from '../extension/sync.mjs';
 import { parseOutput } from './extract.mjs';
-import { SITUATION_RECIPIENT, programMissedMenu, sourceRows, presenceOpts, presentIn } from './landing.mjs';
+import { SITUATION_RECIPIENT, programMissedMenu, sourceRows, sourceProjection, presenceOpts, presentIn } from './landing.mjs';
+import { boardLoader } from './board.mjs';
 import { menuMatterNeedsResult } from './menu-evidence.mjs';
 import { setupKeyOfChat } from './setup-key.mjs';
+import { captureEventArrangement, captureEventGroupEvidence, eventGroupMember, readEventGroupEvidence } from './event-groups.mjs';
+import { correctionOperation, correctionView, eventCorrectionModel, eventCorrectionVersion as correctionVersion } from './event-corrections.mjs';
 
 // 记录（证据账）：每条都挂在一条消息（局＋指纹）上，带原文片段、谁的说法、当时谁在场。
 // 一个窗口能看到哪些记录，只看它当前序列里还有没有那条消息——改稿删稿后旧记录自动不可见。
@@ -315,6 +318,7 @@ export function openRecords(db) {
     try { db.exec('alter table records add column source_instance text'); } catch {}
     try { db.exec('alter table records add column refusal_basis text'); } catch {}
     try { db.exec('alter table records add column refusal_aftermath text'); } catch {}
+    try { db.exec('alter table records add column event_group_basis text'); } catch {}
     db.exec("create index if not exists records_refusal_basis on records(story_id) where refusal_basis is not null and status = 'ok'");
     db.exec(`update records as r set source_instance = coalesce((
         select json_object('fp', r.fp, 'pos', s.pos, 'sentAt', s.sent_at, 'sw', s.sw, 'legacy', 1)
@@ -407,7 +411,7 @@ export function openRecords(db) {
 
     // 一次抽取的结果整体落账：记录（含被拦下的，留痕不丢）＋这些消息标记为已记账。
     // markDone=false：补记某一型时不改"这条消息由哪段记下"（重核按它找回原来那一段）。
-    function finishJob({ jobId, storyId, fps, accepted, rejected, usage, costUsd, raw, markDone = true, bindSameBatchRefusal = null, finalizeRaw = null }) {
+    function finishJob({ jobId, storyId, fps, accepted, rejected, usage, costUsd, raw, markDone = true, bindSameBatchRefusal = null, finalizeRaw = null, eventCapture = null }) {
         const insert = insertRecord();
         const candidates = q(`select s.pos, s.sid from chat_seq s join extract_jobs j on j.chat_key = s.chat_key
             where j.id = ? and s.fp = ? and s.sent_at is ?`);
@@ -459,6 +463,7 @@ export function openRecords(db) {
             relinkEdited(storyId, fps, accepted.flatMap((r, i) => ids[i] == null ? [] : [{ ...r, id: ids[i] }]), jobId);
             for (const r of rejected) put(r.record, 'rejected', r.reason);
             for (const i of failed) put(accepted[i], 'rejected', invalid.has(i) ? '同批拒绝与后续行动的原稿依据未通过核验' : '本段引用的拒绝依赖行动未通过核验');
+            if (eventCapture) writeEventGroups(eventCapture, accepted.flatMap((row, i) => ids[i] == null ? [] : [{ row, id: ids[i] }]));
             const acceptedCount = accepted.length - failed.size, rejectedCount = rejected.length + failed.size;
             const boundOrdinals = new Set(accepted.flatMap((r, i) => ids[i] != null && (r.refusalBasis || tokens.has(i)) ? [r._n] : []));
             const rejectedOrdinals = new Set([...failed].map(i => accepted[i]._n));
@@ -502,7 +507,7 @@ export function openRecords(db) {
             if (!chatKey || !gone.length) continue;
             // 后面还按原来的说法记着的：改动之后的记录里，和不再成立的那几件说的是同一回事的
             const pos = q('select pos from chat_seq where chat_key = ? and fp = ?').get(chatKey, fp)?.pos;
-            const later = pos == null ? [] : visible(chatKey).filter(r => r.pos > pos && gone.some(g => similar(g.text, r.text) >= 0.3)).slice(0, 8);
+            const later = pos == null ? [] : eventOriginal(chatKey, null).filter(r => !r.superseded_by && r.pos > pos && gone.some(g => similar(g.text, r.text) >= 0.3)).slice(0, 8);
             let list = [];
             try { list = JSON.parse(q('select value from meta where key = ?').get(`edit_report:${chatKey}`)?.value ?? '[]'); } catch {}
             list = [...list.filter(x => !sameText(x.fp, fp)), { pos, fp, at: now(), gone: gone.map(g => g.text).slice(0, 8), later: later.map(r => ({ id: r.id, pos: r.pos, text: r.text })) }].slice(-10);
@@ -548,6 +553,169 @@ export function openRecords(db) {
     // 对账以后每条还带：closed_by（被看得见的"了结"或"回答"关上了：{id, pos}）、superseded_by（被看得见的"改掉"换掉了，以后不算数）。
     // 被改掉的默认不给（那一格、规划、账本都只拿活着的）；all=true 时连它们一起给（面板上划线显示）。
     function visible(chatKey, { status = 'ok', type = null, all = false, rawBasis = false, through = null } = {}) { return memo('visible', `${chatKey}|${status}|${type ?? ''}|${all ? 1 : 0}|${rawBasis ? 1 : 0}|${through ?? ''}`, () => readVisible(chatKey, { status, type, all, rawBasis, through }), a => [...a]); }
+    const eventOriginal = (chatKey, through) => memo('event_original', JSON.stringify([chatKey, through]),
+        () => readVisible(chatKey, { through, all: true, original: true }));
+    function groupEvidence(chatKey, through) {
+        const stored = q(`select r.id, r.event_group_basis from records r join chats c on c.story_id = r.story_id
+            where c.key = ? and r.status = 'ok' and json_valid(r.event_group_basis) order by r.id`).all(chatKey);
+        if (!stored.length) return { groups: new Map(), claims: [], evidence: new Map(), saved: new Map(),
+            membership: new Map(), arrangements: [], arrangementMembers: new Map(), arrangementWithdrawals: [] };
+        const basis = new Map(stored.map(row => [row.id, JSON.parse(row.event_group_basis)]));
+        const index = sourceProjection(db, chatKey).index;
+        const textAt = q('select m.text from messages m join chats c on c.story_id = m.story_id where c.key = ? and m.fp = ?');
+        const textOf = message => textAt.get(chatKey, message.fp)?.text;
+        return readEventGroupEvidence(eventOriginal(chatKey, through), basis, { ...index, textOf });
+    }
+    const eventSnapshot = (chatKey, through) => memo('event_groups', JSON.stringify([chatKey, through]), () => groupEvidence(chatKey, through));
+    function eventGroups(chatKey, { through = null } = {}) {
+        return [...eventSnapshot(chatKey, through).groups.values()].filter(group => group.members.length)
+            .map(({ id, object, originId, members, retellings }) => ({ id, object, originId,
+                members: members.map(({ recordId, object: memberObject, quote, actionQuotes, travel, requiresCondition }) => ({
+                    recordId, object: memberObject, quote, ...(actionQuotes?.length ? { quotes: [...actionQuotes] } : {}),
+                    ...(travel ? { travel: structuredClone(travel) } : {}),
+                    ...(requiresCondition ? { requiresCondition: [...requiresCondition] } : {}),
+                })),
+                ...(retellings ? { retellings: structuredClone(retellings) } : {}),
+            }));
+    }
+    function eventGroupClaims(chatKey, { through = null } = {}) {
+        return structuredClone(eventSnapshot(chatKey, through).claims);
+    }
+    function eventArrangements(chatKey, { through = null } = {}) {
+        return structuredClone(eventSnapshot(chatKey, through).arrangements);
+    }
+    function eventArrangementWithdrawals(chatKey, { through = null } = {}) {
+        return structuredClone(eventSnapshot(chatKey, through).arrangementWithdrawals);
+    }
+    const hasCorrections = () => memo('has_event_corrections', '', () => !!q('select 1 from event_corrections limit 1').get());
+    const correctionOperations = chatKey => memo('event_correction_operations', chatKey, () => {
+        if (!hasCorrections()) return [];
+        const { limits } = sourceProjection(db, chatKey).index;
+        const stored = q('select id, chat_key, change from event_corrections where chat_key = ? and id <= ?');
+        const forkCut = q('select event_correction_cut from chats where key = ?');
+        let versionCut = Number.MAX_SAFE_INTEGER;
+        const operations = [];
+        for (const [key, floorCut] of limits) {
+            for (const op of stored.all(key, versionCut)) {
+                const change = JSON.parse(op.change);
+                if (change.identity.source.pos < floorCut && change.identity.origin.source.pos < floorCut)
+                    operations.push({ id: op.id, chat_key: op.chat_key, ...change });
+            }
+            versionCut = Math.min(versionCut, forkCut.get(key)?.event_correction_cut ?? 0);
+        }
+        return operations.sort((a, b) => a.id - b.id);
+    });
+    const correctionsOf = (chatKey, through) => memo('event_corrections', JSON.stringify([chatKey, through]), () => {
+        const { messages: source, limits } = sourceProjection(db, chatKey).index;
+        const textOf = q(`select m.text from messages m join chats c on c.story_id = m.story_id
+            where c.key = ? and m.fp = ?`);
+        const snapshot = eventSnapshot(chatKey, through);
+        const positions = new Set([...snapshot.evidence.values()].map(row => row.pos));
+        const messages = new Map(source.filter(m => !m.hidden && positions.has(m.pos)).map(m => [m.pos, textOf.get(chatKey, m.fp)?.text]));
+        const user = source.findLast(m => !m.hidden && m.is_user && m.pos <= (through ?? Infinity))?.name;
+        const previous = fp => q('select value from meta where key = ?').get('fresh_from:' + fp)?.value;
+        const mayManage = row => !!user && (row.holder === 'user' || knowsByName(row, user));
+        return eventCorrectionModel({ rows: eventOriginal(chatKey, through), operations: correctionOperations(chatKey),
+            snapshot, messages, source, mayManage, previous, limits, through: through ?? Infinity });
+    });
+    const requireCorrectionChat = chatKey => {
+        if (typeof chatKey !== 'string' || !q('select 1 from chats where key = ?').get(chatKey))
+            throw Object.assign(new Error('未知聊天窗口。'), { status: 404 });
+    };
+    const currentCorrections = (chatKey, model) => {
+        const revision = q('select value from meta where key = ?').get('sync_rev:' + chatKey)?.value ?? 0;
+        return correctionView(chatKey, revision, model ?? correctionsOf(chatKey, null));
+    };
+    const eventCorrections = chatKey => {
+        requireCorrectionChat(chatKey);
+        return currentCorrections(chatKey);
+    };
+    const eventCorrectionVersion = (chatKey, { through = null } = {}) => correctionOperations(chatKey).length
+        ? correctionVersion(correctionsOf(chatKey, through)) : '';
+    const eventCorrectionHistory = (chatKey, { currentOnly = false } = {}) => {
+        const operations = correctionOperations(chatKey);
+        if (!operations.length) return [];
+        const model = correctionsOf(chatKey, null);
+        const present = ref => {
+            const message = model.adoptedMessage(ref);
+            return !!message && !message.hidden;
+        };
+        const retained = currentOnly ? operations.filter(op => present(op.identity.source) && present(op.identity.origin.source)) : operations;
+        const active = new Set([...model.states.values()].flatMap(state => state.stack.map(op => op.id)));
+        // 交接量尺只倒可比较的操作和值，不给操作私有原引、窗口标识和内部版本快照。
+        return retained.map(op => ({ pos: op.identity.source.pos, object: op.identity.object, field: op.field,
+            original: op.original, value: op.value, action: op.action, active: active.has(op.id) }));
+    };
+    function correctEvent(chatKey, request) {
+        db.exec('begin immediate');
+        try {
+            requireCorrectionChat(chatKey);
+            const model = correctionsOf(chatKey, null);
+            const operation = correctionOperation(request, currentCorrections(chatKey, model), model);
+            q('insert into event_corrections(chat_key, change) values (?, ?)').run(chatKey, JSON.stringify(operation));
+            const view = currentCorrections(chatKey);
+            db.exec('commit');
+            return view;
+        } catch (error) {
+            db.exec('rollback');
+            memoStore.clear();
+            throw error;
+        }
+    }
+    function writeEventGroups({ store, chatKey, declarations, confirmations, deliveries }, accepted) {
+        if (!accepted.length) return;
+        const messages = store.currentMessages(chatKey);
+        const byPos = new Map(messages.map(message => [message.pos, message]));
+        const chat = store.requireChat(chatKey);
+        const members = JSON.parse(chat.members || '[]');
+        const cast = store.getCast(store.setupKeyOf(chatKey)), roster = new Map(cast.map(person => [person.avatar, person]));
+        for (const person of members) if (!roster.has(person.avatar)) roster.set(person.avatar, person);
+
+        const before = Math.max(...accepted.map(({ row }) => row.sourceInstance?.pos ?? -1));
+        const visibleRows = eventOriginal(chatKey, before);
+        let board;
+        const people = { messages, roster: activeRoster([...roster.values()]).filter(isCard),
+            placeAt: pos => (board ??= boardLoader(store, visibleRows, chatKey)).atPos(pos).camera?.place ?? null };
+        const view = new Map(visibleRows.map(row => [row.id, row]));
+        const bySource = Map.groupBy(visibleRows.filter(row => !row.source_unknown), row => row.pos);
+        const existing = [...groupEvidence(chatKey, before).groups.values()];
+        const put = q('update records set event_group_basis = ? where id = ?');
+        // 同楼先保存确定的约定，再核同批引用这份约定的款项与动作。
+        accepted.sort((a, b) => a.row.sourceInstance?.pos - b.row.sourceInstance?.pos
+            || Number(!!b.row.promise) - Number(!!a.row.promise) || a.id - b.id);
+        for (const { row, id } of accepted) {
+            const record = view.get(id), ref = row.sourceInstance;
+            const message = byPos.get(record?.pos);
+            if (!record || !ref || !message || !sameText(ref.fp, message.fp) || ref.pos !== message.pos
+                || ref.sentAt !== message.sent_at || ref.sw !== message.sw || (ref.revision ?? null) !== (message.doorRevision ?? null)) continue;
+            const vocabulary = existing.filter(group => group.pos <= record.pos);
+            const basis = captureEventGroupEvidence(record, { message, chatKey, people, existing: vocabulary,
+                sameSourceRows: bySource.get(record.pos) ?? [], declaration: declarations.get(row._n), deliveryEvidence: deliveries.get(row._n) });
+            if (!basis) continue;
+            put.run(JSON.stringify(basis), id);
+            if (basis.id) {
+                const member = eventGroupMember(basis, record, message.text, vocabulary, bySource.get(record.pos) ?? []);
+                if (basis.originId === id) existing.push({ ...basis, pos: record.pos, members: [member] });
+                else existing.find(group => group.id === basis.id)?.members.push(member);
+            }
+        }
+        const changes = accepted.filter(({ row }) => row.type === '了结' && row.outcome === '改了');
+        const candidates = accepted.filter(({ row }) => row.type === '说' && row.promise
+            && (row.links?.some(link => link.kind === '改掉') || row.selfLinks?.some(link => link.kind === '改掉')
+                || changes.some(change => change.row.sourceInstance?.pos === row.sourceInstance?.pos)));
+        if (!candidates.length) return;
+        // 旧账保护沿常规可见性读取。改约只绑定采纳时的编号与稿本，不接受后来的相似度重接。
+        let events = groupEvidence(chatKey, before);
+        for (const { row, id } of candidates) {
+            const current = view.get(id), basis = events.saved.get(id);
+            if (!current || !basis) continue;
+            const arrangement = captureEventArrangement({ current, accepted, rows: visibleRows, events, people,
+                confirmationEvidence: confirmations.get(row._n) });
+            if (!arrangement) continue;
+            put.run(JSON.stringify({ ...basis, arrangement }), id);
+            events = groupEvidence(chatKey, before);
+        }
+    }
     const refusalSnapshot = (chatKey, through, read) => memo('refusal_snapshot', `${chatKey}|${through}`, read);
     function refusalBase(chatKey, { through = Infinity } = {}) {
         return memo('refusal_base', `${chatKey}|${through}`, () => {
@@ -557,21 +725,25 @@ export function openRecords(db) {
             return { rows, bases: new Map(rows.filter(r => bases.has(r.id)).map(r => [r.id, bases.get(r.id)])), boundTargets };
         });
     }
-    function readVisible(chatKey, { status = 'ok', type = null, all = false, rawBasis = false, through = null, basisDetails = null, excludeRefusalProjection = false } = {}) {
+    function readVisible(chatKey, { status = 'ok', type = null, all = false, rawBasis = false, through = null,
+        basisDetails = null, excludeRefusalProjection = false, original = false } = {}) {
         const check = !rawBasis && sourceReader ? memo('sourceReader', `${chatKey}|${through ?? Infinity}|${excludeRefusalProjection}`, () => sourceReader(chatKey, { through: through ?? Infinity, excludeRefusalProjection })) : null;
         const { rows, bases, boundTargets } = sourceRows(db, chatKey, { status, type, through: through ?? Infinity, rawBasis, excludeRefusalProjection });
         if (basisDetails) Object.assign(basisDetails, { bases, boundTargets });
         const copies = memo('legacyMenuCopies', chatKey, () => legacyMenuCopies(db, chatKey));
-        const out = rows.filter(r => !copies.has(r.id)).map(r => ({ ...r, quotes: JSON.parse(r.quotes), audience: JSON.parse(r.audience), keys: r.keys ? JSON.parse(r.keys) : [], money: r.money ? JSON.parse(r.money) : null, relation: r.relation ? JSON.parse(r.relation) : null, clock: r.clock ? JSON.parse(r.clock) : null, wide: r.wide ? JSON.parse(r.wide) : [], faction: r.faction ? JSON.parse(r.faction) : null, promise: r.promise ? JSON.parse(r.promise) : null, known: r.known ? JSON.parse(r.known) : [], lesson: r.lesson ? JSON.parse(r.lesson) : null, life: r.life ? JSON.parse(r.life) : null, rep: r.rep ? JSON.parse(r.rep) : null, matter: r.matter ? JSON.parse(r.matter) : null })).filter(r => rawBasis || (liveSource(r.known, chatKey, check) && (!r.source_basis || !check || check(r.source_basis))));
+        const out = rows.filter(r => !copies.has(r.id)).map(({ event_group_basis, ...r }) => ({ ...r, quotes: JSON.parse(r.quotes), audience: JSON.parse(r.audience), keys: r.keys ? JSON.parse(r.keys) : [], money: r.money ? JSON.parse(r.money) : null, relation: r.relation ? JSON.parse(r.relation) : null, clock: r.clock ? JSON.parse(r.clock) : null, wide: r.wide ? JSON.parse(r.wide) : [], faction: r.faction ? JSON.parse(r.faction) : null, promise: r.promise ? JSON.parse(r.promise) : null, known: r.known ? JSON.parse(r.known) : [], lesson: r.lesson ? JSON.parse(r.lesson) : null, life: r.life ? JSON.parse(r.life) : null, rep: r.rep ? JSON.parse(r.rep) : null, matter: r.matter ? JSON.parse(r.matter) : null })).filter(r => rawBasis || (liveSource(r.known, chatKey, check) && (!r.source_basis || !check || check(r.source_basis))));
         const audience = memo('recordAudience', chatKey, () => recordAudienceFor(db, chatKey, setupKeyOf));
         for (const r of out) r.audience = audience(r);
         if (status !== 'ok') return out;
+        const effective = !original && !rawBasis && !excludeRefusalProjection && correctionOperations(chatKey).length
+            ? correctionsOf(chatKey, through).affected : null;
+        if (effective?.size) for (const row of out) Object.assign(row, effective.get(row.id));
         const { closed, answered, refused, superseded, outgoing } = linksOf(chatKey, rawBasis, through, excludeRefusalProjection);
         const byId = new Map(out.map(r => [r.id, r]));
         const targetOf = id => {
             if (byId.has(id)) return byId.get(id);
             const row = q('select id, text, fp, known, holder_name from records where id = ?').get(id);
-            return row ? { ...row, known: row.known ? JSON.parse(row.known) : [] } : null;
+            return row ? { ...row, ...effective?.get(id), known: row.known ? JSON.parse(row.known) : [] } : null;
         };
         const proofs = [];
         for (const r of out) Object.defineProperty(r, TEXT_PARTS, { value: recordParts(r) });
@@ -886,5 +1058,5 @@ export function openRecords(db) {
         q('update chats set extract = ? where key = ?').run(on ? 1 : 0, chatKey);
     }
 
-    return { refusalBase, refusalSnapshot, hasRefusalBases, setRefusalBasisWriter, sourceDiagnostics: chatKey => sourceRows(db, chatKey).rejected, sourceRecord, setSourceLive, setPromise, correct, isDone, startJob, setServed, failJob, finishJob, replaceJobRecords, spentToday, spentTodayOn, logAssemble, assembleCalls, visible, openIdeas, openTodos, jobs, failures, recentFailures, skipped, unskip, skip, retireDerived, setKeys, setWide, setExtract, addDerived, seedsAt, retire, moveDerived };
+    return { refusalBase, refusalSnapshot, eventGroups, eventGroupClaims, eventArrangements, eventArrangementWithdrawals, eventCorrections, correctEvent, eventCorrectionVersion, eventCorrectionHistory, hasRefusalBases, setRefusalBasisWriter, sourceDiagnostics: chatKey => sourceRows(db, chatKey).rejected, sourceRecord, setSourceLive, setPromise, correct, isDone, startJob, setServed, failJob, finishJob, replaceJobRecords, spentToday, spentTodayOn, logAssemble, assembleCalls, visible, openIdeas, openTodos, jobs, failures, recentFailures, skipped, unskip, skip, retireDerived, setKeys, setWide, setExtract, addDerived, seedsAt, retire, moveDerived };
 }

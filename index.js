@@ -10,8 +10,10 @@ import { importLegacyPresence } from './presence-import.mjs';
 import { confirmedSync, presentAvatars, historyAnchors as pickHistoryAnchors, writeManual, verifyManual, muteAlignment, groupMuteAlignment, confirmedFloor, confirmFloorCheck, previewRows, confirmPanelModel, confirmLineHtml, writeConfirm, captureConfirm, verifyConfirm, revertConfirm } from './presence-confirm.mjs';
 import { captureSegmentOpen, dropEnterEvent, manualLeaveCardMatches, segmentOpenArrivalFailure, segmentOpenFailure, writeEnterEvent, writeLeaveEvent, writePreparationOpen, writeSegmentOpen, writeVerdictLeave } from './presence-write.mjs';
 import { frozenBoardAvatars, readBoardMarks, boardDecision, boardOverlayInput, boardRecordMatches, sequenceRevision } from './sync.mjs';
-import { failureView, setStage, stageHtml, cardChoiceHtml, choiceMessageBody, requestChoiceHtml } from './lifecycle.mjs';
+import { failureView, setStage, stageHtml, cardChoiceHtml, choiceMessageBody } from './lifecycle.mjs';
 import { captureRequestChoiceReply, requestChoiceRowMatches } from './sync.mjs';
+import { createRequestChoicePanel, mountRequestChoicePanel } from './request-choice-panel.mjs';
+import { mountEventCorrections } from './event-corrections.mjs';
 import { fillIds, needsIds, uniqueIds, sameText, sourceIn } from './source-valid.mjs';
 
 const MODULE = 'rp_emergence';
@@ -475,6 +477,28 @@ async function showLedger() {
         + block('进出', l.moves.slice(-12).reverse(), r => `${who(r)} ${money(r.amount)} · ${escapeHtml(r.stage)}`)
         + (l.debts.length + l.deals.length + l.quotes.length + l.moves.length ? '' : '<p>还没有写明金额的钱的事。</p>');
     await ctx().callGenericPopup(html, ctx().POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true });
+}
+
+async function showEventCorrections() {
+    const c = ctx(), origin = editOrigin(), { epoch } = state;
+    const current = () => epoch === state.epoch && sameEdit(origin) && localHead(c) && statusActive(c) && !state.leaveWindow?.changes;
+    if (!current() || state.eventCorrectionsPanel) return;
+    const root = document.createElement('div');
+    root.id = 'rpe-event-corrections';
+    const panel = mountEventCorrections(root, {
+        current,
+        ready: () => panelMessageIdle() && requestChoiceSynced(ctx()),
+        revision: () => state.panelMessageChange ?? 0,
+        request: eventCorrection => api('records', { chatKey: origin.chatKey, eventCorrection }, undefined, { origin, observeIf: current }),
+    });
+    state.eventCorrectionsPanel = panel;
+    try {
+        void panel.refresh();
+        await c.callGenericPopup(root, c.POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true, okButton: '关闭' });
+    } finally {
+        panel.dispose();
+        state.eventCorrectionsPanel = null;
+    }
 }
 
 function pendingResultHtml(result) {
@@ -2155,40 +2179,13 @@ function cleanRequestChoiceReply() {
     }
 }
 
+const requestChoicePanel = createRequestChoicePanel({
+    document, requestChoice, ctx, requestChoiceActive, requestTextbox, escapeHtml, cleanRequestChoiceReply,
+    requestChoiceOrigin, requestChoiceGenerating, startRequestChoice, settleRequestChoice,
+});
+
 function renderRequestChoice() {
-    cleanRequestChoiceReply();
-    const panel = document.querySelector?.('#rp-request-choices');
-    if (panel?.id !== 'rp-request-choices') return;
-    const c = ctx(), active = requestChoiceActive(c);
-    const { tail, change, retry, busy } = requestChoice;
-    const html = active ? requestChoiceHtml({
-        offers: tail?.current() ? requestChoice.offers : [],
-        collapsed: !!requestChoice.collapsed?.current(),
-        change: change && requestChoiceRowMatches(c.chat, change) ? change : null,
-        retry: retry?.origin.current() && requestChoiceRowMatches(c.chat, retry.reply) ? { ...retry.reply, diskPending: retry.diskPending } : null,
-        busy: !!busy, hasDraft: !!requestTextbox()?.value.trim(),
-    }, escapeHtml) : '';
-    if (panel.requestMarkup !== html) {
-        panel.innerHTML = html;
-        panel.requestMarkup = html;
-    }
-    panel.hidden = !html;
-    const marks = new Map(active ? requestChoice.choices.filter(item => requestChoiceRowMatches(c.chat, item)).map(item => [item.pos, item]) : []);
-    for (const button of document.querySelectorAll('#chat [data-request-change]')) {
-        if (!marks.has(Number(button.dataset.requestChange))) button.remove();
-    }
-    for (const pos of marks.keys()) {
-        const row = document.querySelector(`#chat .mes[mesid="${pos}"]`);
-        if (!row || row.querySelector('[data-request-change]')) continue;
-        const place = row.querySelector('.ch_name');
-        if (!place) continue;
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = 'menu_button rpe-request-change';
-        button.dataset.requestChange = String(pos);
-        button.textContent = '更改选项';
-        place.append(button);
-    }
+    requestChoicePanel.render();
 }
 
 function stopRequestChoiceSend(task, restore = true) {
@@ -2462,18 +2459,6 @@ function settleRequestChoice(task, preparing = null) {
         return committed;
     })();
     return task.flight;
-}
-
-function changeRequestChoice(item, choice) {
-    const c = ctx(), origin = requestChoiceOrigin(c);
-    if (!item || choice === item.choice || !origin.current() || requestChoiceGenerating()
-        || requestChoice.busy || !requestChoiceRowMatches(c.chat, item)) return;
-    const { token, sid, pos, revision } = item, row = c.chat[pos];
-    const fp = fingerprintMessage(row, speakerOf(row));
-    const task = requestChoice.busy = { origin, token, choice, revision, reply: { row, pos, sid, fp }, rendered: true };
-    requestChoice.retry = null;
-    renderRequestChoice();
-    void settleRequestChoice(task);
 }
 
 function statusContent(c) {
@@ -3945,7 +3930,7 @@ export function panelHelp(key) {
         'call-audience-current-私密': '当前就是私密',
     };
     if (Object.hasOwn(callHelp, key)) return callHelp[key];
-    return ({playMode:'选择全局默认玩法，每局可以单独改。',"fresh-settings":"分两档去重复，建议先用免费第一档。","drift-clear":"清除变化预览，建议核对后再用。","extract-retry":"重试失败总结，建议先检查错误。","extract-retry-skipped":"补回跳过消息，建议核对后用。","handoff-cancel":"收起未交回答，建议暂不交时用。","handoff-copy":"复制完整题目，建议交给其他AI。","handoff-paste":"粘贴AI回答，建议核对后交回。","handoff-retry":"重调原模型，建议先检查连接。","handoff-submit":"提交并核对回答，建议保留完整内容。","pending-tab":"打开待办详情，建议按需查看。",'board-edit':'改正谁在哪，识别有误时用。','camera-now':'让旁白接一段，建议需要时用。','plan-reroll':'重排未用候选，建议失败或跑偏时用。','plan-reveal':'查看已排事件，介意剧透别打开。',setup:'填写本局设定，建议开局先核对。',cast:'管理本局人物，建议开局核对。',relations:'管理初始关系，建议开局核对。',presets:'保存或套用局设定，建议新局用。','opening-pack':'整套导入并建新群，建议先预览。',lore:'修改世界书知情，建议判错时用。',records:'看每条总结的来源，建议疑错时查。',ledger:'查看钱与家当，建议涉及交易时查。',pending:'查看约定的进展，建议按需查。',episodes:'按场回看经过，建议回顾时用。',talk:'问事或提改动，点记才写入。',stages:'选择钥匙和型号，建议先配好。',advanced:'打开更多选项，建议需要时再改。','advanced-back':'回到常用设置，建议平时用。','prompt-pack':'调整口味文字，建议先导出备份。','prompt-preview':'查看规划题目，建议先核对。',camera:'配置旁白载体，建议群聊需要时用。','plan-request':'请求下一份规划，建议确有需要再用。',places:'调整场记位置，建议先用默认。',tuning:'调整开关和参数，建议先用默认。',extract:'控制每条总结，建议保持开启。',backfill:'补总结接入前消息，建议先看估算。',sync:'同步当前采用稿，建议状态落后时用。',update:'检查代码版本，建议提示更新时用。',preview:'查看角色拿到的场记，建议排错时用。',timings:'查看本轮耗时，建议卡顿时用。','plan-attempts':'查看规划尝试，建议失败时查。',rejected:'查看被拦的内容，建议排错时查。',confirm:'确认大量删稿，建议核对后再点。',absencePaused:'暂停离开计时，建议离线不推进时开。',windowConnected:'让本窗口使用系统，建议按局开。',dailyBudget:'设置后台预算，建议先设上限。',pack:'选择本局素材，建议没有就留空。',awayMode:'选择离开怎么算，建议按玩法选。',speakFirst:'回来让角色先说，建议按需开。',cameraJoin:'让旁白接没卡人物，建议群聊开。',historyRounds:'限制送出的历史，建议先用默认。',digestOld:'把旧回复换成大意，建议按需开。',digestKeep:'保留近期原文，建议先用默认。',loreFilter:'按人物筛世界书，建议需要隔离时开。',newChats:'设置新窗口接入方式，建议先问。',testSlot:'检查注入接线，建议平时关闭。',enabled:'控制系统供料，建议按需启用。'})[key] ?? '';
+    return ({playMode:'选择全局默认玩法，每局可以单独改。',"fresh-settings":"分两档去重复，建议先用免费第一档。","drift-clear":"清除变化预览，建议核对后再用。","extract-retry":"重试失败总结，建议先检查错误。","extract-retry-skipped":"补回跳过消息，建议核对后用。","handoff-cancel":"收起未交回答，建议暂不交时用。","handoff-copy":"复制完整题目，建议交给其他AI。","handoff-paste":"粘贴AI回答，建议核对后交回。","handoff-retry":"重调原模型，建议先检查连接。","handoff-submit":"提交并核对回答，建议保留完整内容。","pending-tab":"打开待办详情，建议按需查看。",'board-edit':'改正谁在哪，识别有误时用。','camera-now':'让旁白接一段，建议需要时用。','plan-reroll':'重排未用候选，建议失败或跑偏时用。','plan-reveal':'查看已排事件，介意剧透别打开。',setup:'填写本局设定，建议开局先核对。',cast:'管理本局人物，建议开局核对。',relations:'管理初始关系，建议开局核对。',presets:'保存或套用局设定，建议新局用。','opening-pack':'整套导入并建新群，建议先预览。',lore:'修改世界书知情，建议判错时用。',records:'看每条总结的来源，建议疑错时查。','event-corrections':'按委托看原引、核对并纠正记录。',ledger:'查看钱与家当，建议涉及交易时查。',pending:'查看约定的进展，建议按需查。',episodes:'按场回看经过，建议回顾时用。',talk:'问事或提改动，点记才写入。',stages:'选择钥匙和型号，建议先配好。',advanced:'打开更多选项，建议需要时再改。','advanced-back':'回到常用设置，建议平时用。','prompt-pack':'调整口味文字，建议先导出备份。','prompt-preview':'查看规划题目，建议先核对。',camera:'配置旁白载体，建议群聊需要时用。','plan-request':'请求下一份规划，建议确有需要再用。',places:'调整场记位置，建议先用默认。',tuning:'调整开关和参数，建议先用默认。',extract:'控制每条总结，建议保持开启。',backfill:'补总结接入前消息，建议先看估算。',sync:'同步当前采用稿，建议状态落后时用。',update:'检查代码版本，建议提示更新时用。',preview:'查看角色拿到的场记，建议排错时用。',timings:'查看本轮耗时，建议卡顿时用。','plan-attempts':'查看规划尝试，建议失败时查。',rejected:'查看被拦的内容，建议排错时查。',confirm:'确认大量删稿，建议核对后再点。',absencePaused:'暂停离开计时，建议离线不推进时开。',windowConnected:'让本窗口使用系统，建议按局开。',dailyBudget:'设置后台预算，建议先设上限。',pack:'选择本局素材，建议没有就留空。',awayMode:'选择离开怎么算，建议按玩法选。',speakFirst:'回来让角色先说，建议按需开。',cameraJoin:'让旁白接没卡人物，建议群聊开。',historyRounds:'限制送出的历史，建议先用默认。',digestOld:'把旧回复换成大意，建议按需开。',digestKeep:'保留近期原文，建议先用默认。',loreFilter:'按人物筛世界书，建议需要隔离时开。',newChats:'设置新窗口接入方式，建议先问。',testSlot:'检查注入接线，建议平时关闭。',enabled:'控制系统供料，建议按需启用。'})[key] ?? '';
 }
 export function contactTroubleText(trouble) {
     const names = [['line', '线路没响应'], ['setup', '没配好'], ['format', '回答格式不对'], ['quote', '引文对不上'], ['unique', '一句话里有两个人'], ['unsure', '模型自己拿不准']];
@@ -3976,7 +3961,7 @@ export function panelPageHtml(page) {
     if (page === 'story') return `<div data-joined><div data-role="relations-draft"></div>${card('这一局', '<p><small>有局预设：套上就行。没有：用“填写表单”编辑，或“填写大纲”让后台拆，核对确认后可保存、导出为局预设。开局包是作者用 skill 生成的整套卡、书和设定，点“导入开局包”会新建群。</small></p><div data-role="content-controls"></div><label class="checkbox_label"><input type="checkbox" data-opt="absencePaused"> 暂停离开计时</label>')}
         <div class="rpe-grid">${button('setup', '开局单')}${button('cast', '名册')}${button('relations', '关系表')}${button('presets', '局预设')}${button('opening-pack', '导入开局包')}</div>
         <details class="rpe-card" data-role="declarations"><summary>人物关系声明 · 当前生效</summary><div data-role="declaration-body"></div></details></div>`;
-    if (page === 'ledger') return `<div data-joined class="rpe-stack">${button('records', '总结详情')}${button('ledger', '账本')}${button('pending', '约定历史')}${button('episodes', '剧情总览')}${button('talk', '任意调整 <small>几美分一句</small>')}</div>`;
+    if (page === 'ledger') return `<div data-joined class="rpe-stack">${button('records', '总结详情')}${button('event-corrections', '按组查阅与纠正记录')}${button('ledger', '账本')}${button('pending', '约定历史')}${button('episodes', '剧情总览')}${button('talk', '任意调整 <small>几美分一句</small>')}</div>`;
     if (page === 'settings') return `${card('设置', '<label>玩法（全局默认）：<select data-opt="playMode"><option value="full">完整</option><option value="memory">只记忆</option></select></label><small>只记忆：只留记性（总结、召回、不串知），不排剧情、不推演，省钱；角色主动性会弱一些。</small><label class="checkbox_label"><input type="checkbox" data-opt="windowConnected"> 本窗口接入</label><label>每天最多花（美元）<input class="text_pole" type="number" min="0" max="500" step="0.1" data-opt="dailyBudget" aria-label="每天最多花（美元）"></label>' + button('stages', '钥匙和模型') + '<small data-role="edition"></small><a data-role="release" data-action="update" hidden href="#">检查更新</a>')}${card('去复读', '<small>先用免费第一档；第二档只改绑定角色。</small>' + button('fresh-settings', '去复读两档与口吻语料'))}${button('advanced', '高级（创作者用）›')}`;
     if (page !== 'advanced') return '';
     return `${button('advanced-back', '‹ 返回设置')}
@@ -4039,6 +4024,7 @@ async function changeWindowEnabled(enabled, setEnabled, readStatus) {
         gate.change = change;
     }
     if (!enabled) {
+        state.eventCorrectionsPanel?.dispose('当前窗口已停用，请关闭后重新打开。');
         if (typeof resetRequestChoice === 'function') resetRequestChoice();
         invalidatePermission();
         if (state.autoRecovery) invalidateAutoRecovery();
@@ -4106,6 +4092,7 @@ function mountPanel() {
         drawer.style.display = 'block';
     });
     render = () => {
+        state.eventCorrectionsPanel?.recheck();
         const s = settings(), st = state.status;
         declarations.hidden = !declarationContext();
         if (declarationOrigin?.window !== state.loadedWindow || declarationOrigin?.story !== state.storyId) {
@@ -4476,6 +4463,7 @@ function mountPanel() {
             if (action === 'episodes') await showEpisodes();
             if (action === 'rejected') await showRecords(true);
             if (action === 'ledger') await showLedger();
+            if (action === 'event-corrections') await showEventCorrections();
             if (action === 'pending') await showPending();
             if (action === 'talk') await openTalk();
             if (action === 'lore') await openLore();
@@ -4644,30 +4632,7 @@ function mountPanel() {
         document.head.append(style);
         form.insertBefore(guide, document.querySelector('#rpe_door') ?? document.querySelector('#send_form') ?? form.firstChild);
     }
-    const sendForm = document.querySelector('#send_form');
-    if (typeof sendForm?.before === 'function' && !document.querySelector('#rp-request-choices')) {
-        const choices = document.createElement('section');
-        choices.id = 'rp-request-choices';
-        choices.hidden = true;
-        choices.setAttribute('aria-label', '请求回应');
-        const style = document.createElement('style');
-        style.textContent = `
-            #rp-request-choices{box-sizing:border-box;width:100%;padding:.3em .5em;margin:.2em 0;border:1px solid var(--SmartThemeBorderColor,#888);border-radius:.4em;font-size:.9em;overflow-wrap:anywhere;max-height:35vh;overflow:auto}
-            #rp-request-choices[hidden]{display:none}
-            #rp-request-choices .rpe-request-header,#rp-request-choices .rpe-request-row{display:flex;flex-wrap:wrap;align-items:center;gap:.2em .7em;padding:.2em 0}
-            #rp-request-choices .rpe-request-header>small,#rp-request-choices .rpe-request-row>span{flex:1 1 12em}
-            #rp-request-choices .rpe-request-header>button{margin-inline-start:auto;min-height:26px;border:0;background:transparent;text-decoration:underline;text-underline-offset:.15em}
-            #rp-request-choices .rpe-request-order{margin-inline-end:.55em;color:var(--SmartThemeQuoteColor);white-space:nowrap}
-            #rp-request-choices .rpe-request-row small{white-space:nowrap}
-            #rp-request-choices .rpe-request-actions{display:flex;gap:.35em;margin-inline-start:auto}
-            #rp-request-choices .menu_button,.rpe-request-change.menu_button{display:inline-flex;justify-content:center;width:auto;min-height:32px;margin:0;padding:.15em .6em;white-space:nowrap}
-            #rp-request-choices .rpe-request-actions .menu_button{min-width:3.85em}
-            .rpe-request-change.menu_button{font-size:.8em;min-height:24px;margin-inline-start:.5em}
-            @media(pointer:coarse){#rp-request-choices .menu_button{min-height:40px}}
-        `;
-        document.head.append(style);
-        sendForm.before(choices);
-    }
+    mountRequestChoicePanel(document);
     render();
 }
 
@@ -5944,6 +5909,7 @@ for (const event of panelMessageEvents) {
 }
 on('CHAT_CHANGED', id => {
     if (state.loadedWindow && id !== state.loadedWindow.ids.stChatId) return;
+    state.eventCorrectionsPanel?.recheck();
     if (state.guide.open) {
         state.guide = guideClosed();
         render();
@@ -7697,29 +7663,7 @@ document.addEventListener('click', event => {
         }
         return;
     }
-    if (target?.closest?.('[data-request-change]')) {
-        const pos = Number(target.closest('[data-request-change]').dataset.requestChange);
-        const item = requestChoice.choices.find(entry => entry.pos === pos);
-        if (requestChoiceActive(ctx()) && item && requestChoiceRowMatches(ctx().chat, item)) {
-            requestChoice.change = item;
-            renderRequestChoice();
-        }
-        return;
-    }
-    const control = target?.closest?.('#rp-request-choices button');
-    if (!control) return;
-    const data = control.dataset;
-    if (Object.hasOwn(data, 'requestToggle')) {
-        requestChoice.collapsed = requestChoice.collapsed?.current() ? null : requestChoice.tail;
-        renderRequestChoice();
-    } else if (data.requestChoice) void startRequestChoice(data.requestToken, data.requestChoice);
-    else if (data.requestChangeTo) changeRequestChoice(requestChoice.change, data.requestChangeTo);
-    else if (Object.hasOwn(data, 'requestChangeCancel')) { requestChoice.change = null; renderRequestChoice(); }
-    else if (Object.hasOwn(data, 'requestRetry') && !requestChoice.busy && requestChoice.retry?.origin.current()) {
-        requestChoice.busy = requestChoice.retry;
-        renderRequestChoice();
-        void settleRequestChoice(requestChoice.busy);
-    }
+    requestChoicePanel.click(target);
 }, true);
 
 on('ONLINE_STATUS_CHANGED', status => { if (status === 'no_connection') stopRequestChoiceSend(requestChoice.busy); });

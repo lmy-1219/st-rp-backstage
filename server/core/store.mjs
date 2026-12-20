@@ -183,6 +183,13 @@ create table if not exists absences(
   seen text not null default '[]', created_at text not null,
   unique(chat_key, from_fp));
 create table if not exists meta(key text primary key, value text);
+create table if not exists event_corrections(
+  id integer primary key autoincrement, chat_key text not null references chats(key), change text not null);
+create index if not exists event_corrections_window on event_corrections(chat_key, id);
+create trigger if not exists authorize_event_correction after insert on event_corrections begin
+  insert into meta(key, value) values ('authorization_rev:' || new.chat_key, '1')
+  on conflict(key) do update set value = value + 1;
+end;
 create table if not exists plans(
   id integer primary key autoincrement, chat_key text not null, status text not null, reason text, story_day integer not null,
   provider text, brief text, raw text, goal text, bring_next text, error text, created_at text not null, ready_at text);
@@ -342,6 +349,7 @@ export function openStore(file) {
     try { db.exec('alter table plans add column anchor_pos integer'); } catch {}   // 规划是在哪条消息之后要的（删到它之前＝撤回）
     try { db.exec('alter table plans add column anchor_fp text'); } catch {}
     try { db.exec('alter table chats add column branch_len integer'); } catch {}
+    try { db.exec('alter table chats add column event_correction_cut integer'); } catch {}
     try { db.exec('alter table chats add column extract_from integer'); } catch {}   // 自动记账从第几条起（老窗口接入时只记接入以后的；空＝从头）   // 分支出来时和上一个窗口共有的前缀条数
     try { db.exec('alter table absences add column story text'); } catch {}   // 离开期间各人以为的、做了的（模型推的，JSON）
     try { db.exec('alter table absences add column story_status text'); } catch {}   // working｜ready｜failed
@@ -694,6 +702,7 @@ export function openStore(file) {
             try { q('update chats set extract = ? where key = ?').run(chat.extract ?? 0, branchKey); } catch {}
             const drafts = getRawMeta(`door_handoffs:${chatKey}`);
             if (drafts) setMeta(`door_handoffs:${branchKey}`, drafts);
+            q('update chats set event_correction_cut = (select coalesce(max(id), 0) from event_corrections) where key = ?').run(branchKey);
             forkSetup(chatKey, branchKey);
             forkProgress(chatKey, branchKey);
             log(branchKey, 'branch', { parent: chatKey, stChatId });
@@ -1150,9 +1159,11 @@ export function openStore(file) {
                     return tuple;
                 });
                 if (externalVersion() !== external) return null;
+                const correction = q('select max(id) id from event_corrections where chat_key = ?').get(chatKey).id;
                 return createHash('sha256').update(JSON.stringify([3, mode, !!chat.group_id, groups,
                     members.map(m => [m.avatar, m.name, !!m.disabled]), cast, read('card_choices'), segments, rows, arrivals, sources,
-                    ['auto_came', 'auto_leave_events'].map(key => (read(key) ?? []).filter(e => (e.pos ?? e.at) <= through + 1))])).digest('hex');
+                    ['auto_came', 'auto_leave_events'].map(key => (read(key) ?? []).filter(e => (e.pos ?? e.at) <= through + 1)),
+                    ...(correction == null ? [] : [correction])])).digest('hex');
             } catch { return null; }
         });
         return digest && `${digest}:${reader ?? ''}`;
@@ -2085,6 +2096,7 @@ export function openStore(file) {
         const body = item.contract === 1 || item.access || responseParts ? { version: 1, conditions: item.conditions ?? [] } : {};
         setMeta(`menu_contract:${id}`, JSON.stringify({ ...body, responseOwner,
             ...(item.contract !== 1 ? { legacy: true } : {}), ...(item.access ? { access: item.access } : {}),
+            ...(Object.hasOwn(item, 'travelContact') ? { travelContact: item.travelContact } : {}),
             ...(responseParts ? { responseParts } : {}), ...(echoes?.length ? { echoes } : {}), ...echoWrite }));
     }
     function readMenuContract(m, { responsePartsOnly = false, responseHistory = false } = {}) {
@@ -2092,7 +2104,11 @@ export function openStore(file) {
         if (responseHistory && contract && Object.hasOwn(contract, 'responseOwner')) m.responseOwner = contract.responseOwner;
         const responseParts = contract?.version === 1 && Array.isArray(contract.responseParts);
         if (contract?.version !== 1 || (responsePartsOnly && !responseParts)) return false;
-        if (!contract.legacy) { m.contract = 1; m.conditions = contract.conditions; }
+        if (!contract.legacy) {
+            m.contract = 1;
+            m.conditions = contract.conditions;
+            if (Object.hasOwn(contract, 'travelContact')) m.travelContact = contract.travelContact;
+        }
         if (contract.access?.onlyPlayer === true || contract.access?.actionUnverified === true) m.access = contract.access;
         if (responseParts) bindResponsePartsVersion(m, contract.responseParts);
         return responseParts;

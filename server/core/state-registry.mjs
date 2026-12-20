@@ -33,7 +33,7 @@ export const DROP_FIELDS = ['id', 'chat_key', 'story_id', 'chatKey', 'storyId', 
 export const TABLES = [
     // —— 第 1 种：挂在消息上、整局共用 ——
     table('messages', 'fp', 'follow-message', 'follow-message', 'YYP', 'A1', { note: 'vis/lore 回填走同一行 coalesce，一窗补写别窗读到' }),
-    table('records', 'fp', 'follow-message', 'follow-message', 'YYY', 'A2', { strip: ['job_id', 'idea_ref', 'refusal_basis', 'refusal_aftermath'], note: '读口 records.visible；按本窗重核当时谁在场、拒绝依据及已送后续。逐条私有凭据不进倒出' }),
+    table('records', 'fp', 'follow-message', 'follow-message', 'YYY', 'A2', { strip: ['job_id', 'idea_ref', 'refusal_basis', 'refusal_aftermath', 'event_group_basis'], note: '读口 records.visible；按本窗重核当时谁在场、拒绝依据及已送后续。事件归属按有效原稿重核。逐条私有凭据不进倒出' }),
     table('record_vectors', 'global', 'follow-message', 'cache', 'YYY', 'A2', { knows: false, dump: false, note: '向量缓存，按记录编号；不倒' }),
     table('text_vectors', 'global', 'follow-message', 'cache', 'YYY', 'A2', { knows: false, dump: false, note: '向量缓存，按文本；不倒' }),
     table('extract_done', 'fp', 'follow-message', 'follow-message', 'YYY', 'A3', { strip: ['job_id'] }),
@@ -46,7 +46,8 @@ export const TABLES = [
     table('situation_spreads', 'fp', 'follow-message', 'follow-message', 'YYY', 'A7', { strip: ['tick_id', 'record_id', 'source', 'refusal_aftermath', 'delivery_basis', 'target_avatar'] }),
     table('situation_outcomes', 'fp', 'follow-message', 'follow-message', 'YYY', 'A7', { strip: ['tick_id', 'record_id', 'source'] }),
     // —— 第 2 种：按窗口记的表 ——
-    table('chats', 'window', 'copy', 'per-window', 'YNY', 'B1', { strip: ['parent_key', 'branch_len'], note: 'open() 手工复制 members/anchors/test_slot/extract_from/extract；anchors 不按第 k 楼截' }),
+    table('chats', 'window', 'copy', 'per-window', 'YNY', 'B1', { strip: ['parent_key', 'branch_len', 'event_correction_cut'], note: 'open() 手工复制 members/anchors/test_slot/extract_from/extract；anchors 不按第 k 楼截' }),
+    table('event_corrections', 'window', 'follow-parent', 'per-window', 'YNY', '+新', { note: '按原稿及操作序号跟随有效共同历史，分叉后的操作各窗独立。原引和私有核验快照不倒出' }),
     table('chat_seq', 'window', 'none', 'per-window', 'YYY', 'B2', { note: '读口 currentMessages；sid 列（T168）＝这一楼的 rpeSourceId，挂「楼」，前端补号后随同步带来，来源有效主件 extension/source-valid.mjs 按它认楼，旧行为空按旧读法；不进量尺倒出（分支与父窗同号）' }),
     table('plans', 'window', 'follow-parent', 'per-window', 'YYP', 'B3', { strip: ['provider', 'error', 'anchor_sid', 'response_input'], note: '回应依据只用于同窗在途校验。读口 plansOf（historyOf 顺着父窗读，锚点 ≤ 分叉点）；规划编号用第几份代替。T168 挂楼：anchor_sid 列＋plan_basis 的 sid，改稿、左滑换版不撤，旧行按主件旧读法' }),
     table('menu', 'window', 'follow-parent', 'follow-owner', 'YYY', 'B4', { strip: ['plan_id', 'pocket_step', 'settled_step', 'conditionStep', 'conditionSteps', 'verification', 'beforeVerification', 'anchor_sid'], note: '读口 menuOf(all:true)。T168 挂楼：补件的 anchor_sid 列' }),
@@ -244,6 +245,7 @@ export const EXTERNAL = [
 
 // 总账里没有、这次登记时补上的类别
 export const ADDED = [
+    { key: 'table:event_corrections', as: 'B1 窗口分支及共同历史', why: 'T232 原事实、各字段修正与逐次撤销独立保留；分出时同时截楼与操作序号' },
     { key: 'meta:confirm_floor', as: 'C2a 进场·在不在', why: 'T150b 加的确认楼，每窗一行，随 anchors_raw 同进同出；总账 C10 只写了 anchors_raw' },
     { key: 'meta:branch_cut', as: 'C2a 进场·在不在', why: 'T154c 分支窗首次同步时按切出点截过一次的标记（值是切出点楼数），防止重复截；内部标记' },
     { key: 'meta:absence_ov', as: 'B8', why: 'T154i 离开记录的读过/处理/天数按窗覆盖；总账 B8 只写了行上的 seen' },

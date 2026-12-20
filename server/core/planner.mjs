@@ -26,6 +26,11 @@ import { contactTargetFor, entryPlayerAt, parsePlayerEntry, playerEntryAction } 
 import { MENU_EVIDENCE_PROTOCOL, OFFER_HOLD_SPAN, menuEvidenceVersion, menuRecordVersion, menuBoundaryEvidence, citedMenuProof, menuLinkedRecords, legacyMenuRefusal } from './menu-evidence.mjs';
 import { sameText, messageIn } from '../extension/source-valid.mjs';
 import { PARSED_RESPONSE_INITIATOR, PARSED_RESPONSE_PARTS, parseResponseParts, publicResponse, publicResponseNote, verifiedResponseEvents } from './response-parts.mjs';
+import { activeRoster, resolveIdentity } from '../extension/sync.mjs';
+import { isRemote } from './arrival.mjs';
+import { PLACE_DESK_ALIASES, sameInteriorPlace } from './place.mjs';
+import { namedTravelSubjectIn, travelEncounterAction } from './event-groups.mjs';
+import { planTravelNoticeId } from './event-material.mjs';
 
 // 【怎么排才好看】（章程 J1；T076 收成九条：八条口味＋一条底线）。基调和类别是和玩家的约定。
 // 用户 10/12：开局单的基调写的是日常、喜剧、热血，规划却连着几份排伤病；开局单写好要来的主线在"往后"里推了六份没排进来。
@@ -131,6 +136,7 @@ export const EVENT_FIELDS = [
     '触发里的时间照简报写日期和大概时段，比如「11月5日上午」；只写「上午」就是当天上午。',
     '时效写这件事真正靠什么成立。只在一个时段办的活动过了钟点就散，时效跟着时间。非得在地点乙才有的事，离了那儿就没了，时效跟着地方。',
     '角色甲只要遇上某支车队就有这件事，提前蹲到、绕路追上都算。前提写遇上什么就成立，触发的场景写碰见它，时效用「直到」写什么真发生了才算错过。预计的钟点和地点只放进露面、用在。这样随人或物来到眼前的事写「找上门」，在露面里交代实际撞见才带出来。',
+    '找上门的候选若本次材料确有随行对象的告知，前提和露面条件都写明牵头人和同一个完整对象，填写「实际接触」二选一。须实际碰面时写 {"实际接触":{"告知":1,"对象":"队伍乙","条件":"角色甲必须与队伍乙实际碰面。"}}，用本次材料中的告知原号和完整对象称名，条件逐字抄本件的整个前提或露面条件。无需实际接触时写 {"实际接触":null}。明确的电话联系、只用行程单、固定地点及无关候选沿用原写法。',
     '露面条件——正文里出现什么就算这件事露面了，一句，写看得见的动作或话（"他把钥匙交到玩家手上"），不写"办成"；说不清就空着。',
 '收尾——这件事最多走到哪就算完、完了落下什么，一句；写清谁把什么办到哪一步，能对着已发生的事核。过程性的（看病、吃药、复查、办手续、赶路、修东西）办完就收，不排后续。变数——这一场的一个意外（让谁受伤或误判、引出后面的事、逼出一个选择、露出谁的性子、制造笑点），一句，写明它为了什么；要紧的戏默认要写，照直来更好看的才空着。',
     // 用户 10/12：以前这句把事一律往"发生在他身上"推，他自己想干的事写不出来；只管他真不在乎的事
@@ -543,6 +549,8 @@ export function exhaustedSupply(agenda, state = {}, { at = null, span = OFFER_HO
     return m => !!m && ids.size > 0 && ids.has(String(m.id)) && m.status !== 'shown' && !handed(m);
 }
 export function classifySupply(menu, ctx) {
+    const atPlace = m => atEventPlace(m, ctx.place, ctx.placeNames);
+    if (!ctx.notHere && typeof ctx.place === 'string' && ctx.place.trim()) ctx = { ...ctx, notHere: m => !atPlace(m) };
     const waitingGate = pocketGate(menu, ctx);
     const allocation = menu.some(hasPocketAccess) ? pocketAvailability(menu, ctx) : null;
     const allocatingTriggered = allocation && [...allocation.values()].some(row => row.entry === 'triggered');
@@ -561,7 +569,7 @@ export function classifySupply(menu, ctx) {
         else if (!entryOf(m) || (entryOf(m) === '到现场' && !m.place)) { kind = '未核'; reason = '还没写清怎么露面'; }
         else if ((ctx.today < m.ready_day && !(place?.entry === 'triggered' && impulsePocket(m))) || !triggerTimeReady(m, ctx.part, ctx) || afterBlocked(m, menu, x => x.status, ctx)) kind = '未到';
         else if (entryOf(m) === '到现场' && !ctx.place) { kind = '未核'; reason = '还不知道镜头在哪儿'; }
-        else if (entryOf(m) === '到现场' && !nearPlace(m, ctx.place)) { kind = '不适用'; reason = '还没到这件事发生的地方'; }
+        else if (entryOf(m) === '到现场' && !atPlace(m)) { kind = '不适用'; reason = '还没到这件事发生的地方'; }
         else if (entryOf(m) === '镜头外') { kind = '不适用'; reason = '这件事在镜头外发生'; }
         else {
             const gate = m.status === 'pocket' ? pocketGate(menu, { ...ctx, statusOf: x => x.id === m.id ? 'waiting' : x.status }) : waitingGate;
@@ -840,7 +848,39 @@ function missedSceneLine({ id, title, missed }) {
     return `· [事${id}] 上一份的主线戏《${title.replace(/\s+/g, ' ').trim()}》没演成，原因：${missed.replace(/\s+/g, ' ').trim()}。可在旧件里答换／撤。`;
 }
 
-export function buildBrief(s, { onIntimateHistory } = {}) {
+const OPEN_TEXT_LIMIT = 60;
+
+function clippedOpenEventText({ text, ids, required = [] }, max) {
+    // 只接受与当前正文、原号都对得上的取材片段，不能将旧正文的限制挪到改过的行上。
+    const parts = required.filter(part => part?.body === text && ids.includes(part.sourceId)
+        && Number.isInteger(part.start) && Number.isInteger(part.end)
+        && part.start >= 0 && part.end > max && part.end > part.start && part.end <= text.length
+        && text.slice(part.start, part.end) === part.text).sort((a, b) => a.start - b.start);
+    let kept = text.slice(0, max), end = max;
+    for (const part of parts) {
+        if (part.end <= end) continue;
+        if (part.start > end) kept += '…';
+        kept += text.slice(Math.max(part.start, end), part.end);
+        end = part.end;
+    }
+    return kept;
+}
+
+function planEventLines(items = [], max = Infinity, onOpenEvidence) {
+    return items.map(item => {
+        const text = item.text.length <= max ? item.text : clippedOpenEventText(item, max);
+        if (text.length > max) onOpenEvidence?.(OPEN_BRIEF_BLOCK);
+        return '· ' + item.ids.map(id => '[' + id + ']').join(' ') + ' ' + text;
+    });
+}
+
+function appendEventProgress(out, previous, hasNode) {
+    if (!previous?.length) return;
+    if (!hasNode) out.push('', '【上一个节点】');
+    out.push('这一段实际发生的事', ...planEventLines(previous));
+}
+
+export function buildBrief(s, { onIntimateHistory, onOpenEvidence } = {}) {
     const out = [];
     if (s.secretLeaks?.length) out.push(...s.secretLeaks, '');
     const ts = scaleOf(s.ts ?? DAY);
@@ -878,16 +918,27 @@ export function buildBrief(s, { onIntimateHistory } = {}) {
     // 这一局到现在：账本里的要事按剧情日排（做了什么、改变了什么、了结了什么、时间、钱），给规划者看清前情；不是原文，是记下的事。
     // 同一人同一句只留头一回（三家对比：同一句"当面办过了"重复了二十来行）
     const story = dedupeStory(s.story ?? []);
-    if (story.length) out.push('', s.storyLayer ? `【这一局到现在】（${s.storyLayer}）` : `【这一局到现在】（从账本里挑的要事，按剧情日排；〔一直〕＝到现在还算数的改变${s.storyCut ? `；更早的零碎事略去了 ${s.storyCut} 条` : ''}）`,
+    const storyIds = s.storyLayer ? new Set(story.flatMap(day => day.items.map(row => row.id))) : null;
+    const groupHistory = planEventLines([
+        ...(s.eventGroups?.history ?? []).filter(row => !storyIds || storyIds.has(row.recordId)),
+        ...(s.eventGroups?.retellingConditions ?? []),
+        ...(s.eventGroups?.retellings ?? []),
+    ]);
+    if (story.length || groupHistory.length) out.push('', s.storyLayer ? `【这一局到现在】（${s.storyLayer}）` : `【这一局到现在】（从账本里挑的要事，按剧情日排；〔一直〕＝到现在还算数的改变${s.storyCut ? `；更早的零碎事略去了 ${s.storyCut} 条` : ''}）`,
         ...story.flatMap(d => [`${dayName(d.day)}（${d.when}）`, ...d.items.map(r => (r.scene ? `· 〔一场〕${r.place ? `${r.place}：` : ''}${r.text}`
             : `· [${r.id}] ${r.holder_name ?? r.holder}：${r.text}${r.type === '改变' && LASTING.includes(r.duration) ? '〔一直〕' : ''}${knownNote(r)}`))]));
+    if (groupHistory.length) out.push(...groupHistory);
     if (s.lasting?.length) out.push('', '【一直有效的改变】（到现在还算数的）', ...s.lasting.map(lineOf));
     if (s.away?.length) out.push('', ...s.away);
     // 看场面冒出来的兴头（D-109）：规划顺着角色真实的心气走——冒过什么、给没给到前台
     if (s.impulses?.length) out.push('', '【最近冒出来的兴头】（看场面冒的；接没接看账本）', ...s.impulses.map(i => `· ${i.kind}：${i.who}——${i.what}${i.used ? '' : '（还没轮到合适的人开口）'}`));
     if (s.scene?.length) out.push('', '【前台最后几条原文】（谁是谁、在哪、在干什么，以这里和账本为准；上一个节点写的局面跟这里对不上的，照这里改；每条截短了）', ...s.scene);
     // 全给，不丢条；多了（40 条以上）每条截短一点。
-    if (s.open.length) out.push('', `【还开着的想法和答应过的事】${s.open.length > 40 ? `（${s.open.length} 条，每条截短了）` : ''}`, ...s.open.map(r => (s.open.length > 40 ? lineOf({ ...r, text: String(r.text).slice(0, 60) }) : lineOf(r))));
+    const openGroups = s.eventGroups?.open ?? [];
+    const openCount = s.open.length + openGroups.length;
+    if (openCount) out.push('', `【还开着的想法和答应过的事】${openCount > 40 ? `（${openCount} 条，每条截短了）` : ''}`,
+        ...s.open.map(r => openCount > 40 ? lineOf({ ...r, text: String(r.text).slice(0, OPEN_TEXT_LIMIT) }) : lineOf(r)),
+        ...planEventLines(openGroups, openCount > 40 ? OPEN_TEXT_LIMIT : Infinity, onOpenEvidence));
     if (s.matters?.length) out.push('', ...s.matters);
     if (s.loose?.length) out.push('', '【没着落的改变】（在场的人自己弄出来、还没人收拾的：弄坏的、弄乱的、借了的。几天没人碰，就该长成后果——有人找上门、东西出毛病、被人钻了空子；不是要角色去修的清单）', ...s.loose.slice(0, 8).map(l => `· ${l.who}留下的：${l.text}（${l.when}）`));
     // 玩家在路标卡上选过的（T074）：只是兴趣方向，不是必须办的清单
@@ -909,6 +960,7 @@ export function buildBrief(s, { onIntimateHistory } = {}) {
         ...(node.关系?.length ? ['当时写的关系现状（原样；这一份照它接着写，写到分寸的写明界线是什么、谁定的、越了算什么）：', ...node.关系.map(r => `· ${r.谁}对${r.对谁}：${r.现在}${r.界线 ? `；界线：${r.界线}` : ''}`)] : []),
         // 旧规划仍可读；外显动作不回放给下一份规划。
         ...(node.心事?.length ? ['心里压着的事及已说出的历史（编号保持；已说出的只作历史约束，不再写成还想第一次说；机会已到过不等于心事已表达）：', ...node.心事.map(r => `· ${heartLabel(r)}：${r.事}${r.对谁 ? `（对${r.对谁}）` : ''}——${HOLD_KEYS.filter(k => k !== '不说时外显' && r[k]).map(k => `${k}：${r[k]}`).join('；')}`)] : []));
+    appendEventProgress(out, s.eventGroups?.previous, !!node?.目标);
     // 三样对账（章程 J1：基调和类别要算数、拖着的要收、该来的要来）：数是程序数的，见 categoryCounts、draggingLines、overdueAhead。
     if (s.rhythm?.length) out.push('', `上一份排完，程序看到：${s.rhythm.join('；')}。`);
     const trajectory = pulseLines(s.pulse, s.pulseOptions);
@@ -1205,8 +1257,9 @@ export function storyDigest(records, { dayOf, today, when, max = 220 }) {
 // 压的先后：名册关系表 → 这一局到现在（逐条那层 R → R-1 → … → 1 格） → 之前的节点 → 备料。头一轮只压超了自己配额的块，
 // 还超就第二轮不看配额接着压。设定、上一个节点、开着的事不压。
 export const BRIEF_CHARS = 60000;
-export const BRIEF_SHARES = Object.freeze({ 设定: 0.17, 关系表: 0.17, 名册: 0.07, 这一局到现在: 0.2, 之前的节点: 0.03, 上一个节点: 0.1, 开着的事: 0.1, 备料: 0.06, 其余: 0.1 });
-export const UNSQUEEZED = ['设定', '上一个节点', '开着的事'];
+const OPEN_BRIEF_BLOCK = '开着的事';
+export const BRIEF_SHARES = Object.freeze({ 设定: 0.17, 关系表: 0.17, 名册: 0.07, 这一局到现在: 0.2, 之前的节点: 0.03, 上一个节点: 0.1, [OPEN_BRIEF_BLOCK]: 0.1, 备料: 0.06, 其余: 0.1 });
+export const UNSQUEEZED = ['设定', '上一个节点', OPEN_BRIEF_BLOCK];
 const BLOCK_OF = {
     这一局的时间: '设定', 这局的节奏: '设定', 本局设定: '设定', 各条线现状: '设定', 势力账: '设定', 镜头外的动向: '设定', 还在路上的话: '设定', 行情: '设定', 这个世界的常识: '设定',
     人物关系表: '关系表', 关系的最新变化: '关系表', 名册: '名册',
@@ -1503,6 +1556,57 @@ export function sourceIdsFromBrief(brief = '') {
         menuResults: new Set([...text.matchAll(/\[事([1-9]\d*)\]/g)].map(m => Number(m[1]))),
     };
 }
+const travelContactClauses = text => String(text ?? '').split(/[，,：:。；;！!\n]+/u);
+
+// 前提和露面条件决定是否要求实际接触；场景只是规划对触发时机的描述。
+export function travelEncounterTargets(item) {
+    const ttl = item.ttl;
+    if (entryOf(item) !== '找上门' || (ttl?.kind !== '直到' && (ttl?.kind !== SCENE_TTL || ttl.follow !== '时间'))) return [];
+    const requirements = [item.premise, item.showCondition, ...(item.conditions ?? []).map(row => row.condition)];
+    const targets = [];
+    for (const text of requirements) {
+        for (const part of travelContactClauses(text)) {
+            const clause = part.trim();
+            const named = clause.startsWith(item.who) ? clause.slice(item.who.length).trim() : clause;
+            const action = travelEncounterAction.exec(named);
+            if (!action || isRemote(named)) continue;
+            const context = named.slice(0, action.index).trim();
+            if (context && context !== '实际' && !/^在[^，。；！？]+$/u.test(context)) continue;
+            const target = named.slice(action.index + action[0].length).trim()
+                .replace(/^(?:了)?(?:整.)?/u, '').replace(/^[「“]/u, '').trim();
+            if (target) targets.push(target);
+        }
+    }
+    return targets;
+}
+
+export const travelEncounterNames = (targets, subject) => targets.some(target =>
+    target.startsWith(subject) && namedTravelSubjectIn(target, subject));
+
+function travelChoiceMissing(item, sourceIds) {
+    const conditionClauses = [item.premise, item.showCondition].map(text => travelContactClauses(text)
+        .filter(clause => !isRemote(clause) && namedTravelSubjectIn(clause, item.who)));
+    if (conditionClauses.some(clauses => !clauses.length)) return false;
+    const notices = sourceIds?.travelNoticesFor?.(item.who) ?? [];
+    const relevant = notices.filter(({ subject }) =>
+        conditionClauses.every(clauses => clauses.some(clause => namedTravelSubjectIn(clause, subject))));
+    if (!relevant.length) return false;
+    const targets = travelEncounterTargets(item);
+    return !relevant.some(({ subject }) => travelEncounterNames(targets, subject));
+}
+
+// 规划回包说明是否必须接触。程序逐项核原条件、完整称名和该次材料中的实际告知。
+function readPlannedTravelContact(raw, who, sourceIds) {
+    const claim = raw.实际接触;
+    if (!objectOf(claim) || Object.keys(claim).length !== 3 || typeof claim.对象 !== 'string'
+        || typeof claim.条件 !== 'string' || !Number.isSafeInteger(claim.告知) || claim.告知 <= 0) return null;
+    const subject = claim.对象.trim(), condition = claim.条件.trim();
+    if (![raw.前提, raw.露面条件].some(text => typeof text === 'string' && text.trim() === condition)
+        || !namedTravelSubjectIn(condition, who) || !namedTravelSubjectIn(condition, subject) || isRemote(condition)) return null;
+    const actor = sourceIds?.travelNoticeActor?.(claim.告知, subject, who);
+    return actor ? { noticeId: claim.告知, subject, actor, condition } : null;
+}
+
 export function verifiedPlanSourceIds(store, records, chatKey, brief, through = null) {
     const ids = sourceIdsFromBrief(brief);
     const visible = records?.visible(chatKey, { through: through ?? Infinity }) ?? [];
@@ -1510,8 +1614,29 @@ export function verifiedPlanSourceIds(store, records, chatKey, brief, through = 
     const matters = new Map(visible.filter(r => r.type === '做' && r.matter?.menu != null && !r.matter.kind).map(r => [r.id, r.matter.menu]));
     const results = new Set(visible.filter(r => r.type === '了结' && r.outcome && matters.has(r.idea_ref)).map(r => matters.get(r.idea_ref)));
     const node = effectivePlanNode(store, chatKey, store.lastReadyPlan(chatKey));
-    return { records: new Set([...ids.records].filter(id => recordIds.has(id))), menuResults: new Set([...ids.menuResults].filter(id => results.has(id))),
+    const verifiedRecords = new Set([...ids.records].filter(id => recordIds.has(id)));
+    let travelNotices, roster;
+    const travelNoticesFor = who => {
+        if (!verifiedRecords.size) return [];
+        roster ??= activeRoster(store.getCast?.(store.setupKeyOf?.(chatKey)));
+        const actor = resolveIdentity(roster, { name: who }).person?.avatar;
+        if (!actor) return [];
+        if (!travelNotices) {
+            const lines = String(brief ?? '').split('\n');
+            const groups = records?.eventGroups?.(chatKey, { through: through ?? Infinity }) ?? [];
+            travelNotices = groups.flatMap(group => group.members.map(member => member.travel)).filter(proof =>
+                proof?.kind === 'notice' && verifiedRecords.has(proof.recordId)
+                && lines.some(line => planTravelNoticeId(line, proof.subject) === proof.recordId
+                    || line.startsWith('[' + proof.recordId + '] {')));
+        }
+        return travelNotices.filter(proof => proof.parties.includes(actor))
+            .map(({ recordId, subject }) => ({ recordId, subject, actor }));
+    };
+    const travelNoticeActor = (id, subject, who) =>
+        travelNoticesFor(who).find(proof => proof.recordId === id && proof.subject === subject)?.actor;
+    return { records: verifiedRecords, menuResults: new Set([...ids.menuResults].filter(id => results.has(id))),
         contactTarget: contactTargetFor(store, chatKey),
+        travelNoticeActor, travelNoticesFor,
         sourcePlayer: () => entryPlayerAt(store.currentMessages(chatKey), through ?? Infinity),
         promises: new Set(visible.filter(r => r.promise && ids.records.has(r.id)).map(r => r.id)),
         assumptions: new Set((node?.假设 ?? []).filter(h => String(brief).includes(h.编号)).map(h => h.编号)),
@@ -1739,6 +1864,15 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
             if (join.length) item.intimate.加入 = join;
         }
         if (item.who !== WORLD && names.length && !allowed.some(n => n === item.who || n.includes(item.who) || item.who.includes(n))) { dropped.push({ item, reason: `名册和关系表里都没有：${item.who}` }); continue; }
+        if (contract && item.entry === '找上门') {
+            if (given.实际接触 != null) {
+                item.travelContact = readPlannedTravelContact(given, item.who, sourceIds);
+                if (!item.travelContact) warnings.push(`「${item.title}」实际接触的条件或告知依据待核`);
+            } else if (!Object.hasOwn(given, '实际接触') && travelChoiceMissing(item, sourceIds)) {
+                item.travelContact = null;
+                warnings.push(`「${item.title}」实际接触的选择待核`);
+            }
+        }
         if (guessed) dropped.push({ item, kept: true, reason: `「${item.title}」用意按字面归的：写的是“${guessed.slice(0, 20)}”，记成氛围` });
         if (responseParts) Object.defineProperty(item, PARSED_RESPONSE_PARTS, { value: responseParts });
         items.push(item);
@@ -2211,7 +2345,7 @@ export function pocketAvailability(menu, ctx = {}) {
 // 普通入袋和兴头提前共用；唯一可免的是候选件的 ready_day。
 // statusOf 让普通步进看见本轮先过期／沉底的结果；提前按写入前的最新菜单重建。
 // 核验：问 supplyVerdict（T173 1b）。开着核验或合同件，只有核验否决的不进袋；没核过、拿不准、调用失败、耗尽都按可供，
-// 进袋、占容量和类别份额都和别的件一样。exhausted 参数还收着（调用方照传），只交给读口写原因，不再拦。
+// 入袋时仍按各自的进场类型核容量和类别。exhausted 参数还收着（调用方照传），只交给读口写原因，不再拦。
 export function pocketGate(menu, ctx = {}) {
     const { today, start = null, part = null, at = 0, hold = null, gone = null, pace = null, stacked = 0, contentTier = null, timeScale = DAY,
         statusOf = m => m.status, visible = [], messages = [], refusalHold = () => false, notHere = () => false, verified = false, exhausted = () => false } = ctx;
@@ -2248,9 +2382,9 @@ export function pocketGate(menu, ctx = {}) {
     // 同锚点重取时，本轮已正常入袋的件仍计入本轮扩容量尺。
     const newlyAdmitted = hasTriggered ? stillIn.filter(m => m.pocket_pos === at && !m.pocket_by && entry(m) === 'normal').length : 0;
     const budget = pocketBudget(menu, otherwiseReady.filter(m => entryOf(m) !== '眼前' && today >= m.ready_day).length + newlyAdmitted, p);
-    const countsForBudget = m => entryOf(m) !== '镜头外' && !(entryOf(m) === '到现场' && notHere(m));
+    const countsForBudget = m => !['眼前', '镜头外', '到现场'].includes(entryOf(m));
     let used = stillIn.filter(countsForBudget).reduce((sum, m) => sum + units(m), 0);
-    const kinds = new Map(Object.keys(p.mix).map(k => [k, stillIn.filter(m => m.purpose === k).length]));
+    const kinds = new Map(Object.keys(p.mix).map(k => [k, stillIn.filter(m => entryOf(m) !== '到现场' && m.purpose === k).length]));
     const blockedBy = (id, { ignoreReadyDay = false } = {}) => {
         const m = byId.get(id);
         if (m && refusalHold(id)) return '相关安排待核';
@@ -2266,17 +2400,18 @@ export function pocketGate(menu, ctx = {}) {
         }
         if (m && retained(m)) return null;
         if (!m || !valid(m) || !triggerTimeReady(m, part, time) || (!ignoreReadyDay && !readyDay(m))) return '还没到出场的时候';
-        if (entry(m) === 'triggered' && entryOf(m) === '到现场' && notHere(m)) return '还没到这件事发生的地方';
-        if (entryOf(m) === '眼前' || entryOf(m) === '镜头外') return null;
+        const e = entryOf(m);
+        if (entry(m) === 'triggered' && e === '到现场' && notHere(m)) return '还没到这件事发生的地方';
+        if (e === '眼前' || e === '镜头外') return null;
         if (hold && !hold.related(m) && !now(m)) return '在等今天这件约';
-        if (!now(m) && kinds.has(m.purpose) && kinds.get(m.purpose) >= p.mix[m.purpose]) return '同类的事已经排满';
+        if (e !== '到现场' && !now(m) && kinds.has(m.purpose) && kinds.get(m.purpose) >= p.mix[m.purpose]) return '同类的事已经排满';
         if (!now(m) && !hold?.related?.(m) && (stacked >= p.stack || (m.purpose === '亲密' && stacked > 0))) return '在等眼下的事有下文';
-        if (hold || now(m) || !used || used + units(m) <= budget) return null;
+        if (e === '到现场' || hold || now(m) || !used || used + units(m) <= budget) return null;
         return '口袋已经排满';
     };
     const take = m => {
-        if (entryOf(m) === '眼前' || entryOf(m) === '镜头外') return;
-        if (countsForBudget(m)) used += units(m);
+        if (!countsForBudget(m)) return;
+        used += units(m);
         if (kinds.has(m.purpose)) kinds.set(m.purpose, kinds.get(m.purpose) + 1);
     };
     const full = () => used >= budget;
@@ -2292,12 +2427,12 @@ export function pocketGate(menu, ctx = {}) {
         let stop = false;
         for (const m of ready) {
             const e = entryOf(m);
-            const stops = stop && e !== '眼前';
+            const stops = stop && e !== '眼前' && e !== '到现场';
             const reason = stops ? '口袋已经排满' : blockedBy(m.id, { ignoreReadyDay: m.id === ctx.earlyId });
             results.set(m.id, row(m, reason));
             if (reason) continue;
             take(m);
-            if (e !== '眼前' && e !== '镜头外' && !hold && !now(m) && full()) stop = true;
+            if (countsForBudget(m) && !hold && !now(m) && full()) stop = true;
         }
         for (const m of menu) if (!results.has(m.id)) results.set(m.id, row(m,
             refusalHold(m.id) || applies(m) || retained(m) || ['waiting', 'unverified'].includes(entry(m)) ? blockedBy(m.id) : null));
@@ -2452,16 +2587,15 @@ export function entryOf(m) {
 const PLACE_STOP = /的时候|时候|出门|一起|那儿|那里|这里|路上|地方|去的|到了|之后|以后|回来|一趟|接上|第[一二三]站|[今明昨]天|[今明昨][早晚]|早上|上午|中午|下午|傍晚|晚上|夜里|深夜|凌晨|两人|那个|这个|一个/g;
 const PLACE_END = /[摊店铺厅馆所院室场楼房吧介厢街巷站市库仓台]/;
 const PLACE_MODIFIERS = /[那这][家间个]|(?<=[\p{L}\p{N}])的(?=[\p{L}\p{N}])/gu;
-// 同一场所的接待点常写成「前台」或「柜台」，只互换地点中心词。
-const PLACE_DESK_ALIASES = { 前台: '柜台', 柜台: '前台' };
 const placeWords = text => text.replace(PLACE_MODIFIERS, '').trim();
+const placeFinder = names => Array.isArray(names)
+    ? { names: text => names.filter(n => n && String(text).includes(n)), same: (a, b) => sameName(a, b, names) }
+    : names;
 export function nearPlace(m, sceneText, names = []) {
     const place = String(m?.place ?? '').trim().replace(/^在/, '').replace(/[「」]/g, '');
     const scene = String(sceneText ?? '');
     if (place.length < 2 || !scene.trim()) return false;
-    const finder = Array.isArray(names)
-        ? { names: text => names.filter(n => n && String(text).includes(n)), same: (a, b) => sameName(a, b, names) }
-        : names;
+    const finder = placeFinder(names);
     const named = finder?.names ?? finder?.named ?? (() => []);
     const same = finder?.same ?? ((a, b) => a === b);
     const parts = text => {
@@ -2489,6 +2623,10 @@ export function nearPlace(m, sceneText, names = []) {
     if (desk || !a.center || a.center !== b.center) return false;
     if (a.people.some(x => b.people.some(y => same(x, y)))) return true;
     return !!a.region && !!b.region && (b.words.includes(a.region) || a.words.includes(b.region));
+}
+// 到场先保留旧口径。新增资格只看两处已确认的室内场所。
+export function atEventPlace(m, scenePlace, names = []) {
+    return nearPlace(m, scenePlace, names) || sameInteriorPlace(m?.place, scenePlace, placeFinder(names));
 }
 // 镜头外的那件：进口袋以后剧情时间真过去了没有（跨天、时段跳了两档以上）。partAt(pos)：那条的时段。
 const PART_ORDER = ['早上', '上午', '中午', '下午', '傍晚', '晚上', '深夜', '凌晨'];

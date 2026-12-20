@@ -102,6 +102,9 @@ export function dumpWindow(store, chatKey, { records = null, situation = null } 
     const recLabel = new Map(recRows.map(r => [r.id, `${r.fp}|${r.type}|${r.holder_name ?? ''}|${String(r.raw_text ?? r.text).slice(0, 40)}`]));
 
     const through = msgs.at(-1)?.pos ?? -1;
+    const groupOf = new Map();
+    for (const { originId, members } of rec?.eventGroups?.(chatKey, { through }) ?? [])
+        for (const { recordId } of members) groupOf.set(recordId, recLabel.get(originId));
     const aftermathLive = situationAftermathCheck(store, rec, chatKey, through);
     const ticks = sit?.ticksFor(storyId, fps) ?? [];
     const tickIds = ticks.map(tick => tick.id);
@@ -144,7 +147,8 @@ export function dumpWindow(store, chatKey, { records = null, situation = null } 
     };
     const readers = {
         'table:messages': () => msgs.map(m => ({ pos: m.pos, fp: m.fp, is_user: m.is_user, speaker: m.speaker, name: m.name, text: m.text, lore: m.lore, vis: m.vis, sent_at: m.sent_at })),
-        'table:records': () => recRows.map(r => ({ ...r, plan_label: undefined })),
+        'table:records': () => recRows.map(r => ({ ...r, plan_label: undefined,
+            ...(groupOf.has(r.id) ? { event_group_origin: groupOf.get(r.id) } : {}) })),
         'table:extract_done': () => inFps(all('select fp from extract_done where story_id = ? order by fp', storyId)),
         'table:record_links': () => !recRows.length ? [] : all(`select l.from_id, l.to_id, l.kind, r.refusal_basis is not null or r.refusal_aftermath is not null or action.refusal_basis is not null as refusal_target
             from record_links l left join records r on r.id = l.to_id
@@ -159,6 +163,7 @@ export function dumpWindow(store, chatKey, { records = null, situation = null } 
         'table:situation_spreads': visibleSpreads,
         'table:situation_outcomes': () => sit?.outcomesOf(tickIds) ?? [],
         'table:chats': () => ({ members: json(chat.members), anchors: json(chat.anchors), test_slot: chat.test_slot, enabled: chat.enabled, extract_from: chat.extract_from ?? null, extract: chat.extract ?? 0 }),
+        'table:event_corrections': () => rec?.eventCorrectionHistory?.(chatKey, { currentOnly: true }) ?? [],
         'table:chat_seq': () => all('select pos, fp, hidden, sent_at, mark, sw, swipes, board_mark, vis from chat_seq where chat_key = ? order by pos', chatKey),
         'table:plans': () => planRows.map(p => ({ no: planNo.get(p.id), status: p.status, reason: p.reason, story_day: p.story_day, goal: p.goal, node: json(p.node), bring_next: json(p.bring_next), anchor_pos: p.anchor_pos, anchor_fp: p.anchor_fp })),
         'table:menu': () => menuItems.map(m => ({ ...m, plan_label: planNo.get(m.plan_id) ?? null })),
