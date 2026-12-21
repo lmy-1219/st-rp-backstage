@@ -52,7 +52,7 @@ import { unansweredLine, promisesFor, pullOf, placeNow } from './waiting.mjs';
 import { doorFor, narratorHandoff, doorHandoffLive, fallbackPick } from './door.mjs';
 import { knockNow, knockCandidate, beginKnock, knockAdvance, answerKnock, turnFor, autoLeave, markLeft, waitingKnock, pendingKnock, knocksOf, sourceStep, recentLapsed, leaveDoubts, answerLeaves, cameDoubts, answerCame, takePendingLeft, acknowledgeLeaves, KNOCK_JUDGE_SYSTEM, knockJudgePrompt, parseKnockJudge } from './auto.mjs';   // 自动进离场与调度（D-201）
 import { pendingFor } from './pending.mjs';
-import { beatBrief, planningInput, startPlanningBeat, completePlanningBeat, receivePlanningCheck, planningCheckBasis, planBrief, planningView, nodeCheckLines, nodeCheckTaken, writeNodeVerdict, awayMaterial, storyContext, sceneMaterial, advanceImpulse, prepMaterial, situationMaterial, prefetchFor, intimatePlanOptions, intimateSetup } from './slot.mjs';
+import { beatBrief, planningInput, startPlanningBeat, completePlanningBeat, receivePlanningCheck, planningCheckBasis, planBrief, planningView, nodeCheckLines, nodeCheckTaken, writeNodeVerdict, stageReceiptBasis, awayMaterial, storyContext, sceneMaterial, advanceImpulse, prepMaterial, situationMaterial, prefetchFor, intimatePlanOptions, intimateSetup } from './slot.mjs';
 import { AWAY_SYSTEM, AWAY_REVISE_SYSTEM, parseAway, awayPrompt, revisePrompt, pinNames, actualDaysOf } from './away.mjs';
 import { FRESH_SYSTEM, freshPrompt, staleSpans, applyFresh, freshAnswerValid, voiceOf, PREVIOUS } from './fresh.mjs';
 import { STAY_SYSTEM, stayPrompt, parseStay, applyStay } from './stay.mjs';
@@ -670,7 +670,8 @@ async function checkTurn({ chatKey, planId, ideas = [], others = [], changes = [
     const verification = verificationSnapshot(store, records, chatKey, planId, checkedAt?.pos,
         verificationItems ? { keys: verificationItems } : null);
     if (expiries.length) verification.expiries = expiries.filter(({ id }) => verification.menu.some(m => m.id === id));
-    const prompt = turnCheckPrompt({ node, reserve: setup?.储备线 ?? [], main: setup?.主线 ?? [], ideas, others, changes, acts, outside, waiting, completed, onEvidence, verification });
+    const stageNode = stageReceiptBasis(verification.node) === undefined ? node : { ...node, 算成: verification.node.算成 };
+    const prompt = turnCheckPrompt({ node: stageNode, reserve: setup?.储备线 ?? [], main: setup?.主线 ?? [], ideas, others, changes, acts, outside, waiting, completed, onEvidence, verification });
     // 已知来源失效的材料不能送出；没有历史来源的材料仍按兼容路径处理。
     if (invalidMaterial) return;
     try {
@@ -2060,10 +2061,10 @@ async function checkNode({ chatKey, planId, at = null }) {
     const cfg = getConfig(), a = cfg.stages.judge, p = cfg.planner;
     if (!p.judge || !a.baseUrl || !a.apiKey || !p.judgeModel) return;
     if (records.spentToday() >= cfg.extractor.dailyBudgetUsd) return;
-    const plan = store.planById(planId);
-    const node = effectivePlanNode(store, chatKey, plan);
+    const plan = store.planById(planId), messages = store.currentMessages(chatKey);
+    const checkedAt = at ?? messages.at(-1);
+    const node = effectivePlanNode(store, chatKey, plan, { messages: messages.filter(m => m.pos <= (checkedAt?.pos ?? -1)) });
     if (!node?.目标) return;
-    const checkedAt = at ?? store.currentMessages(chatKey).at(-1);
     const lines = nodeCheckLines(store, records, chatKey, planId, checkedAt?.pos);
     if (!lines.length) return;
     const started = Date.now();
@@ -2079,7 +2080,7 @@ async function checkNode({ chatKey, planId, at = null }) {
         // 判定挂在检查时的最后一条消息上（删到它之前、换分支就不算，verdictOf）。
         const last = checkedAt;
         recordSecretLeaks(store, { chatKey, candidates: secrets, leaks: v.leaks, evidence: records.visible(chatKey), at: last ? { pos: last.pos, fp: last.fp } : null });
-        writeNodeVerdict(store, chatKey, planId, v, checkedAt);
+        writeNodeVerdict(store, chatKey, planId, v, checkedAt, stageReceiptBasis(node));
     } catch (error) {
         records.logAssemble({ chatKey, speaker: '(节点检查)', model: p.judgeModel, status: 'failed', ms: Date.now() - started, error: error.message });
     }

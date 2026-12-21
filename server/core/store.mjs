@@ -5,11 +5,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { liveEpisodes } from './episodes.mjs';
 import { arrivalBasis, sourceProjection, sourceRows, liveAnchors, cutBranchAnchors, setSourceContext, presenceOpts, presentIn, situationReceiptBounds, situationReceiptIndex, situationReceiptMessage } from './landing.mjs';
-import { identifyNode, createMenuVerifier } from './held.mjs';
+import { identifyNode, createMenuVerifier, effectivePlanNode } from './held.mjs';
 import { bindHistoricalMenuSource, bindResponsePartsVersion, currentMenuRecords, matchesResponsePartsVersion, menuEvidenceVersion, menuRecordVersion, menuSource, shownMenuProofLive } from './menu-evidence.mjs';
 import { readResponseFacts, responseBasisLive } from './response-facts.mjs';
 import { PARSED_RESPONSE_INITIATOR, PARSED_RESPONSE_PARTS, fullResponse, publicResponse } from './response-parts.mjs';
-import { decideRecordKnowledge, recordAudienceFor, legacyMenuCopies, knowsByName, setRecordCallContexts } from './records.mjs';
+import { decideRecordKnowledge, recordAudienceFor, legacyMenuCopies, knowsByName, setRecordCallContexts, recordReceiptRows } from './records.mjs';
 import { callContexts } from './arrival.mjs';
 import { visibilityTag, visOf, visibleTo, wayOf } from './visibility.mjs';
 import { measure } from './request-timing.mjs';
@@ -20,8 +20,13 @@ import { sameIdentity, resolveIdentity, cardMeta } from './cast.mjs';
 import { activeRoster, callAudienceOf, isCard, statusMark } from '../extension/sync.mjs';
 import { HERE, statusStateNotes } from './state.mjs';
 import { scaleOf } from './timescale.mjs';
+import { normalizeRelations } from './relations.mjs';
 import { META } from './state-registry.mjs';
-import { evaluationState, isVerifyVeto, mainScene, EXPIRY_REVIEW, ECHO_PREDECESSOR_MISSING, supplyVerdict } from './planner.mjs';
+import { nameFinder, promiseDependency, promiseProofReader, promiseVersion, timelineFor } from './plan-fulfillment.mjs';
+import { ARRANGEMENT_RECEIPT } from './arrangement-receipt.mjs';
+import { STAGE_RECEIPT } from './stage-receipt.mjs';
+import { promiseRefusalView } from './promises.mjs';
+import { evaluationState, isVerifyVeto, mainScene, EXPIRY_REVIEW, ECHO_PREDECESSOR_MISSING, PLAN_FULFILLMENT, fulfillmentBlocked, fulfillmentWithdraws, supplyVerdict } from './plan-supply.mjs';
 
 // 按函数对象登记，不导出；只有正式绑定和统一派生 API 能创建合法的来源读口。
 const KNOCK_READERS = new WeakSet();
@@ -1068,7 +1073,7 @@ export function openStore(file) {
                 const rows = memo('messages', chatKey, () => readMessages(chatKey)).rows;
                 const arrivals = arrivalsAt(chatKey, rows.at(-1)?.pos ?? -1);
                 const floor = getMeta(`confirm_floor:${chatKey}`);
-                if (floor == null && !Object.values(arrivals).some(e => /电话|来电/.test(e?.how ?? ''))) return new Map();
+                if (floor == null && !Object.values(arrivals).some(e => /电话|来电/.test(e?.how ?? '')) && !Object.values(anchors).some(rec => Array.isArray(rec?.segments) && rec.segments.some(s => s?.way === '电话')) && !rows.some(m => m.boardMark?.includes('电话'))) return new Map();
                 return callContexts(rows, { arrivals, anchors, members, confirmFloor: floor == null ? null : Number(floor),
                     presence: presenceOpts(rows, { arrivals, group: !!chat.group_id, members }),
                     notes: stateNotesOf(chatKey), knockLive: knockLiveFor(chatKey) });
@@ -1784,7 +1789,15 @@ export function openStore(file) {
         const origin = plan.chat_key;
         return historyOf(origin).where({ origin, pos: plan.anchor_pos, fp: plan.anchor_fp, sid: plan.anchor_sid, anchor: 'floor' });
     }
-    const responseStillLive = (records, chatKey, basis) => basis == null || responseBasisLive(api, records, chatKey, basis);
+    function responseStillLive(records, chatKey, basis) {
+        if (basis == null) return true;
+        if (!responseBasisLive(api, records, chatKey, basis)) return false;
+        const stage = basis.stageReceipt;
+        if (!stage) return true;
+        const messages = currentMessages(chatKey).filter(m => m.pos <= basis.through);
+        const prior = readyPlans(chatKey, { through: basis.through }).find(p => p.id === stage.planId);
+        return effectivePlanNode(api, chatKey, prior, { messages })?.[STAGE_RECEIPT]?.basis === stage.conditions;
+    }
     const samePlanResponseBasis = (before, after) => JSON.stringify(before ?? null) === JSON.stringify(after ?? null);
     const lateResponseInput = () => Object.assign(new Error('plan_late：回应依据已改变，请用当前外援包或重新规划'), { status: 409, responseLate: true });
     function setPlanBrief(id, brief, responseBasis) {
@@ -2046,11 +2059,11 @@ export function openStore(file) {
     }
     // 只认当前窗口仍看得见、没有被改掉的事实。菜单结果另查真正落下的「碰上的事」，
     // 单靠 shown/used 的菜单步骤不能证明那件事已有结果。
-    function menuEvidenceRecords(chatKey, { through = Infinity, excludeRefusalProjection = false } = {}) {
+    function menuEvidenceRecords(chatKey, { through = Infinity, excludeRefusalProjection = false, promiseProof = false } = {}) {
         externalVersion();
         // store 也供不启用记账的宿主使用；不在读口建表。
         if (!q("select 1 from sqlite_master where type = 'table' and name = 'records'").get()) return [];
-        return memo('menu_evidence', `${chatKey}|${through}|${excludeRefusalProjection}`, () => {
+        return memo('menu_evidence', `${chatKey}|${through}|${excludeRefusalProjection}|${promiseProof}`, () => {
             const messages = currentMessages(chatKey).filter(m => m.pos <= through), check = sourceReader(chatKey, { through, excludeRefusalProjection });
             const { rows: candidates, refusalLinked } = sourceRows(db, chatKey, { through, excludeRefusalProjection });
             const rows = candidates.map(r => ({ ...r, quotes: fromJson(r.quotes) ?? [], audience: fromJson(r.audience) ?? [],
@@ -2061,8 +2074,92 @@ export function openStore(file) {
             for (const r of visible) r.audience = audienceFor(r);
             const links = q(`select l.* from record_links l join chats c on c.story_id = l.story_id where c.key = ?`).all(chatKey)
                 .filter(l => !refusalLinked?.has(l.from_id));
-            return currentMenuRecords({ visible, messages, links, through });
+            const live = currentMenuRecords({ visible, messages, links, through });
+            if (!promiseProof) return live;
+            const ids = new Set(live.map(r => r.id));
+            const byId = new Map(live.map(r => [r.id, r]));
+            const scoped = links.filter(l => ids.has(l.from_id) && ids.has(l.to_id));
+            const outgoing = Map.groupBy(scoped, l => l.from_id);
+            const refusals = Map.groupBy(scoped.filter(l => l.kind === '推掉'), l => l.to_id);
+            return live.map(r => ({ ...r, keys: fromJson(r.keys) ?? [], clock: fromJson(r.clock),
+                record_links: outgoing.get(r.id)?.map(l => ({ to: l.to_id, kind: l.kind })),
+                refused_by: refusals.get(r.id)?.map(l => {
+                    const source = byId.get(l.from_id);
+                    return { id: source.id, pos: source.pos, kind: l.kind, holder: source.holder, holder_name: source.holder_name };
+                }) }));
         });
+    }
+    // 用同一确认时间线读取涉及原约的历史依据，输入提前截到所查窗口。
+    function fulfillmentClock(chatKey, through, rows, messages = currentMessages(chatKey).filter(m => m.pos <= through)) {
+        return timelineFor({ requireChat, setupOf, setupKeyOf,
+            stateNotesOf: key => stateNotesOf(key).filter(n => n.pos <= through),
+            absences: key => absences(key).filter(a => a.from_pos < through) }, {
+            visible: () => rows,
+            isDone: (storyId, fp) => !!q('select 1 from extract_done where story_id = ? and fp = ?').get(storyId, fp),
+        }, chatKey, messages);
+    }
+    function receiptRosterOf(chatKey) {
+        const chat = requireChat(chatKey);
+        const members = fromJson(chat.members) ?? [];
+        const cast = getCast(setupKeyOf(chatKey));
+        return activeRoster([...new Map([...cast, ...members].map(person => [person.avatar, person])).values()]);
+    }
+    function fulfillmentContext(chatKey, through) {
+        return memo('plan_fulfillment', `${chatKey}|${through}`, () => {
+            const messages = currentMessages(chatKey).filter(m => m.pos <= through);
+            const rows = promiseRefusalView(api, { visible: key => menuEvidenceRecords(key, { through, promiseProof: true }) },
+                chatKey, menuEvidenceRecords(chatKey, { through, promiseProof: true }), through);
+            const byId = new Map(rows.map(r => [r.id, r]));
+            const readers = new Map(), chat = requireChat(chatKey);
+            const player = messages.findLast(m => m.is_user);
+            const cards = activeRoster(fromJson(chat.members) ?? []);
+            const relation = relationsOf(setupKeyOf(chatKey));
+            const { same } = nameFinder(relation ? normalizeRelations(relation) : null, cards.map(m => m.name));
+            let clock;
+            const receiptRows = recordReceiptRows(db, chatKey, through);
+            const receiptRoster = () => receiptRosterOf(chatKey);
+            const readProof = promiseProofReader({ rows, messages, same, receiptRows, receiptRoster,
+                clock: () => clock ??= fulfillmentClock(chatKey, through, rows, messages),
+            });
+            const knows = (id, name, avatar) => {
+                if (!avatar) avatar = !name || name === player?.name ? 'user' : resolveIdentity(cards, { name }).person?.avatar;
+                if (avatar === 'user') name = player?.name;
+                if (!name || !avatar || !byId.has(id)) return false;
+                const key = JSON.stringify([avatar, name]);
+                if (!readers.has(key)) readers.set(key, recordKnowledgeFor({ chatKey, avatar, kind: memberReaderKind(avatar) },
+                    { speakerName: name, through, projected: true, same }));
+                return readers.get(key)(byId.get(id)).allow;
+            };
+            return { readProof, knows };
+        });
+    }
+    function stageReceiptOf(chatKey, dependency, through) {
+        const { basis: { id }, promiseVersion: version } = dependency;
+        const rows = recordReceiptRows(db, chatKey, through);
+        const current = rows?.find(r => r[ARRANGEMENT_RECEIPT]?.ids.slice(0, -1).includes(id));
+        if (!current) return null;
+        const { name, avatar, ids, changes } = current[ARRANGEMENT_RECEIPT];
+        const byId = new Map(rows.map(r => [r.id, r]));
+        const original = byId.get(id), later = changes.slice(ids.indexOf(id));
+        if (promiseVersion(original) !== version || later.some(change =>
+            !change.receipt || change.evidenceIds.some(id => !byId.has(id)))) return null;
+        let previous = original;
+        const accepted = [];
+        for (const change of later) {
+            const revised = byId.get(change.currentId);
+            const prior = { basis: { id: previous.id }, promiseVersion: promiseVersion(previous) };
+            const receipt = fulfillmentContext(chatKey, revised.pos - 1).readProof(prior);
+            if (receipt) return { ...accepted.at(-1), accepted, receipt: menuRecordVersion(receipt) };
+            accepted.push({ name: change.receipt.name, avatar: change.receipt.avatar, version: promiseVersion(revised),
+                confirmation: change.confirmation, records: change.evidenceIds.map(id => menuRecordVersion(byId.get(id))) });
+            previous = revised;
+        }
+        const receipt = fulfillmentContext(chatKey, through).readProof(dependency);
+        return { name, avatar, accepted, receipt: receipt ? menuRecordVersion(receipt) : null };
+    }
+    function menuFulfillmentKnown(chatKey, item, { through = Infinity, speaker, avatar } = {}) {
+        const proof = item[PLAN_FULFILLMENT]?.proof;
+        return !proof || fulfillmentContext(chatKey, through).knows(proof, speaker, avatar);
     }
     function causeFor(chatKey, cause, options) {
         if (!cause || !['record', 'menu_result'].includes(cause.type) || !Number.isSafeInteger(cause.id) || cause.id <= 0) return null;
@@ -2093,7 +2190,7 @@ export function openStore(file) {
         };
     }
     function putMenuContract(id, item, responseParts, responseOwner, echoes = null, echoWrite = null) {
-        const body = item.contract === 1 || item.access || responseParts ? { version: 1, conditions: item.conditions ?? [] } : {};
+        const body = item.contract === 1 || item.access || responseParts || promiseDependency(item) ? { version: 1, conditions: item.conditions ?? [] } : {};
         setMeta(`menu_contract:${id}`, JSON.stringify({ ...body, responseOwner,
             ...(item.contract !== 1 ? { legacy: true } : {}), ...(item.access ? { access: item.access } : {}),
             ...(Object.hasOwn(item, 'travelContact') ? { travelContact: item.travelContact } : {}),
@@ -2104,6 +2201,7 @@ export function openStore(file) {
         if (responseHistory && contract && Object.hasOwn(contract, 'responseOwner')) m.responseOwner = contract.responseOwner;
         const responseParts = contract?.version === 1 && Array.isArray(contract.responseParts);
         if (contract?.version !== 1 || (responsePartsOnly && !responseParts)) return false;
+        if (promiseDependency(contract)) m.conditions = contract.conditions;
         if (!contract.legacy) {
             m.contract = 1;
             m.conditions = contract.conditions;
@@ -2175,14 +2273,14 @@ export function openStore(file) {
         const follow = m => m.motif === '后续' || m.motif === '后续·当下';
         const retire = RETIRES_POCKET.has(plan.reason);
         const stays = m => follow(m) || m.kept_pos != null || answer.get(m.id)?.how === '留';   // 换了规划也留着的：局势排的后续、规划者留下的
-        const alive = before.filter(m => !chain.has(m.plan_id) && ((m.status === 'pocket' && (stays(m) || !retire)) || (m.status === 'waiting' && stays(m))));
+        const alive = before.filter(m => !fulfillmentWithdraws(m) && !chain.has(m.plan_id) && ((m.status === 'pocket' && (stays(m) || !retire)) || (m.status === 'waiting' && stays(m))));
         const items = [];
         for (const n of offeredItems) {
             // 撤了、换了的旧件不算活着（换的那件就是接替它的，照收）；答了留的，新件和它同一拍子就不收（说了留，又写了一遍）
             const old = alive.find(o => sameBeat(o, n) && !['撤', '换'].includes(answer.get(o.id)?.how));
             if (old) { log(plan.chat_key, 'plan_dropped', { plan: id, items: [`「${n.title}」和${old.status === 'pocket' ? '口袋里' : '留下'}的「${old.title}」是同一拍子（${old.line}／${old.purpose}），不收`] }); continue; }
             // 答了留的旧件，新件和它同题、或题互相包含又是同一个人牵头（章程 H5：说了留，又换条线、换个用意重写一遍）：新件不收
-            const keptOld = open.find(o => answer.get(o.id)?.how === '留'
+            const keptOld = open.find(o => !fulfillmentWithdraws(o) && answer.get(o.id)?.how === '留'
                 && (bare(o.title) === bare(n.title) || (near(bare(o.title), bare(n.title)) && nameOf(o.who) === nameOf(n.who))));
             if (keptOld) { log(plan.chat_key, 'plan_dropped', { plan: id, items: [`「${n.title}」留的旧件已有（「${keptOld.title}」），不收`] }); continue; }
             items.push(n);
@@ -2452,10 +2550,12 @@ export function openStore(file) {
     const planEchoMenuVersion = menu => menu.filter(item => candidateEchoSources(item.id).length).map(item => item.id).join(',');
 
     function menuOf(chatKey, { speaker = null, settledOnly = false, logUpTo = null, all = false, replacing = null, readOnly = false, through = Infinity } = {}) {
-        if (readPlanEchoes) externalVersion();
+        externalVersion();
         const opts = { speaker, settledOnly, logUpTo, all, replacing, readOnly, through };
         const key = `${chatKey}|${speaker ?? ''}|${settledOnly ? 1 : 0}|${logUpTo ?? ''}|${all ? 1 : 0}|${replacing ?? ''}|${readOnly ? 1 : 0}|${through}`;
-        return memo('menu', key, () => readMenuOf(chatKey, opts), list => list.map(m => ({ ...m })));
+        return memo('menu', key, () => readMenuOf(chatKey, opts), list => list.map(m => ({
+            ...m, ...(!all && (fulfillmentBlocked(m) || m[PLAN_FULFILLMENT]?.errandWithheld) ? { errand: null } : {}),
+        })));
     }
     function menuAppearances(chatKey, { logUpTo = null, through = Infinity } = {}) {
         return readMenuOf(chatKey, { logUpTo, through, settledOnly: true, appearances: true });
@@ -2593,6 +2693,7 @@ export function openStore(file) {
             readyPlans: bounded ? key => readyPlans(key, { through }) : readyPlans,
             lastReadyPlan: bounded ? key => lastReadyPlan(key, { through }) : lastReadyPlan,
         }, chatKey);
+        let fulfillment;
         for (const m of items) {
             if (m.showCondition || logs.some(s => s.item_id === m.id && Object.hasOwn(proofs.get(s.id) ?? {}, 'condition')))
                 m.conditionSteps = steps.filter(s => s.item_id === m.id && Object.hasOwn(proofs.get(s.id) ?? {}, 'condition')).map(s => s.id);
@@ -2628,7 +2729,25 @@ export function openStore(file) {
             const verdict = m.verification.state;
             if (['办完了', '前提没了'].includes(verdict) && !(m.status === 'expired' && expiryVerdict?.state === '前提没了')) { m.beforeVerification = m.status; m.status = 'void'; }
             else if (m.verification.state === '演过了' && ['waiting', 'pocket'].includes(m.status)) m.status = 'shown';
-            if (mainScene(m) && ['expired', 'void'].includes(m.status) && verdict !== '办完了' && verdict !== '演过了'
+            const dependency = unshown && promiseDependency(m);
+            const reroll = dependency?.relation === '只为办成' && m.status === 'void' && m.why === '被重新规划替换'
+                ? settled.findLast(s => s.status === 'void' && s.why === '被重新规划替换') : null;
+            const rerollAt = reroll ? h.where({ origin: reroll.chat_key, pos: reroll.pos, fp: reroll.fp, sid: reroll.sid, anchor: 'floor' }) : null;
+            if (dependency && !excludeRefusalProjection && (['waiting', 'pocket'].includes(m.status) || rerollAt != null)) {
+                const context = rerollAt == null ? (fulfillment ??= fulfillmentContext(chatKey, through)) : fulfillmentContext(chatKey, rerollAt);
+                const proof = context.readProof(dependency);
+                if (dependency.relation === '只为办成') {
+                    if (proof) m[PLAN_FULFILLMENT] = { relation: '只为办成', blocked: '约定已办成，原安排无须再选' };
+                } else {
+                    const owner = menuResponseOwner(m.id);
+                    const ready = proof && owner !== null && context.knows(proof.id, m.who, owner);
+                    m[PLAN_FULFILLMENT] = ready
+                        ? { proof: proof.id, proofVersion: menuRecordVersion(proof),
+                            errandWithheld: !!m.goer && m.goer !== m.who && !context.knows(proof.id, m.goer) }
+                        : { relation: '办成后', blocked: '等约定办成或牵头人得知' };
+                }
+            }
+            if (!fulfillmentWithdraws(m) && mainScene(m) && ['expired', 'void'].includes(m.status) && verdict !== '办完了' && verdict !== '演过了'
                 && !settled.some(s => s.status === 'shown' || s.status === 'used')) {
                 const exit = settled.findLast(s => s.status === 'expired' || s.status === 'void');
                 const proof = verdict === '前提没了' ? m.verification.proofs?.find(p => !p.possessionBases) : null;
@@ -2832,10 +2951,10 @@ export function openStore(file) {
         },
         dependencies: (basis, options) => memo('arrival_dependencies', JSON.stringify([chatKey, basis, options.rawBasis ?? false, options.through ?? null]), () => arrivalDependencies(chatKey, basis, options)) });
     setSourceContext(db, sourceContext);
-    setRecordCallContexts(db, callContextsFor);
+    setRecordCallContexts(db, callContextsFor, fulfillmentClock);
     const api = { authorizationVersion, authorizationEpoch, externalVersion, changeVersion: () => changesQ.get().n, commitSlot: tx, prepareSlotRollback, declarationsOf: readDeclarations, cachedDeclarations, putDeclarations, awayTailCutRevision,
         memberNameIndex, recordKnowledgeFor, arrivalsAt, menuAppearances, setPlanEchoReader, planEchoMenuVersion, commitPlanEchoConsumptions, planEchoConsumptions,
         responseBasisLive: responseStillLive, samePlanResponseBasis, planResponseBasis, planResponseCutoff, planInputVersion, planDirectInput, requireLegacyPlanResponse, planAttemptInput, bindPlanAttemptInput, requirePlanAttemptInput, clearPlanRepair,
-        deriveReader, setRefusalState, arrivalBasis: (chatKey, input) => arrivalBasis({ currentMessages }, chatKey, input), menuEvidenceRecords, recordEvidenceLive, setConfirmedDayOf, confirmedDayAt: (chatKey, pos) => confirmedDayOf?.(chatKey, pos) ?? null, basisLive, sourceLive, sourceReader, knockLive, knockLiveFor, sourceStateFor, getRawMeta, responseMenuHistory, setupKeyOf, setupIdMap, progressKeyOf, setAbsenceMode, planAttemptTimings, planNumber, setPlanSource, abandonPlan, savePlanPartial, planAttemptText, planRepairCandidate, intimateProgressOf, putIntimateProgress, logIntimateStop, intimateStopsOf, beginPlanAttempt, activePlanAttempt, ownsPlanAttempt, updatePlanAttempt, finishPlanAttempt, planAttempts, planningState, moveMenu, putSnapshot, snapshotOf, logEvent: log, menuLogMax, settledSince, putGiven, seeLore, loreOf, setLore, db, markFreshened, sameMessage, historyOf, inheritedMeta, playerNames, putEpisodes, episodesOf, editEpisode, putStateNotes, stateNotesOf, join, open, autoExtract, setEnabled, setOptions, putMessages, sync, syncRevision, alignCastToGroup: (storyId, members, chatKey = null) => tx(() => alignCastToGroup(storyId, members, chatKey)), currentMessages, getSlot, getSlotParts, putSlot, recentSlotIds, putCarry, carryBefore, contactOffers, putContactOffer, getCast, putCast, profileOf, putProfile, putCardText, setInterests, absences, putAbsence, markAbsenceSeen, setAbsenceStory, setAbsenceDays, getMeta, setMeta, lastPlan, lastReadyPlan, readyPlans, planById, setPlanBrief, pendingPlans, requestPlan, failPlan, submitPlan, appendMenu, menuOf, menuResponseOwner, menuResponseParts, menuHandovers, planItems, updateMenu, addHandoff, handoffById, pendingHandoff, pendingHandoffs, closeHandoff, relationsOf, putRelations, setupOf, setupAt, setupDraft, startSetup, finishSetup, markSetupHandoff, failSetup, saveSetupDraft, confirmSetup, updateSetupData, discardSetupDraft, addNote, clearNotes, notesOf, status, requireChat, close: () => db.close() };
+        deriveReader, setRefusalState, receiptRosterOf, stageReceiptOf, arrivalBasis: (chatKey, input) => arrivalBasis({ currentMessages }, chatKey, input), menuEvidenceRecords, recordEvidenceLive, setConfirmedDayOf, confirmedDayAt: (chatKey, pos) => confirmedDayOf?.(chatKey, pos) ?? null, basisLive, sourceLive, sourceReader, knockLive, knockLiveFor, sourceStateFor, getRawMeta, responseMenuHistory, setupKeyOf, setupIdMap, progressKeyOf, setAbsenceMode, planAttemptTimings, planNumber, setPlanSource, abandonPlan, savePlanPartial, planAttemptText, planRepairCandidate, intimateProgressOf, putIntimateProgress, logIntimateStop, intimateStopsOf, beginPlanAttempt, activePlanAttempt, ownsPlanAttempt, updatePlanAttempt, finishPlanAttempt, planAttempts, planningState, moveMenu, putSnapshot, snapshotOf, logEvent: log, menuLogMax, settledSince, putGiven, seeLore, loreOf, setLore, db, markFreshened, sameMessage, historyOf, inheritedMeta, playerNames, putEpisodes, episodesOf, editEpisode, putStateNotes, stateNotesOf, join, open, autoExtract, setEnabled, setOptions, putMessages, sync, syncRevision, alignCastToGroup: (storyId, members, chatKey = null) => tx(() => alignCastToGroup(storyId, members, chatKey)), currentMessages, getSlot, getSlotParts, putSlot, recentSlotIds, putCarry, carryBefore, contactOffers, putContactOffer, getCast, putCast, profileOf, putProfile, putCardText, setInterests, absences, putAbsence, markAbsenceSeen, setAbsenceStory, setAbsenceDays, getMeta, setMeta, lastPlan, lastReadyPlan, readyPlans, planById, setPlanBrief, pendingPlans, requestPlan, failPlan, submitPlan, appendMenu, menuOf, menuFulfillmentKnown, menuResponseOwner, menuResponseParts, menuHandovers, planItems, updateMenu, addHandoff, handoffById, pendingHandoff, pendingHandoffs, closeHandoff, relationsOf, putRelations, setupOf, setupAt, setupDraft, startSetup, finishSetup, markSetupHandoff, failSetup, saveSetupDraft, confirmSetup, updateSetupData, discardSetupDraft, addNote, clearNotes, notesOf, status, requireChat, close: () => db.close() };
     return api;
 }

@@ -200,7 +200,8 @@ export function buildSequence(chat, fallbackAvatar = null, generating = null, ro
             const people = Object.fromEntries(Object.entries(b.people).flatMap(([key, value]) => {
                 if (ignored?.has(key) || message.hidden || message.is_system) return [];
                 if (!liveBoardDecision(value, message, f) || !uniqueBoardDecision(value, message, chat)) return [];
-                return [[key, value?.rpeDecision ? value.status : value]];
+                const way = boardRemoteWay(value);
+                return [[key, value?.rpeDecision ? way ? { status: value.status, way } : value.status : value]];
             }));
             b = { ...b, people };
         }
@@ -951,6 +952,7 @@ export function boardSegmentEdit(segments, { at, until = null, present, dates = 
 export function frozenBoardAvatars(metadata) {
     return new Set(Object.values(metadata?.rpeBoardApplied ?? {}).filter(r => r.review).map(r => r.avatar));
 }
+export const boardRemoteWay = value => value?.status === '远程' && ['电话', '消息'].includes(value.way) ? value.way : null;
 const uniqueBoardDecision = (value, message, chat) => !value?.rpeDecision || !!value.rpeDecision.id
     && !chat.some(row => row !== message && Object.values(row.extra?.rp_board?.people ?? {}).some(v => v?.rpeDecision?.id === value.rpeDecision.id));
 
@@ -974,7 +976,8 @@ export function readBoardMarks(c, { boardCast, chatKey }, group, fallback, posit
             if (!ch || !['在场','远程','不在','外头'].includes(status)) continue;
             const fp = fingerprintMessage(m, speakerOf(m, fallback));
             if (!liveBoardDecision(value, m, fp) || !uniqueBoardDecision(value, m, c.chat)) continue;
-            wanted.set(boardMarkKey(ch.avatar, pos, fp, value?.rpeDecision), { avatar: ch.avatar, name: ch.name, pos, fp, status, markKey: key,
+            const way = boardRemoteWay(value);
+            wanted.set(boardMarkKey(ch.avatar, pos, fp, value?.rpeDecision), { avatar: ch.avatar, name: ch.name, pos, fp, status, ...(way && { way }), markKey: key,
                 key: boardMarkKey(ch.avatar, pos, fp, value?.rpeDecision), ...(value?.rpeDecision ? { decision: value.rpeDecision.id, window: value.rpeDecision.window } : {}) });
         }
     }
@@ -1025,20 +1028,23 @@ export function boardDecision(c, state, group, avatar, fallback, { through = c.c
         const limit = Math.min(marks[i + 1]?.pos ?? Infinity, record?.edit?.end ?? Infinity);
         const to = ['不在', '外头'].includes(mark.status) ? limit : boardEvidenceEnd(evidence, mark.pos, limit) ?? limit;
         const remote = evidence?.endpoints.find(e => e.verdict === 'proven' && e.effectiveAt === mark.pos && e.state === 'remote');
-        const channel = mark.status === '远程' ? remote?.channel ?? 'message' : null;
+        const channel = mark.status === '远程' ? (mark.way === '电话' ? 'phone' : mark.way === '消息' ? 'message' : remote?.channel ?? 'message') : null;
         const local = mark.window != null && mark.markKey === avatar && mark.window === JSON.stringify(state.loadedWindow?.ids);
-        return [{ from: mark.pos, to: floor == null ? to : Math.min(to, floor), status: mark.status, channel, grant: local && mark.status === '在场' }];
+        return [{ from: mark.pos, to: floor == null ? to : Math.min(to, floor), status: mark.status, channel,
+            ...(mark.way && { way: mark.way }), grant: local && mark.status === '在场' }];
     });
     const contains = (span, at) => span.from <= at && at < (span.to ?? Infinity);
     const live = s => { const r = ranges.find(r => r.channel && r.from === s.from); return r ? { ...s, way: r.channel === 'phone' ? '电话' : '消息' } : s; };
     const opts = { ...presence, live };
     const closed = presenceAt(all, avatar, 0, opts).status === 'closed';
+    const granted = at => ranges.some(r => r.grant && contains(r, at));
+    const isPresent = at => granted(at) || presentAt(all, avatar, at, opts);
     // 生成时看得见：当面在场、或隔着电话（话筒收得到这头说出口的）；隔着消息的看不见同屋的公开楼
-    const blocks = at => !ranges.some(r => r.grant && contains(r, at)) && !presentAt(all, avatar, at, { ...opts, remote: '电话' });
+    const blocks = at => !granted(at) && !presentAt(all, avatar, at, { ...opts, remote: '电话' });
     // 私信、电话楼（rp_vis）里没核过归属的片段照旧扣掉：这是消息本身的可见性，不是在场（在场只问上面的主件）
     const fragmentDeductions = imported?.unresolved.filter(r => r.reason === 'fragment-unverified' && (r.avatar === avatar || r.avatar == null)
         && c.chat[r.at]?.extra?.rp_vis) ?? [];
-    return { ranges, closed, blocks, fragmentDeductions, ownFragments: (evidence?.ownFragments ?? []).filter(p => early(p.at)), version: imported?.window.version };
+    return { ranges, closed, isPresent, blocks, fragmentDeductions, ownFragments: (evidence?.ownFragments ?? []).filter(p => early(p.at)), version: imported?.window.version };
 }
 
 export function undoBoardSegmentEdit(segments, edit) {

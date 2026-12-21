@@ -4,14 +4,14 @@ import { createHash } from 'node:crypto';
 import { assertKnockReader } from './store.mjs';
 import { validAwayPlan } from './arrival.mjs';
 import { choseBeforeMissed, refusalState } from './refusal-dependencies.mjs';
-import { promiseOf, promiseProgress, promiseRefusalView, settledTwins, settledByDoing, relatedTo } from './promises.mjs';
+import { promiseOf, promiseProgress, promiseRefusalView, promiseOutcomes, promiseClosureFits, relatedTo } from './promises.mjs';
 import { expiredTodo, timedOut, askedOther, answeredTodo } from './recall.mjs';
 import { knowsByName } from './records.mjs';
 import { amountsIn, buildLedger, namedParties } from './money.mjs';
 import { entryOf, ifTakenOf, ifSunkOf } from './planner.mjs';
 import { settledMatter } from './matters.mjs';
-import { settledBy, paceFor, timelineFor } from './slot.mjs';
-import { timelineLabel, dateIn, dayNumber } from './timeline.mjs';
+import { paceFor, timelineFor } from './slot.mjs';
+import { timelineLabel, dateIn, dayNumber, weekdayIndex } from './timeline.mjs';
 import { boardFor, boardLoader } from './board.mjs';
 import { lifeSheet } from './life.mjs';
 import { awayPlansOf } from './opening.mjs';
@@ -48,31 +48,28 @@ function base({ id, kind, text, who = [], with: with_ = [], owner = null, place 
     return item;
 }
 
-function promiseItems(records, timeline, same) {
+function promiseItems(records, timeline, same, messages, receiptRoster) {
     const visible = records.filter(r => r?.promise);
     const dayOf = pos => dayAt(timeline, pos);
     const part = pos => partAt(timeline, pos);
-    const weekdayOf = timeline?.weekdayOf ?? null;
+    const weekdayOf = timeline?.weekdayOf ?? (timeline?.start ? day => weekdayIndex(timeline.start, day) : null);
     const timeScale = scaleOf(timeline?.scale);
-    const settled = settledBy(records, { dayOf, partAt: part, weekdayOf, timeScale });
-    const twinIds = new Map();
-    const twins = settledTwins(visible, settled, twinIds);
-    // 办了没人记了结的（用户 10/8）：办的人名下有一条说的是同一件的"做"
-    const doing = settledByDoing(visible.filter(r => !settled.has(r.id) && !twins.has(r.id)), records, { dayOf, same });
+    const results = promiseOutcomes(records, { messages, dayOf, partAt: part, weekdayOf, timeScale, same, receiptRoster });
     const open = [], done = [];
     for (const r of visible) {
         const p = promiseOf(r, { dayOf, partAt: part, weekdayOf, timeScale });
         if (!p) continue;
         const today = num(timeline?.today) ?? dayOf(records.at(-1)?.pos ?? r.pos);
         const nowPart = timeline?.part ?? part(records.at(-1)?.pos ?? r.pos);
-        const close = settled.get(r.id);
+        const result = results.get(r.id);
+        const close = result?.kind === 'explicit' ? result.evidence : null;
         const progress = promiseProgress(p, { today, part: nowPart, timeScale }, close);
         const { stage, cause, evidence, outcome } = progress;
-        const inferred = !close && cause !== 'refused' ? settled.get(twinIds.get(r.id)) ?? doing.get(r.id) : null;
+        const inferred = result?.kind === 'twin' || result?.kind === 'action' ? result.evidence : null;
         let statusAt = evidence?.pos ?? close?.pos ?? null, why = '', status;
         if (inferred) {
             status = '办了';
-            if (twins.has(r.id)) why = '跟着同一件事了结';
+            if (result.kind === 'twin') why = '跟着同一件事了结';
             else { statusAt = inferred.pos; why = `办了（#${inferred.pos} 记着办的）`; }
         } else if (stage === 'report') {
             status = { done: '办了', undone: '黄了', refused: '黄了', expired: '过去了' }[cause];
@@ -107,7 +104,8 @@ export function eventMaterialState(context, visible) {
     const promiseRecords = projected.map(r => !r.refused_by?.some(link => !ids.has(link.id)) ? r
         : { ...r, refused_by: r.refused_by.filter(link => ids.has(link.id)) });
     const whenOf = new Map(promiseRecords.filter(r => r.promise).map(r => [r.id, promiseOf(r)?.when]));
-    const promises = new Map(promiseItems(promiseRecords, timeline, same).map(item => [item.source.id, { item, when: whenOf.get(item.source.id) }]));
+    const receiptRoster = () => store?.receiptRosterOf?.(chatKey) ?? cast;
+    const promises = new Map(promiseItems(promiseRecords, timeline, same, messages, receiptRoster).map(item => [item.source.id, { item, when: whenOf.get(item.source.id) }]));
     const ledger = buildLedger(visible, { named: namedParties(cast, userName), roster: rosterNames, cast, relation,
         messages: messages.filter(m => m.pos <= (through ?? Infinity)), history });
     return { promises, ledger, moves: new Set(ledger.moves.map(r => r.id)), amountsIn };
@@ -271,7 +269,7 @@ export function foldPending(input = {}) {
     const same = input.same ?? ((a, b) => a === b);
     const records = [...(input.records ?? [])].sort((a, b) => (a.pos ?? 0) - (b.pos ?? 0));
     const moneyLedger = buildLedger(records, { named: input.named, roster: input.rosterNames, cast: input.cast, relation: input.relation, messages: input.messages, history: input.history });
-    const items = [...promiseItems(records, input.timeline ?? {}, same), ...todoItems(records, input.messages ?? [], input.board ?? {}, input.timeline ?? {}, input.userName, same, input.boardAt ?? null, input.rosterNames ?? []), ...ruleItems(records, input.timeline ?? {}), ...moneyItems(moneyLedger), ...menuItems(input.menu, input.responseFacts, input.refusalHold), ...errandItems(input.awayPlans, input.board), ...contactItems(input.contacts, input.messages ?? [], { anchors: input.anchors ?? null, arrivals: input.arrivals ?? [], knockLive: input.knockLive, confirmFloor: input.confirmFloor ?? null }), ...matterItems(records)];
+    const items = [...promiseItems(records, input.timeline ?? {}, same, input.messages, input.receiptRoster), ...todoItems(records, input.messages ?? [], input.board ?? {}, input.timeline ?? {}, input.userName, same, input.boardAt ?? null, input.rosterNames ?? []), ...ruleItems(records, input.timeline ?? {}), ...moneyItems(moneyLedger), ...menuItems(input.menu, input.responseFacts, input.refusalHold), ...errandItems(input.awayPlans, input.board), ...contactItems(input.contacts, input.messages ?? [], { anchors: input.anchors ?? null, arrivals: input.arrivals ?? [], knockLive: input.knockLive, confirmFloor: input.confirmFloor ?? null }), ...matterItems(records)];
     const byId = new Map(items.map(item => [item.id, item]));
     // 同一件几处来源：口袋和约定对得上（规划者写明了跟着哪件，或题目、露面、用在和约定说的是一回事），两边互相记着对方的编号
     for (const p of items.filter(x => x.kind === '约定')) for (const row of arr(input.menu)) {
@@ -369,7 +367,7 @@ export function pendingFor(store, records, chatKey, { anchor = null, present = [
     const responseFacts = management ? readResponseFacts(store, records, chatKey, {
         through, menuIds: menu.map(m => m.id), includeStaged: true,
     }) : null;
-    const value = foldPending({ records: visible, menu, responseFacts, refusalHold: refusals.hold, awayPlans, contacts, anchors, arrivals, knockLive: store.knockLiveFor?.(chatKey), confirmFloor: confirmFloorOf(store, chatKey), board, boardAt, timeline: timeline ?? {}, messages, userName, rosterNames, cast, relation, named: namedParties(cast, userName), history: store.historyOf?.(chatKey), same, homes: lifeSheet(visible).homes });
+    const value = foldPending({ records: visible, menu, responseFacts, refusalHold: refusals.hold, awayPlans, contacts, anchors, arrivals, knockLive: store.knockLiveFor?.(chatKey), confirmFloor: confirmFloorOf(store, chatKey), board, boardAt, timeline: timeline ?? {}, messages, userName, rosterNames, cast, relation, receiptRoster: () => store.receiptRosterOf?.(chatKey), named: namedParties(cast, userName), history: store.historyOf?.(chatKey), same, homes: lifeSheet(visible).homes });
     if (management) return value;
     pendingCache.set(key, value);
     while (pendingCache.size > 32) pendingCache.delete(pendingCache.keys().next().value);
@@ -456,6 +454,8 @@ export function playerView(store, records, chatKey) {
             if (r.idea_ref != null && !known(byId.get(r.idea_ref))) continue;
             const status = { 做了: '办了', 改了: '改了', 不做了: '黄了', 没办成: '黄了', 过去了: '过去了' }[r.outcome] ?? r.type;
             const target = byId.get(r.idea_ref);
+            if (target?.promise && r.outcome === '做了'
+                && !promiseClosureFits(target, r, { messages, dayOf: timeline.dayOf }, visible)) continue;
             offer(r, view(r, r.type, status, r.pos), target?.matter && !target.matter.kind ? 0 : 2);
         } else if ((r.type === '改变' || (r.type === '做' && r.life)) && actual(r)) {
             const subject = [r.about, r.holder_name].find(name => name && r.raw_text?.includes(name));

@@ -19,6 +19,8 @@ import { declaresRefusal, prepareRefusalEvidence, refusalBinder, refusalClaimIde
 import { messageIn, sameSource } from '../extension/source-valid.mjs';
 
 import { registerPromptDefaults, promptText } from './prompt-slots.mjs';
+import { decodeOutput, parseOutput } from './extract-output.mjs';
+export { repairQuotes, parseOutput } from './extract-output.mjs';
 export const TYPES = ['说', '心里', '做', '想法', '改变', '时间', '了结', '钱', '关系', '协议', '归属', '立场', '余波'];
 const ARRANGEMENT_INSTRUCTION = '某条「说」另记一个已经谈妥的新约时，同时核对玩家本人是否确实同意这一项。若本次给出了旧约和玩家答复，在该条新约上写「改约确认」：{"原约":当次给出的旧约数字编号,"答复楼":玩家消息号,"判定":"明确同意/未同意/待核","原句":"包含语气和同句上下文的玩家完整原句","条件":"该原句中本次改变的连续原文"}。按完整答复判断；拿不准填待核。前文引文仅供这一格核实，不能给前文另记普通记录。';
 const DELIVERY_INSTRUCTION = '某条「做」记到交付且能指出本楼发生的动作时，在该条加「交付依据」：{"判定":"本人交付/他人交付/待核","施事":"原文中完整动作者","动作":"本楼连续原动作分句","对象":"原文中的完整物件","去向":"原文中的实际去向"}。动作分句保留身份、动作、对象及去向。按实际动作判断，拿不准填待核。';
@@ -208,38 +210,6 @@ export function buildUserPrompt({ window, context, openIdeas, openItems = null, 
     const bag = pocket.length ? `【口袋里的事】（待核对象：幕后计划，不是已经发生的事；只供对照哪件被拿了出来、哪件办到了收尾、哪件已经不成立了）\n${pocket.map(m => `袋${m.id}${stateOf(m)} ${m.who}「${m.title}」：${String(m.surface ?? '').slice(0, 120)}${m.showCondition ? `；露面条件：${m.showCondition}` : ''}${String(m.closeText ?? '').trim() ? `；收尾：${String(m.closeText).trim().slice(0, 120)}` : ''}`).join('\n')}\n\n` : '';
     const pacts = deals.length ? `【进行中的约定】（名目照这里写；有进展才再记）\n${deals.map(d => `${d.parties.join(' 和 ')}「${d.title}」：${d.stage}`).join('\n')}\n\n` : '';
     return `${only}${bag}${pacts}${given}${head}\n${ideas}\n\n【前文】（只供理解）\n${before}\n\n【要记的消息】\n${target}`;
-}
-
-// 模型常在字符串里用英文双引号引人说的话，JSON 因此断掉。
-// 修法：一个 " 若前面（跳过空白）不是 { [ , : 、后面（跳过空白）也不是 : , } ]，就当作正文里的引号转义掉。
-export function repairQuotes(json) {
-    let out = '', inString = false;
-    for (let i = 0; i < json.length; i++) {
-        const c = json[i];
-        if (c === '\\' && inString) { out += c + (json[i + 1] ?? ''); i++; continue; }
-        if (c !== '"') { out += c; continue; }
-        if (!inString) { inString = true; out += c; continue; }
-        let j = i + 1;
-        while (j < json.length && /\s/.test(json[j])) j++;
-        if (j >= json.length || ':,}]'.includes(json[j])) { inString = false; out += c; }
-        else out += '\\"';
-    }
-    return out;
-}
-
-function decodeOutput(text) {
-    const s = String(text).replace(/^\s*```(?:json)?/i, '').replace(/```\s*$/, '');
-    const start = s.indexOf('['), end = s.lastIndexOf(']');
-    if (start < 0 || end < start) throw new Error('no_json_array');
-    let body = s.slice(start, end + 1);
-    let items, repaired = false;
-    try { items = JSON.parse(body); } catch { body = repairQuotes(body); items = JSON.parse(body); repaired = true; }
-    if (!Array.isArray(items)) throw new Error('not_array');
-    return { items, repaired, body };
-}
-
-export function parseOutput(text) {
-    return decodeOutput(text).items;
 }
 
 export function rawAfterExtractFailure(raw) {

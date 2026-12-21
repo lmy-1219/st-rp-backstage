@@ -5,6 +5,7 @@ import { MENU_EVIDENCE_PROTOCOL, actualMenuRecord, menuEvidenceVersion, menuReco
 import { activeRoster, isCard } from '../extension/sync.mjs';
 import { messageIn } from '../extension/source-valid.mjs';
 import { knowsByName, knownIn } from './records.mjs';
+import { stageReceiptProjection } from './stage-receipt.mjs';
 // 心里压着的事（用户 10/16，小说转卡那边做开局单时的发现："不止是误会，主要是认知错位和角色性格以及剧情条件的关系，这是剧情节奏和拉扯的来源……
 // 同样的还影响'报喜不报忧'这种事——角色心里有事/遇到了事，什么情况会说，不说的时候是什么表现，说的时候会挑在什么场景/时间"）。
 // 他知道一件事、心里压着一件事（误会、秘密、坏消息、心意、打算），不等于他会说。每件旁边带一个处置：说不说、不说时往哪漏、什么条件才说、挑什么场合。
@@ -137,7 +138,7 @@ export function effectivePlanNode(store, chatKey, plan, ctx = {}) {
     }
     const value = effectiveNode(identifyNode(node, plan.id), [...inherited, ...(Array.isArray(revisions) ? revisions : [])], context);
     value.已说出的心事 = [...new Map([...history, ...(value.已说出的心事 ?? [])].map(r => [r.编号, r])).values()];
-    return value;
+    return Object.hasOwn(node, '随约收件') ? stageReceiptProjection(value, store, chatKey, context.messages.at(-1)?.pos ?? -1) : value;
 }
 export const nodeProjection = node => JSON.stringify(node, (key, value) => ['核验条目', '核验依据'].includes(key) ? undefined : value);
 export function nodeBasis(node, store, chatKey, planId) {

@@ -5,11 +5,11 @@
 import { visibleTo, filterVisible, knockHtml, autoDoorHtml, guideHtml, guideStaleOn, guideClosed, freshDoorNotices, soloDoorToast, createArrivalBatcher, sealArrival, sealedHolds, unsealArrival, sortArrivals, arrivalToastLines, unmutedMembers, autoTurnEnabled, playerTyping, automodeHintDue, applyLeaveEvent, classify, openSegment, closeSegment, residentFromStart, ensureCameraPresence, repairResidentSegment, restoreSegment, runLeaveAttempt, leaveRetryView } from './sync.mjs';   // 自动进离场与调度（1c）：谁看得见、候着那一行
 import { removedMembers, speakerOf, fingerprintMessage, buildSequence, batches, keepRecentRounds, olderReplies, filterLore, planPlacement, SLOT_MACROS, CAMERA_FLAG, cameraPromptPlan, cameraBookPlan, cardNamedInGroup, isCamera, setCamera, loreHash, narratorSaysI, namedIn, doorMark, captureDoorHandoff, doorHandoffs, doorHtml, cameraJoinPoint, addedMembers, arriveOpts, personaPayload, createPersonaWatch } from './sync.mjs';
 import { observeManualLeaveCommand, visibilityTag, inUse, activeRoster, CALL_AUDIENCES, presetSlots, statusPrompt, captureStatusBoard } from './sync.mjs';
-import { cutByPresence, storyTimeAt, windowAnchors, registerBoardOverlay, registerPreparationOverlay, ledgerFrozen, cutFuture, claimBranch, unclaimedBranch, presentAt, openingSpeakers } from './presence.mjs';
+import { cutByPresence, storyTimeAt, windowAnchors, registerBoardOverlay, registerPreparationOverlay, ledgerFrozen, cutFuture, claimBranch, unclaimedBranch, presenceAt, presentAt, openingSpeakers } from './presence.mjs';
 import { importLegacyPresence } from './presence-import.mjs';
 import { confirmedSync, presentAvatars, historyAnchors as pickHistoryAnchors, writeManual, verifyManual, muteAlignment, groupMuteAlignment, confirmedFloor, confirmFloorCheck, previewRows, confirmPanelModel, confirmLineHtml, writeConfirm, captureConfirm, verifyConfirm, revertConfirm } from './presence-confirm.mjs';
 import { captureSegmentOpen, dropEnterEvent, manualLeaveCardMatches, segmentOpenArrivalFailure, segmentOpenFailure, writeEnterEvent, writeLeaveEvent, writePreparationOpen, writeSegmentOpen, writeVerdictLeave } from './presence-write.mjs';
-import { frozenBoardAvatars, readBoardMarks, boardDecision, boardOverlayInput, boardRecordMatches, sequenceRevision } from './sync.mjs';
+import { frozenBoardAvatars, readBoardMarks, boardDecision, boardOverlayInput, boardRecordMatches, boardRemoteWay, sequenceRevision } from './sync.mjs';
 import { failureView, setStage, stageHtml, cardChoiceHtml, choiceMessageBody } from './lifecycle.mjs';
 import { captureRequestChoiceReply, requestChoiceRowMatches } from './sync.mjs';
 import { createRequestChoicePanel, mountRequestChoicePanel } from './request-choice-panel.mjs';
@@ -3590,6 +3590,23 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     if ((type === 'swipe' || type === 'continue') && last && !last.is_user && speakerOf(last, fallbackAvatar(c)) === speaker) rows = rows.slice(0, -1);
     const source = row => rows[origins.get(row)];
     const visibleEnd = decision ? Math.max(-1, ..._chat.map(row => source(row)?.mes === row.mes ? origins.get(row) : -1)) : rows.length - 1;
+    const at = rows.length - 1;
+    let remoteWithoutHistory = false;
+    if (!other && visibleEnd < 0 && decision?.isPresent(at)) {
+        const confirmed = typeof confirmedView === 'function' ? confirmedView(c) : null;
+        if (confirmed && at >= confirmed.floor) {
+            const change = confirmed.view.byAvatar?.[avatar]?.changes.findLast(entry => entry.at + Number(entry.boundary === 'after') <= at);
+            remoteWithoutHistory = change?.state === 'remote';
+        } else {
+            remoteWithoutHistory = decision.ranges.some(r => r.channel && r.from <= at && at < r.to);
+        }
+    }
+    // 远程角色没有完整原文时，仍以 start 请求本人的场记。场记读口不取没有可见锚点的近期正文。
+    const slotDecision = remoteWithoutHistory ? null : decision;
+    if (remoteWithoutHistory) {
+        // 移除裁剪生成的当面进场说明，仍保留角色获准阅读的原文节选。
+        for (let i = _chat.length - 1; i >= 0; i--) if (!origins.has(_chat[i])) _chat.splice(i, 1);
+    }
     const before = rows[visibleEnd];
     const anchor = before ? `${visibleEnd + 1}:${fingerprintMessage(before, speakerOf(before, fallbackAvatar(c)))}` : 'start';
     const tip = rows.at(-1);
@@ -3622,8 +3639,8 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     // 这一次能发多长（ST 给的：上下文减回复长度）、上一次实际发了多长（N-288）：后台照这个放宽或收窄"想起的"
     const room = { tokens: Number(_contextSize) || null, ...(state.lastPrompt ?? {}) };
     // 要不到就隔一秒半再要一次（试玩 10/11：左滑正撞上导入规划，后台那一下没答上，这一条什么料都没拿到，只能照聊天记录往下写）
-    const ask = () => api('slot', { chatKey, speaker, speakerName: camera ? '旁白' : character.name, anchor, ...(callAnchor && { callAnchor }), recent, recentUser, present, room, gapOnly: Boolean(decision && (other || visibleEnd < 0)), soft: softFlag(), frontModel: stPrompts?.getChatCompletionModel?.() ?? null }, 60000);
-    try { slot = await ask(); }
+    const ask = decision => api('slot', { chatKey, speaker, speakerName: camera ? '旁白' : character.name, anchor, ...(callAnchor && { callAnchor }), recent, recentUser, present, room, gapOnly: Boolean(decision && (other || visibleEnd < 0)), soft: softFlag(), frontModel: stPrompts?.getChatCompletionModel?.() ?? null }, 60000);
+    try { slot = await ask(slotDecision); }
     catch (error) {
         if (stop()) return skipSlot('场面已变');
         if (error?.name === 'TimeoutError') return skipSlot('请求超时');
@@ -3631,7 +3648,7 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
         await new Promise(resolve => setTimeout(resolve, 1500));
         if (stop()) return skipSlot('场面已变');
         if (!stillHere()) return skipPermission();
-        try { slot = await ask(); } catch (retryError) {
+        try { slot = await ask(slotDecision); } catch (retryError) {
             if (stop()) return skipSlot('场面已变');
             if (retryError?.name === 'TimeoutError') return skipSlot('请求超时');
             if (retryError?.code === 'window-mismatch') return skipSlot('窗口变了');
@@ -3641,8 +3658,10 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     if (stop()) return skipSlot('场面已变');
     if (!usable) return skipPermission();
     if (!slot) return skipSlot('场记为空');
-    if (decision && visibleEnd < 0 && !slot.callGap) return skipSlot('无可见锚点');
-    if (decision && (other || visibleEnd < 0)) slot = { rule: slot.rule, text: slot.callGap };
+    if (!remoteWithoutHistory) {
+        if (decision && visibleEnd < 0 && !slot.callGap) return skipSlot('无可见锚点');
+        if (decision && (other || visibleEnd < 0)) slot = { rule: slot.rule, text: slot.callGap };
+    }
     // 当前预设里有条目的几块交给宏（位置由预设定）；没有的按面板设的位置放：0＝跟在主提示词后面，1＝插进聊天里、倒数第几条之前。
     // 调度排的第二个人起（noRepeat）：这一格末尾带一句，前一条已经答了的不重复、只接自己的那一截
     if (auto.noRepeat && auto.noRepeat === character.avatar && !camera) {
@@ -3907,7 +3926,10 @@ export function boardLabelText(board, marked = false) {
 export function boardPeopleAfterEdit(previous = {}, selected = {}, clear = false) {
     const people = clear ? {} : { ...previous };
     for (const [name, value] of Object.entries(selected)) {
-        if (['在场', '远程', '不在'].includes(value) && (people[name]?.status ?? people[name]) !== value) people[name] = value;
+        if (['远程＋电话', '远程＋消息'].includes(value)) {
+            const way = value.slice('远程＋'.length);
+            if (people[name]?.status !== '远程' || people[name].way !== way) people[name] = { status: '远程', way };
+        } else if (['在场', '远程', '不在'].includes(value) && (people[name]?.status ?? people[name]) !== value) people[name] = value;
         else if (value === '' && (clear || (typeof previous[name] === 'object' ? previous[name]?.status : previous[name]) !== '外头')) delete people[name];
     }
     return people;
@@ -5037,10 +5059,10 @@ function presentNames(c) {
     if (confirmed) return [c.name1, ...confirmed.roster.filter(p => confirmed.present.has(p.avatar)).map(p => p.name)].filter(Boolean);
     return [c.name1, ...members(c).filter(m => !knownAwayAt(c, m.avatar)).filter(m => !m.disabled).map(m => m.name)].filter(Boolean);
 }
-// 第 at 楼他算不算不在：面板纠正的放行（boardDecision.blocks）之外，在不在只问主件。requirePresence 留着旧签名，主件本来就从严
+// 发言资格按在场区间和面板纠正判断，接受当面与远程参与。requirePresence 保留旧签名。
 function knownAwayAt(c, avatar, at = c.chat.length, requirePresence = false) {
     const decision = typeof currentBoardDecision === 'function' ? currentBoardDecision(c, avatar) : null;
-    if (decision) return decision.blocks(at);
+    if (decision) return !decision.isPresent(at);
     const anchors = typeof windowAnchors === 'function' ? windowAnchors(c) : c.chatMetadata?.contextIsolation?.anchors;
     return !presentAt(anchors, avatar, at, presenceOptions(c) ?? {});
 }
@@ -5944,7 +5966,15 @@ on('MESSAGE_RECEIVED', () => {
     if (!last || last.is_user || !state.chatKey) return;
     const who = speakerOf(last, fallbackAvatar(c));
     // 叩门那条（autoKnock 叫他写的）：发消息、打电话来的带上记号，同屋别的有卡的人看不见；上门的不带
-    const knock = auto.pending.get(who) ?? auto.remote?.get(who) ?? null;   // 叩门那条、远程的人之后写的每一条
+    const at = c.chat.length - 1;
+    let manualRemote = null;
+    if (c.chat.some(m => Object.values(m.extra?.rp_board?.people ?? {}).some(boardRemoteWay))) {
+        const decision = currentBoardDecision(c, who);
+        const range = decision?.ranges.find(r => r.way && r.from <= at && at < r.to);
+        const segment = range && presenceAt(anchorMap(c), who, at, presenceOptions(c) ?? {}).segment;
+        if (segment && segment.from <= range.from) manualRemote = { who: last.name, way: range.way };
+    }
+    const knock = auto.pending.get(who) ?? manualRemote ?? auto.remote?.get(who) ?? null;
     if (knock && localTarget(c)) {
         auto.pending.delete(who);
         if (['消息', '电话'].includes(knock.way) && !last.extra?.rp_vis) { last.extra = { ...(last.extra ?? {}), rp_vis: { from: knock.who, fromAvatar: who, way: knock.way } }; c.saveChat().catch(() => {}); }
@@ -7146,7 +7176,7 @@ function drawBoards() {
 }
 // 纠正这一条上的场面（第 1 步丙，用户 10/6："错了你看得见、点一下就对"）：镜头在哪、谁在不在。存在这条消息的 extra.rp_board 里
 // （{ place, people: { 名字: 在场|远程|外头|不在 } }），跟着聊天文件走，同步时交给后台，排在所有来源前面；之后的移动、进场离场再接管。
-const BOARD_STATES = [['在场', '在场'], ['远程', '远程'], ['不在', '不在']];
+const BOARD_STATES = ['在场', '远程＋电话', '远程＋消息', '不在'];
 function boardRosterNames(cast, characters = []) {
     return [...new Set(activeRoster(cast).filter(e => e?.name && e.name !== '旁白' && e.avatar !== 'narrator' && !characters.some(ch => ch.avatar === e.avatar && isCamera(ch))).map(e => e.name))];
 }
@@ -7166,13 +7196,17 @@ async function pickBoard(id) {
     if (ambiguous.length) globalThis.toastr?.warning(`旧场面纠正有同名身份待确认：${ambiguous.join('、')}。请按卡文件选择。`);
     const now = avatar => l?.people?.find(p => p.avatar === avatar)?.status ?? null;
     const legacyValue = name => ambiguous.includes(name) || current.people?.[name]?.rpeDecision ? null : current.people?.[name];
-    const statusValue = ({ avatar, name }) => { const value = current.people?.[avatar] ?? legacyValue(name); return value?.status ?? value; };
+    const statusValue = ({ avatar, name }) => {
+        const value = current.people?.[avatar] ?? legacyValue(name);
+        const way = boardRemoteWay(value);
+        return way ? `远程＋${way}` : value?.status ?? value;
+    };
     const nowWord = s => ({ present: '在场', remote: '远程', away: '不在眼前', absent: '不在', never: '没来过' })[s] ?? '？';
     const row = card => { const name=card.name, avatar=card.avatar, value=statusValue(card); return `<div style="padding:.35em 0;border-bottom:1px solid currentColor">` +
         `<div>${escapeHtml(name)} <small>${escapeHtml(avatar)}（系统认的：${nowWord(now(avatar))}）</small></div>` +
         `<div style="display:flex;flex-wrap:wrap;column-gap:.7em;row-gap:.2em;margin-top:.2em">` +
         `<label style="white-space:nowrap"><input type="radio" name="rpe-bp-${escapeHtml(avatar)}" value=""${value == null || value === '外头' ? ' checked' : ''}> 不改</label>` +
-        BOARD_STATES.map(([v, t]) => `<label style="white-space:nowrap"${v === '远程' ? ' title="发消息、打电话来"' : ''}><input type="radio" name="rpe-bp-${escapeHtml(avatar)}" value="${v}"${value === v ? ' checked' : ''}> ${t}</label>`).join('') + '</div></div>'; };
+        (value === '远程' ? [...BOARD_STATES, '远程'] : BOARD_STATES).map(v => `<label style="white-space:nowrap"><input type="radio" name="rpe-bp-${escapeHtml(avatar)}" value="${v}"${value === v ? ' checked' : ''}> ${v === '远程' ? '远程（未指定方式）' : v}</label>`).join('') + '</div></div>'; };
     const html = `<h3>场面纠正</h3><p>系统现在认的：镜头在 ${escapeHtml(l?.place ?? '？')}${l?.home ? `（${escapeHtml(l.home)}的家）` : ''}</p>
         <div style="text-align:left">
           <b>镜头在哪</b>（留空＝不纠正）<br><input class="text_pole" data-role="rpe-board-place" value="${escapeHtml(current.place ?? '')}" placeholder="比如：楼下便利店、他的公寓">
@@ -7206,7 +7240,11 @@ async function pickBoard(id) {
                 delete previous[name];
             }
             const people = boardPeopleAfterEdit(previous, selected, clear);
-            for (const card of cards) if (typeof people[card.avatar] === 'string') people[card.avatar] = { name: card.name, status: people[card.avatar] };
+            for (const { avatar, name } of cards) {
+                const value = people[avatar];
+                if (typeof value === 'string') people[avatar] = { name, status: value };
+                else if (value && !value.name) people[avatar] = { ...value, name };
+            }
             for (const card of cards) {
                 const { avatar } = card, value = people[avatar];
                 if (fp && value && (touched.has(avatar) || selected[avatar] && selected[avatar] !== statusValue(card)))

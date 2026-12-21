@@ -1,6 +1,6 @@
 // 生成时只保留说话人亲历的在场区间；只修改 ST 给拦截器的临时聊天数组。
 import { rewindLeaveSegment, undoBoardSegmentEdit, boardEditFor, boardRecordMatches } from './sync.mjs';
-import { overlayManualLeaves } from './presence-events.mjs';
+import { manualLeavesIn, overlayManualLeaves } from './presence-events.mjs';
 const DEFAULT_KEEP_BEFORE = 1;
 const DEFAULT_BRIEF = '[以上对话你不在场，没有听见。你从这一刻起才到场。你只知道你自己本来就知道的事，以及你现在亲眼看见、亲耳听见的。其余的一切你只能猜，而且可能猜错。]';
 const note = mes => ({ name: '场景', is_user: false, is_system: false, mes, extra: {}, send_date: '' });
@@ -321,10 +321,12 @@ function preparationReader(c) {
     // opKey 以「prep:」开头、尾巴是「|起点差」的是自动准备（手动进场的 opKey 是随机编号，不会撞上）
     return { owns: id => /^prep:.*\|-?\d+$/.test(id), offset: id => Number(id.slice(id.lastIndexOf('|') + 1)), answer: id => answers?.get?.(id) };
 }
-function overlayBoard(anchors, chat, marks) {
+function overlayBoard(anchors, chat, marks, prep) {
     if (!Array.isArray(marks) || !marks.length) return anchors;
     const dates = (chat ?? []).map(m => (m?.send_date == null ? null : String(m.send_date)));
     const list = marks.filter(m => m && Number.isInteger(m.at)).map(m => ({ ...m, pos: m.at })).sort((a, b) => a.pos - b.pos), out = { ...(anchors ?? {}) };
+    // 人工电话可能只存在于投影里，第一次叠离场时没有区间可封。把已核验的离场保留为这类纠正的区间终点。
+    const leaves = list.some(mark => mark.way === '电话') ? manualLeavesIn(chat, prep).filter(e => e.action === 'leave') : [];
     for (const mark of list) {
         const rec = out[mark.avatar];
         if (rec != null && (!record(rec) || !Array.isArray(rec.segments))) continue;
@@ -334,8 +336,11 @@ function overlayBoard(anchors, chat, marks) {
         const at = i => { const d = dates.indexOf(String(i ?? '')); return d >= 0 ? d + 1 : null; };
         const from = s => (s.fromDate ? at(s.fromDate) ?? s.from : s.from);
         const taken = ['在场', '远程'].includes(mark.status) && initial.some(s => record(s) && from(s) === mark.pos);
+        const leave = mark.way === '电话' && leaves.find(e => e.avatar === mark.avatar && e.at > mark.pos);
+        const boundary = leave && { avatar: mark.avatar, pos: leave.at + 1 };
+        const limits = boundary ? [...list, boundary].sort((a, b) => a.pos - b.pos) : list;
         const segments = taken ? initial.map(s => record(s) && from(s) < mark.pos && (s.to == null || s.to > mark.pos) ? { ...s, to: mark.pos, toDate: dates[mark.pos - 1] ?? '' } : s)
-            : boardEditFor(initial, mark, list, dates, mark.evidence).after;
+            : boardEditFor(initial, mark, limits, dates, mark.evidence).after;
         out[mark.avatar] = { ...(rec ?? { name: mark.name }), segments };
     }
     return out;
@@ -376,7 +381,7 @@ export function windowAnchors(c) {
         const frozen = ledgerFrozen(c);
         marks = marks.filter(m => !(frozen.has(m.avatar) && !m.decision));
     }
-    return overlayBoard(overlayManualLeaves(raw, c?.chat, prep), c?.chat, marks);
+    return overlayBoard(overlayManualLeaves(raw, c?.chat, prep), c?.chat, marks, prep);
 }
 
 // 截到 k 条：丢掉未来起点、打开未来终点。末条保留楼上有日期证据的进场仍属于共有经历。

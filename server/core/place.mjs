@@ -1,4 +1,4 @@
-// 只从已确认的地点标签取室内落点。完整场所限定仍须对得上。
+// 从已确认的地点标签核对完整场所限定。
 export const PLACE_DESK_ALIASES = { 前台: '柜台', 柜台: '前台' };
 
 const LINK = '\\s*(?:的\\s*)?';
@@ -31,11 +31,20 @@ function ownerOf(label, finder) {
     return prefixes.length === 1 ? { owner: prefixes[0], venue: label.slice(prefixes[0].length).replace(/^的/, '').trim() } : null;
 }
 
-function indoorSite(place, finder) {
-    const label = String(place ?? '').trim().replace(/^在/, '');
+const placeLabel = place => String(place ?? '').trim().replace(/^在/, '');
+
+export function blocksIndoorArrival(eventPlace, scenePlace) {
+    const scene = String(scenePlace ?? '').trim();
+    if (!scene.endsWith('门口') && !scene.endsWith('停车场') && !scene.endsWith('外面')) return false;
+    const event = placeLabel(eventPlace);
+    return LABEL.test(event) && INDOOR.test(event);
+}
+
+function siteFromLabel(place, finder, wholeLabel = false) {
+    const label = placeLabel(place);
     if (!LABEL.test(label)) return null;
-    const indoor = INDOOR.exec(label);
-    const parent = (indoor ?? RELATIVE_CORNER.exec(label))?.[1]?.trim();
+    const indoor = wholeLabel ? null : INDOOR.exec(label);
+    const parent = wholeLabel ? label : (indoor ?? RELATIVE_CORNER.exec(label))?.[1]?.trim();
     if (!parent || parent.endsWith('外')) return null;
 
     const district = DISTRICT.exec(parent);
@@ -48,11 +57,16 @@ function indoorSite(place, finder) {
     return { region, indoor: !!indoor, owner: person?.owner ?? '', venue: venue.replace(/[「」]/g, '').trim() };
 }
 
+function sameSite(event, scene) {
+    return !!scene && event.region === scene.region && event.owner === scene.owner && event.venue === scene.venue;
+}
+
 export function sameInteriorPlace(eventPlace, scenePlace, finder) {
-    const event = indoorSite(eventPlace, finder);
+    const event = siteFromLabel(eventPlace, finder);
     if (!event) return false;
-    const scene = indoorSite(scenePlace, finder);
-    // 角落只确定相对位置，至少一边还要有同一场所的明确室内落点。
-    return !!scene && (event.indoor || scene.indoor)
-        && event.region === scene.region && event.owner === scene.owner && event.venue === scene.venue;
+    const scene = siteFromLabel(scenePlace, finder);
+    // 保留原判定。角落只确定相对位置，至少一边须有明确室内落点。
+    if (sameSite(event, scene) && (event.indoor || scene.indoor)) return true;
+    // 场所全名的尾部可能恰好像室内部位。仅凭事件的室内落点核对场景整个标签。
+    return event.indoor && sameSite(event, siteFromLabel(scenePlace, finder, true));
 }

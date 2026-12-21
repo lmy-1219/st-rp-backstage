@@ -2,10 +2,12 @@ import { freshChain, memberReaderKind } from './store.mjs';
 import { sameText } from '../extension/source-valid.mjs';
 import { callAudienceOf, isPrivate, visibilityTag, visOf, visibleTo } from './visibility.mjs';
 import { activeRoster, isCard, isSelfLabel } from '../extension/sync.mjs';
-import { parseOutput } from './extract.mjs';
+import { parseOutput } from './extract-output.mjs';
 import { SITUATION_RECIPIENT, programMissedMenu, sourceRows, sourceProjection, presenceOpts, presentIn } from './landing.mjs';
 import { boardLoader } from './board.mjs';
 import { menuMatterNeedsResult } from './menu-evidence.mjs';
+import { ARRANGEMENT_RECEIPT, RECEIPT_CORRECTION } from './arrangement-receipt.mjs';
+import { PROMISE_ORIGINAL, promiseClosureFits } from './promises.mjs';
 import { setupKeyOfChat } from './setup-key.mjs';
 import { captureEventArrangement, captureEventGroupEvidence, eventGroupMember, readEventGroupEvidence } from './event-groups.mjs';
 import { correctionOperation, correctionView, eventCorrectionModel, eventCorrectionVersion as correctionVersion } from './event-corrections.mjs';
@@ -140,8 +142,10 @@ function canAuthorizeListener(channel, proof, name, legacyReaders) {
 }
 
 // 证据投影与普通记账共用现有身份/在场口径，不另认一套受众。
-const callContextsByDb = new WeakMap();
-export function setRecordCallContexts(db, read) { callContextsByDb.set(db, read); }
+const recordContextsByDb = new WeakMap();
+const receiptReadersByDb = new WeakMap();
+export const recordReceiptRows = (db, chatKey, through) => receiptReadersByDb.get(db)?.(chatKey, through);
+export function setRecordCallContexts(db, read, clock) { recordContextsByDb.set(db, { read, clock }); }
 
 // setupKeyOf：store.setupKeyOf 由调用方传进来（不自己查 setup_split）；没给时经 setup-key.mjs 那一处回退。
 export function recordAudienceFor(db, chatKey, setupKeyOf = null) {
@@ -161,7 +165,7 @@ export function recordAudienceFor(db, chatKey, setupKeyOf = null) {
     const named = new Map();
     for (const m of members) if (m?.name) named.set(m.name, [...(named.get(m.name) ?? []), m.avatar]);
     const presentThen = (name, pos) => !named.has(name) || anchors == null || named.get(name).some(avatar => presentIn(anchors, avatar, pos, opts));
-    const calls = callContextsByDb.get(db)?.(chatKey);
+    const calls = recordContextsByDb.get(db)?.read(chatKey);
     const privateAt = new Map(messages.filter(row => row.vis || calls?.has(row.pos))
         .map(row => [row.pos, { ...row, extra: { rp_vis: row.vis }, callContext: calls?.get(row.pos) }])
         .filter(([, message]) => isPrivate(message)));
@@ -582,8 +586,18 @@ export function openRecords(db) {
         return structuredClone(eventSnapshot(chatKey, through).claims);
     }
     function eventArrangements(chatKey, { through = null } = {}) {
-        return structuredClone(eventSnapshot(chatKey, through).arrangements);
+        return structuredClone(eventSnapshot(chatKey, through).arrangements.map(chain => ({
+            ...chain, changes: chain.changes.map(({ receipt, ...change }) => change),
+        })));
     }
+    const receiptChains = (chatKey, through) => memo('receipt_chains', JSON.stringify([chatKey, through]), () => {
+        const hasReceipts = q(`select 1 from records r join chats c on c.story_id = r.story_id
+            where c.key = ? and r.status = 'ok' and json_valid(r.event_group_basis)
+                and json_type(r.event_group_basis, '$.arrangement.receipt') = 'object' limit 1`).get(chatKey);
+        return hasReceipts ? eventSnapshot(chatKey, through).arrangements.filter(chain => chain.changes.at(-1)?.receipt) : [];
+    });
+    receiptReadersByDb.set(db, (chatKey, through) => receiptChains(chatKey, through).length
+        ? visible(chatKey, { through, all: true }) : null);
     function eventArrangementWithdrawals(chatKey, { through = null } = {}) {
         return structuredClone(eventSnapshot(chatKey, through).arrangementWithdrawals);
     }
@@ -737,7 +751,12 @@ export function openRecords(db) {
         if (status !== 'ok') return out;
         const effective = !original && !rawBasis && !excludeRefusalProjection && correctionOperations(chatKey).length
             ? correctionsOf(chatKey, through).affected : null;
-        if (effective?.size) for (const row of out) Object.assign(row, effective.get(row.id));
+        if (effective?.size) for (const row of out) {
+            const patch = effective.get(row.id);
+            if (patch?.promise) Object.defineProperty(row, PROMISE_ORIGINAL, { value: { text: row.text, promise: row.promise } });
+            if (patch?.text != null) Object.defineProperty(row, RECEIPT_CORRECTION, { value: true });
+            Object.assign(row, patch);
+        }
         const { closed, answered, refused, superseded, outgoing } = linksOf(chatKey, rawBasis, through, excludeRefusalProjection);
         const byId = new Map(out.map(r => [r.id, r]));
         const targetOf = id => {
@@ -779,6 +798,16 @@ export function openRecords(db) {
             const row = byId.get(proof.id) ?? targetOf(proof.id);
             if (row) proof.sources.push({ parts: recordParts(row) });
         }
+        if (!original && !rawBasis && !excludeRefusalProjection) {
+            for (const chain of receiptChains(chatKey, through)) {
+                const last = chain.changes.at(-1);
+                const ids = [chain.originalId, ...chain.changes.map(change => change.currentId)];
+                if (!ids.every(id => byId.has(id) && !effective?.has(id))) continue;
+                Object.defineProperty(byId.get(last.currentId), ARRANGEMENT_RECEIPT, {
+                    value: { ...last.receipt, ids, originalPos: byId.get(chain.originalId).pos, changes: chain.changes },
+                });
+            }
+        }
         return all ? out : out.filter(r => !r.superseded_by);
     }
 
@@ -798,7 +827,7 @@ export function openRecords(db) {
     function linksOf(chatKey, rawBasis, through, excludeRefusalProjection) { return memo('links', `${chatKey}|${rawBasis ? 1 : 0}|${through ?? ''}|${excludeRefusalProjection}`, () => readLinks(chatKey, rawBasis, through, excludeRefusalProjection)); }
     function readLinks(chatKey, rawBasis, through, excludeRefusalProjection) {
         const closed = new Map(), answered = new Map(), refused = new Map(), superseded = new Map(), outgoing = new Map();
-        const { rows: candidates, refusalLinked } = sourceRows(db, chatKey, { through: through ?? Infinity, rawBasis, excludeRefusalProjection });
+        const { rows: candidates, refusalLinked, projection } = sourceRows(db, chatKey, { through: through ?? Infinity, rawBasis, excludeRefusalProjection });
         const check = !rawBasis && sourceReader ? memo('sourceReader', `${chatKey}|${through ?? Infinity}|${excludeRefusalProjection}`, () => sourceReader(chatKey, { through: through ?? Infinity, excludeRefusalProjection })) : null;
         const rows = candidates.filter(r => rawBasis || (liveSource(r.known ? JSON.parse(r.known) : [], chatKey, check)
             && (!r.source_basis || !check || check(r.source_basis))));
@@ -815,8 +844,28 @@ export function openRecords(db) {
             if ((x.kind === '改掉' || x.kind === '否定') && !superseded.has(x.to_id)) superseded.set(x.to_id, { id: x.id, pos: x.pos, kind: x.kind });
             if (x.kind) outgoing.set(x.id, [...(outgoing.get(x.id) ?? []), { to: x.to_id, kind: x.kind }]);
         }
+        let proofRows, proofMessages, proofClock;
+        const quotedRow = row => {
+            const record = { ...row, keys: JSON.parse(row.keys ?? '[]'), quotes: JSON.parse(row.quotes ?? '[]'),
+                audience: JSON.parse(row.audience ?? '[]'), promise: JSON.parse(row.promise ?? 'null'),
+                superseded_by: superseded.get(row.id), record_links: outgoing.get(row.id) };
+            record.audience = memo('recordAudience', chatKey, () => recordAudienceFor(db, chatKey, setupKeyOf))(record);
+            return record;
+        };
+        const messageOf = r => q('select s.sent_at, s.hidden, m.text, m.speaker, m.name from chat_seq s join messages m on m.story_id = ? and m.fp = s.fp where s.chat_key = ? and s.pos = ? and s.fp = ?')
+            .get(r.story_id, chatKey, r.pos, r.fp);
+        const dayOf = pos => {
+            proofClock ??= recordContextsByDb.get(db)?.clock(chatKey, through ?? Infinity,
+                rows.filter(r => r.type === '时间' && !superseded.has(r.id))
+                    .map(r => ({ ...r, clock: JSON.parse(r.clock ?? 'null') })));
+            return proofClock?.dayOf(pos) ?? NaN;
+        };
         for (const x of live) {
             if (superseded.has(x.id)) continue;
+            const original = !rawBasis && x.type === '了结' && x.outcome === '做了' ? byId.get(x.idea_ref) : null;
+            if (original?.promise && !promiseClosureFits(quotedRow(original), quotedRow(x), {
+                messageOf, dayOf, messages: proofMessages ??= projection.index.messages.filter(m => m.pos <= (through ?? Infinity)),
+            }, proofRows ??= rows.map(quotedRow))) continue;
             if (x.kind === '回答' && !answered.has(x.to_id)) answered.set(x.to_id, { id: x.id, pos: x.pos, kind: x.kind });
             if ((x.kind === '回答' || x.kind === '证实') && x.target_kind !== 'action' && !closed.has(x.to_id)) closed.set(x.to_id, { id: x.id, pos: x.pos, kind: x.kind });
             if (x.kind === '推掉') {

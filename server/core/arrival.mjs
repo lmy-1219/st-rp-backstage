@@ -8,7 +8,7 @@ import { arrivalState, emptySegment } from './landing.mjs';
 import { assertKnockReader } from './store.mjs';
 import { scaleOf, DAY } from './timescale.mjs';
 import { resolveIdentity } from './cast.mjs';
-import { isCard, activeRoster, CALL_AUDIENCES } from '../extension/sync.mjs';
+import { isCard, activeRoster, boardRemoteWay, CALL_AUDIENCES } from '../extension/sync.mjs';
 import { presenceAt, presenceSegments } from '../extension/presence.mjs';
 import { messageIn, sameText } from '../extension/source-valid.mjs';
 
@@ -218,6 +218,14 @@ export function remoteWayAt(pos, opts = {}) {
     return new Map(readRemoteAt(opts)(pos).map(({ name, way }) => [name, way]));
 }
 
+function remoteBoardMark(message) {
+    if (!message.boardMark || message.hidden) return null;
+    try {
+        const value = typeof message.boardMark === 'string' ? JSON.parse(message.boardMark) : message.boardMark;
+        return value?.people ? { row: message.pos, pos: Number.isFinite(Number(value.pos)) ? Number(value.pos) : message.pos, people: value.people } : null;
+    } catch { return null; }
+}
+
 export function readRemoteAt({ arrivals = [], anchors = null, members = [], messages = null, userName = null, notes = [], knockLive = null, confirmFloor = null } = {}) {
     assertKnockReader(knockLive, remoteWayAt);
     const entries = (Array.isArray(arrivals) ? arrivals : Object.values(arrivals ?? {})).filter(e => e && Number.isFinite(Number(e.at)));
@@ -227,9 +235,7 @@ export function readRemoteAt({ arrivals = [], anchors = null, members = [], mess
         ? (arrivalState(e, list ?? [], entries, anchors, knockLive, 'prepare', floor) === 'live')
         : !list || !!messageIn(list, { pos: Number(e.at) - 1, fp: e.fp });
     const user = userName ?? (list ? [...list].reverse().find(m => m.is_user && m.name)?.name ?? null : null);
-    const marks = (list ?? []).filter(m => m.boardMark).map(m => {
-        try { const v = typeof m.boardMark === 'string' ? JSON.parse(m.boardMark) : m.boardMark; return v?.people ? { row: m.pos, pos: Number.isFinite(Number(v.pos)) ? Number(v.pos) : m.pos, people: v.people } : null; } catch { return null; }
-    }).filter(Boolean);
+    const marks = (list ?? []).map(remoteBoardMark).filter(Boolean);
     const dates = list?.some(m => m.sent_at != null) ? list.reduce((o, m) => { o[m.pos] = m.sent_at == null ? null : String(m.sent_at); return o; }, []) : null;
     const positions = new Set(list?.map(m => m.pos));
     const liveNotes = list ? notes.filter(n => positions.has(n?.pos)) : [];
@@ -243,15 +249,16 @@ export function readRemoteAt({ arrivals = [], anchors = null, members = [], mess
     return pos => members.flatMap(member => {
         if (!member?.name) return [];
         // T166 第 3 组：盖住 pos 的那段问主件（presenceAt 的 segment，口径 B）：空段、坏段不算，区间日期按当前楼号对上
-        const seg = presenceAt(anchors, member.avatar, pos, { dates }).segment;
+        const here = presenceAt(anchors, member.avatar, pos, { dates });
+        const seg = here.segment;
+        const mine = entries.filter(e => e.avatar && member.avatar ? e.avatar === member.avatar : e.who === member.name);
         let remote = false, since = null, way = '消息';
         if (seg) {
             since = Number(seg.from);
-            const mine = entries.filter(e => e.avatar && member.avatar ? e.avatar === member.avatar : e.who === member.name);
             const sealed = confirmFloor != null && since >= Number(confirmFloor);
             const openers = mine.filter(e => Number(e.at) === since && isRemote(e.how) && approved(e, sealed ? null : confirmFloor));
             // 新区间自己带了方式的（segment.way）以新区间为准，没带才看进场记录
-            const segWay = sealed && ['远程', '电话', '消息', '当面'].includes(seg.way) ? seg.way : null;
+            const segWay = seg.way === '电话' || sealed && ['远程', '消息', '当面'].includes(seg.way) ? seg.way : null;
             const opened = segWay ? segWay !== '当面' : openers.length > 0;
             way = segWay === '电话' ? '电话' : segWay === '消息' ? '消息' : openers.some(e => /电话|来电/.test(e.how ?? '')) ? '电话' : '消息';
             const faced = mine.some(e => Number(e.at) > since && Number(e.at) <= pos && !isRemote(e.how) && approved(e, confirmFloor));
@@ -265,9 +272,21 @@ export function readRemoteAt({ arrivals = [], anchors = null, members = [], mess
             return person && person.avatar === member.avatar ? people[member.name] : null;
         };
         const mark = marks.findLast(k => k.row <= pos && markValue(k) != null);
-        if (mark && (since == null || mark.pos >= since)) {
-            const value = markValue(mark), status = typeof value === 'object' ? value.status : value;
+        const value = mark && markValue(mark);
+        const status = value && typeof value === 'object' ? value.status : value;
+        // 沿在场区间向前核对连续性。重新进场或中间有离场空隙时，以新区间为准。
+        let from = here.since ?? 0;
+        if (['在场', '远程'].includes(status) && seg && mark.pos < from
+            && !mine.some(e => Number(e.at) > mark.pos && Number(e.at) <= from && approved(e, null))) {
+            while (from > mark.pos) {
+                const previous = presenceAt(anchors, member.avatar, from - 1, { dates }).segment;
+                if (!previous) break;
+                from = previous.from;
+            }
+        }
+        if (mark && mark.pos >= from) {
             if (['在场', '远程', '外头', '不在'].includes(status)) remote = status === '远程';
+            way = boardRemoteWay(value) ?? way;
         }
         return remote ? [{ name: member.name, avatar: member.avatar, way, since }] : [];
     });
@@ -334,17 +353,27 @@ export function callContexts(messages, { presence = {}, ...opts } = {}) {
     const dates = messages.some(m => m.sent_at != null)
         ? messages.reduce((out, m) => { out[m.pos] = m.sent_at == null ? null : String(m.sent_at); return out; }, []) : null;
     const phoneStarts = new Set(arrivals.filter(a => /电话|来电/.test(a?.how ?? '')).map(a => Number(a.at)));
+    const remoteAt = readRemoteAt({ ...opts, messages });
+    const manualStarts = new Map();
+    for (const message of messages) {
+        const mark = remoteBoardMark(message);
+        if (!mark || !Object.values(mark.people).some(value => boardRemoteWay(value) === '电话')) continue;
+        for (const { avatar, since, way } of remoteAt(mark.row)) {
+            if (way !== '电话' || since == null) continue;
+            if (!manualStarts.has(avatar)) manualStarts.set(avatar, new Set());
+            manualStarts.get(avatar).add(since);
+        }
+    }
     const ranges = opts.members.flatMap(({ avatar }) => {
         const { segments } = presenceSegments(opts.anchors?.[avatar], avatar, { dates });
-        return segments.filter(s => s.way === '电话' || phoneStarts.has(s.from));
+        return segments.filter(s => s.way === '电话' || phoneStarts.has(s.from) || manualStarts.get(avatar)?.has(s.from));
     });
     if (!ranges.length) return rows;
-    const remoteAt = readRemoteAt({ ...opts, messages });
     const cards = opts.members.filter(isCard);
     for (const m of messages) {
         if (!ranges.some(s => s.from <= m.pos && (s.to == null || m.pos < s.to))) { active.clear(); continue; }
         const remote = remoteAt(m.pos), remoteAvatars = new Set(remote.map(p => p.avatar));
-        const phones = remote.filter(p => p.way === '电话' && p.avatar);
+        const phones = remote.filter(p => p.way === '电话' && p.avatar && p.since != null);
         const next = new Map();
         let marks = null;
         if (m.boardMark) try { marks = (typeof m.boardMark === 'string' ? JSON.parse(m.boardMark) : m.boardMark)?.callAudience; } catch {}

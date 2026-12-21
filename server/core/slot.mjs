@@ -22,14 +22,14 @@ import { registerPromptDefaults, promptText, promptOptionsFor, DEFAULT_TIER, DEF
 // 组装失败或超时退回纯程序那一格，且不钉住（下次再试）。"接线测试"开着时换成一句测试话。
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { selectMaterial, renderPlain, finish, dayIndex, relativeDay, timeSkipIn, expiredTodo, placeRecall, faceRecall } from './recall.mjs';
+import { selectMaterial, renderPlain, finish, relativeDay, expiredTodo, placeRecall, faceRecall } from './recall.mjs';
 import { callAudienceOf, isPrivate, visibleTo, visOf } from './visibility.mjs';
 import { declarationGroupsOf, memberReaderKind, TRACE_ONLY } from './store.mjs';
 import { renderNarrative } from './assemble.mjs';
 import { matchPrices, priceLines, talksMoney, talksJobs, tiersNamed, tierPrice, standingLines, scopeOf, planPriceLines, matchHousing, housingLines } from './pricing.mjs';
 import { buildLedger, moneyLines, amountsIn, balanceLines, balances, namedParties } from './money.mjs';
 import { absentPeople, pickContact, contactLines } from './contacts.mjs';
-import { detectGap, absenceMarks, attemptsDuring, returnLines, returnCarry, phoneCarry, dueReturn } from './absence.mjs';
+import { detectGap, attemptsDuring, returnLines, returnCarry, phoneCarry, dueReturn } from './absence.mjs';
 import { awayLines, awayBrief, awayCarry } from './away.mjs';
 import { rollDice, motifLedger } from './dice.mjs';
 import { PULSE_HEADING, pulseWindow, selectTurn, projectPulse, pulseLines } from './pulse.mjs';
@@ -47,6 +47,7 @@ import { situationReader, situationNow, dueEchoes, moveLive, situationPrompt, de
 import { closeness, roleOf, BOND_DEFAULT, mentionedIn, resolveIdentity, sameIdentity, messageIsPerson } from './cast.mjs';
 import { slotLines, sameName, reserveOpen, toText as setupText, backstoryText, staleBackstory, heldBackstory, activeIntimate, checkIntimate } from './setup.mjs';
 import { heldLines, activeLeaks, withSecretLeaks, secretLeakLines, effectivePlanNode, nodeContext, nodeProjection, correctionRev } from './held.mjs';
+import { STAGE_RECEIPT } from './stage-receipt.mjs';
 import { openingLines, bodyRows, OPEN_SCENE } from './opening.mjs';
 // 规划简报里的主角团、还没下文的口子（章程 K1）
 import { crewTies } from './relations.mjs';
@@ -59,10 +60,14 @@ import { hasOnlyExclusiveResponse, OFFER_HOLD_SPAN } from './menu-evidence.mjs';
 import { picksOf } from './guide.mjs';
 import { SIGN_PICKS_MAX, NOW_MOTIF, placesIn, buildBrief, needsPlan, stepPocket, stackedHere, reachedFor, awaitingExtract, AWAIT_SPAN, pocketLines, respondLines, shownLines, knowLine, knownOnly, sinkLines, storyDigest, WORLD, OFFSCREEN_FIT, entryOf, nearPlace, atEventPlace, timePassed, offscreenLines, errandLines, entryProjection, ifSunkOf, expiredPocket, premiseGone, storyLayers, layerNote, briefBlocks, BRIEF_CHARS, BRIEF_SHARES, UNSQUEEZED, categoryCounts, draggingLines, overdueAhead, LOOKBACK_PLANS } from './planner.mjs';
 import { foldState, stateLines, herOwnOnly, stateCleared, stateRead } from './state.mjs';
-import { timeline, clockNow, dateIn, dayNumber, weekdayIndex, PARTS, withNoteMarks, timeTag, historyTime, sceneHeading, noteTime, timeRecordsWithStatus } from './timeline.mjs';
+import { clockNow, dateIn, dayNumber, weekdayIndex, PARTS, timeTag, historyTime } from './timeline.mjs';
+import { confirmedDayFor as sharedConfirmedDayFor, nameFinder, promiseDependency, scaleFor, timeMarksFor, timelineFor as sharedTimelineFor } from './plan-fulfillment.mjs';
+import { PLAN_FULFILLMENT, fulfillmentBlocked, fulfillmentWithdraws } from './plan-supply.mjs';
+export { nameFinder, scaleFor, timeMarksFor } from './plan-fulfillment.mjs';
+export { settledBy } from './promises.mjs';
 import { scaleOf, DAY } from './timescale.mjs';
 import { paceOf, paceNote } from './tempo.mjs';
-import { promiseOf, promiseProgress, promiseRefusalView, timingStageOf, promiseLines, relatedTo, retime, partyOf, LAPSED, settledTwins, settledByDoing, dueOf, HANDOFF, HANDED_OVER, EXPECTED_HANDOFF, termObjects } from './promises.mjs';
+import { promiseOf, promiseProgress, promiseRefusalView, timingStageOf, promiseLines, relatedTo, retime, partyOf, LAPSED, promiseOutcomes, dueOf, HANDOFF, HANDED_OVER, EXPECTED_HANDOFF, termObjects } from './promises.mjs';
 import { offstageFacts, reachDeliveries, informCandidates, asksAway, askIdentityOptions, readOffstageReply, replyLines } from './offstage.mjs';
 import { matchFacts, factLines, planFactLines } from './facts.mjs';
 import { driftItems, longGive, activeLong } from './drift.mjs';
@@ -92,6 +97,15 @@ import { datedEvent } from './eventlead.mjs';
 import { setupKeyFor, setupKeyOfChat, progressKeyFor, progressKeyOfChat } from './setup-key.mjs';
 import { activeRoster, inUse, isCard } from '../extension/sync.mjs';
 import { sameText, messageIn, sameSource } from '../extension/source-valid.mjs';
+
+export function timelineFor(store, records, chatKey, messages = store.currentMessages(chatKey), { seen = false } = {}) {
+    return sharedTimelineFor(store, records, chatKey, messages, { seen });
+}
+
+export function confirmedDayFor(store, records, chatKey, messages = store.currentMessages(chatKey)) {
+    return sharedConfirmedDayFor(store, records, chatKey, messages, timelineFor);
+}
+
 // 测试里按函数名拆 core 源码运行的宿主，依赖表是把 slot.mjs 的导出整个展开；这两个跟着导出，宿主才拿得到（T154g1）
 export { setupKeyFor, setupKeyOfChat };
 export { playModeOf, playStop };
@@ -2262,9 +2276,14 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
                 .map(m => arrangementCandidate(guard.candidate({ ...m, sink: m.sink || ifSunkOf(m) }), arrangementOf(m)))
                 .filter(m => m && (m.surface || m.sink));
             const seen = [];
-            const closedBy = settledBy(visible, { dayOf });
+            const results = promiseOutcomes(visible, { dayOf, messages: upto, receiptRoster: () => store.receiptRosterOf?.(chatKey) });
             const overdue = visible.filter(r => r.promise).map(r => promiseOf(r, { dayOf }))
-                .filter(p => p?.due && !p.due.soon && p.due.end >= skip.fromDay && p.due.end < skip.toDay && !closedBy.has(p.id) && (camera || partyOf(p, name, same)))
+                .filter(p => p?.due && !p.due.soon && p.due.end >= skip.fromDay && p.due.end < skip.toDay
+                    && (camera || partyOf(p, name, same)))
+                .filter(p => {
+                    const result = results.get(p.id);
+                    return !result?.done && !explicitPromiseEnd(result);
+                })
                 .map(p => ({ text: p.r.text, when: p.when }));
             const lines = skipLines(skip, { userName: userName ?? '玩家', settled, missed, seen, overdue });
             const shown = new Set(lines.slice(1));
@@ -2421,7 +2440,10 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
             const part = timelineFor(store, records, chatKey, messages).part;
             const through = anchorMsg?.pos ?? -1;
             const refusals = refusalState(store, records, chatKey, { through });
-            const notice = leadNotice(store, chatKey, { menu: regularLeadMenu(menuDays(store, store.menuOf(chatKey), dayOf), promised?.hold, refusals.hold), messages: anchor ? uptoAnchor(messages, anchor) : messages, visible: records.visible(chatKey, { through }), anchorMsg, today, start: historyTimeline.start, part, retime: (t, said) => (Number.isFinite(said) ? retime(t, said, today, ts) : t) });
+            const leadMessages = anchor ? uptoAnchor(messages, anchor) : messages;
+            const leadMenu = playerEntryMenuAt(store, records, chatKey, store.menuOf(chatKey), leadMessages, camera ? undefined : name,
+                { includeHeld: true, avatar: camera ? undefined : scene.person?.avatar });
+            const notice = leadNotice(store, chatKey, { menu: regularLeadMenu(menuDays(store, leadMenu, dayOf), promised?.hold, refusals.hold), messages: leadMessages, visible: records.visible(chatKey, { through }), anchorMsg, today, start: historyTimeline.start, part, retime: (t, said) => (Number.isFinite(said) ? retime(t, said, today, ts) : t) });
             const remoteRecipient = recipientRemote(board, name, (a, b) => sameName(a, b, rosterNames));
             for (const { lead } of notice) {
                 if (remoteRecipient && lead.who !== name) continue;
@@ -2901,7 +2923,7 @@ export function planningInput(store, records, chatKey, { present = null, board =
         refusalHold: refusalState(store, records, chatKey, { through: messages.at(-1)?.pos ?? -1 }).hold };
     if (menu.some(hasPocketAccess)) Object.assign(scene, pocketCapacityContext(store, records, chatKey,
         { menu, messages, timeline, board, present: context.present, promised, today, dayOf }));
-    const candidates = snapshot.menu.filter(expiryNeedsVerification);
+    const candidates = snapshot.menu.filter(m => !fulfillmentBlocked(m) && expiryNeedsVerification(m));
     if (candidates.length) {
         const gone = pocketGone(store, records, chatKey, { messages, roster: context.roster, rosterNames: context.roster.map(r => r.name),
             board, here: context.present, today: context.firm.today, dayOf: context.firm.dayOf, timeline });
@@ -2917,7 +2939,7 @@ export function supplyAtNow(store, records, chatKey, menu) {
     const waiting = menu.filter(m => ['waiting', 'pocket', 'shown'].includes(m.status));
     if (!records || !waiting.length) return [];
     const { scene, context } = planningInput(store, records, chatKey);
-    const classified = classifySupply(menuDays(store, menu, context.dayOf), { ...scene, timeScale: context.ts });
+    const classified = classifySupply(menuDays(store, menu, context.dayOf, { includeWithheld: true }), { ...scene, timeScale: context.ts });
     const byId = new Map(classified.map(row => [row.id, row]));
     return waiting.map(m => ({ title: m.title, ...byId.get(m.id) }));
 }
@@ -2965,7 +2987,7 @@ export function planningEvaluation(store, records, chatKey, planner = {}, option
     const agenda = verificationAgenda(snapshot, scene, state);
     const exhausted = eligibilityFrom(store, records, chatKey, input, state, planner, agenda);
     const lastPlan = store.lastPlan(chatKey);
-    const rawVerdict = lastPlan?.status === 'ready' ? verdictOf(store, chatKey, lastPlan.id) : null;
+    const rawVerdict = lastPlan?.status === 'ready' ? verdictOf(store, chatKey, lastPlan.id, stable?.pos ?? -1) : null;
     const verdict = rawVerdict?.at?.pos <= (stable?.pos ?? -1) ? rawVerdict : null;
     let decision = planningDecision({ ...input, state, lastPlan, verdict, exhausted,
         running: !!store.activePlanAttempt?.(chatKey, lastPlan?.id) });
@@ -3021,9 +3043,9 @@ export function planningCheckArgs(store, chatKey, evaluation, { mark = true } = 
 }
 export function receivePlanningCheck(store, chatKey, snapshot, result, { at, completed = [], verdict = true } = {}) {
     const accepted = commitVerification(store, chatKey, snapshot, result);
-    const done = result.done && !!snapshot.node?.算成 && completed.length > 0;
+    const done = result.done && !!snapshot.node?.算成 && !snapshot.node[STAGE_RECEIPT]?.pending && completed.length > 0;
     if (verdict) writeNodeVerdict(store, chatKey, snapshot.planId, { result: result.turn ? '转向' : result.broke ? '弄断' : done ? '算成' : result.shift ? '变了' : '还没',
-        why: done && !result.turn && !result.broke ? result.doneWhy : result.why, thread: result.thread }, at);
+        why: done && !result.turn && !result.broke ? result.doneWhy : result.why, thread: result.thread }, at, stageReceiptBasis(snapshot.node));
     return accepted;
 }
 // 退出证据无需重核；材料升版后仍存续的未核候选必须按新投影再核一次。
@@ -3112,6 +3134,13 @@ export function evaluatePlanning(store, records, chatKey, planner, options = {})
 
 export function beatBrief(store, records, chatKey, input = planningInput(store, records, chatKey), onEcho = null) {
     const { snapshot, menu, scene, context } = input, node = snapshot.node;
+    const conditions = {};
+    if (node?.目标状态 !== false && typeof node?.目标 === 'string' && node.目标.trim()) {
+        for (const key of ['算成', '落空']) {
+            const value = node[key];
+            if (typeof value === 'string' && value.trim()) conditions[key] = value;
+        }
+    }
     const lines = rows => rows.length ? rows : ['（没有）'];
     const record = r => `[${r.id}] ${JSON.stringify({ 谁: r.holder_name ?? r.holder, 事: partsText(recordParts(r)), 类型: r.type,
         来源: partsSources(recordParts(r)), 谁知道: r.audience ?? [] })}`;
@@ -3139,12 +3168,13 @@ export function beatBrief(store, records, chatKey, input = planningInput(store, 
         ...(trajectory.length ? [PULSE_HEADING, ...trajectory] : []),
         ...context.messages.slice(-6).map(m => JSON.stringify({ 位置: m.pos, 指纹: m.fp, 谁: m.name, 原文: m.text })),
         ...lines(context.visible.filter(r => ['做', '说', '了结', '改变', '关系', '消息'].includes(r.type)).slice(-16).map(record)), ...lines(facts), ...lines((scene.world ?? []).map(r => JSON.stringify(r))),
-        '【眼下这个节点】', ...lines(node ? [JSON.stringify({ 目标: node.目标状态 === false ? null : node.目标, 焦点: node.焦点, 焦点线: node.焦点线,
+        '【眼下这个节点】', ...lines(node ? [JSON.stringify({ 目标: node.目标状态 === false ? null : node.目标, ...conditions, 焦点: node.焦点, 焦点线: node.焦点线,
             线: node.线, 假设: node.假设, 往后: node.往后, 已说出的心事: node.已说出的心事 })] : []),
         ...(intimate ? ['【本节点已排的亲密件与当前进度】', ...lines(menu.filter(m => m.plan_id === snapshot.planId && m.purpose === '亲密').map(m => JSON.stringify(m))),
             ...currentIntimateProgress(store, chatKey).map(r => JSON.stringify(r))] : []),
         '【还挂着的事】', ...lines(context.visible.filter(r => !r.closed_by && (r.type === '想法' || r.promise)).slice(-12).map(record)),
-        ...lines(menu.map(m => `[事${m.id}] ${JSON.stringify({ 谁: m.who, 题: m.title, 状态: m.status, 核验: m.verification?.state, 前提: m.premise, 收尾: m.closeText, 来源: m.sourceAt })}`)),
+        ...lines(menu.filter(m => !fulfillmentWithdraws(m)).map(m => `[事${m.id}] ${JSON.stringify({ 谁: m.who, 题: m.title, 状态: m.status,
+            核验: m.verification?.state, 供给: fulfillmentBlocked(m), 前提: m.premise, 收尾: m.closeText, 来源: m.sourceAt })}`)),
         ...lines([...(node?.心事 ?? []), ...(node?.已说出的心事 ?? [])].map(h => JSON.stringify(h))),
         '【相关人物及各自知情】', ...lines(context.roster.filter(p => scene.here.includes(p.name) || menu.some(m => m.who === p.name)).map(p => JSON.stringify({ 谁: p.name, 是谁: p.hook, 档位: p.role }))),
         ...lines(snapshot.history.map(record)), '【本次待评估信号】',
@@ -3257,6 +3287,9 @@ function situationRefusalSources(store, records, chatKey, { through, results, me
     return { aftermath, resultRefusals, spreadAftermath, echoAftermath, spreadRecipient: recipient };
 }
 
+// 供料仍只列明确了结。推定结果可防止重复托办和逾期误报。
+const explicitPromiseEnd = result => result?.kind === 'explicit' ? result.evidence : null;
+
 export function situationMaterial(store, records, sit, chatKey, { day, net = null, loud = null, skip = null }) {
     const s = storyContext(store, records, chatKey);
     const through = s.messages.at(-1)?.pos ?? -1;
@@ -3304,11 +3337,14 @@ export function situationMaterial(store, records, sit, chatKey, { day, net = nul
         errands.push({ id: r.id, key: `r:${r.id}`, executor: r.holder_name, title: '', stage: '答应了', when: relativeDay(s.today - s.dayOf(r.pos), s.ts), due: dueWord(due), what: r.text });
     }
     // 约定（N-268）：办的人不在场的（他答应了、托给他的），也是托出去的事——到了日子由局势出结果；结果传到主角那边要等消息，记账再关上这件约定。
-    const closedBy = settledBy(s.visible, { dayOf: s.dayOf, timeScale: s.ts });
+    const promiseResults = promiseOutcomes(s.visible, { dayOf: s.dayOf, weekdayOf, timeScale: s.ts, messages: s.messages, receiptRoster: () => store.receiptRosterOf?.(chatKey) });
+    const closedBy = new Map([...promiseResults].filter(([, result]) => explicitPromiseEnd(result))
+        .map(([id, result]) => [id, explicitPromiseEnd(result)]));
+    const ended = id => closedBy.has(id) || promiseResults.get(id)?.done;
     const promised = s.visible.filter(r => r.promise).map(r => promiseOf(r, { dayOf: s.dayOf, weekdayOf, timeScale: s.ts })).filter(Boolean);
     for (const p of promised) {
         const executor = p.doers.find(d => !onStage(d));
-        if (!executor || closedBy.has(p.id) || done.has(`r:${p.id}`) || !['眼前', '定了日子', '有条件'].includes(p.kind)) continue;
+        if (!executor || ended(p.id) || done.has(`r:${p.id}`) || !['眼前', '定了日子', '有条件'].includes(p.kind)) continue;
         if (notYet(p.due)) continue;
         errands.push({ id: p.id, key: `r:${p.id}`, executor, title: '', stage: '答应了', when: relativeDay(s.today - p.saidDay, s.ts), due: dueWord(p.due), what: `${p.r.text}（约在：${p.when || '没说'}）` });
     }
@@ -3337,7 +3373,7 @@ export function situationMaterial(store, records, sit, chatKey, { day, net = nul
             };
         }),
         ...promised.filter(p => closedBy.get(p.id)?.pos > from).map(p => ({ id: `约${p.id}`, sourceIds: [p.id, closedBy.get(p.id)?.id].filter(Number.isSafeInteger), line: `${[...new Set([...p.doers, ...p.with])].join('和')}说好的：${p.r.text}（约在：${p.when || '没说'}）→ ${closedBy.get(p.id).outcome}：${closedBy.get(p.id).text}` })),
-        ...promised.filter(p => !closedBy.has(p.id) && p.due && !p.due.soon && (skip ? p.due.end < day && p.due.end >= day - (skip.lumped ? skip.of : 1) : s.today - p.due.end === 1) && [...p.doers, ...p.with].some(x => !onStage(x)))
+        ...promised.filter(p => !ended(p.id) && p.due && !p.due.soon && (skip ? p.due.end < day && p.due.end >= day - (skip.lumped ? skip.of : 1) : s.today - p.due.end === 1) && [...p.doers, ...p.with].some(x => !onStage(x)))
             .map(p => ({ id: `约${p.id}`, sourceIds: [p.id, closedBy.get(p.id)?.id].filter(Number.isSafeInteger), line: `${[...new Set([...p.doers, ...p.with])].join('和')}说好的：${p.r.text}（约在：${p.when || '没说'}）→ 到日子没办，${[...p.doers, ...p.with].filter(x => !onStage(x)).join('、')}在镜头外等着` })),
     ].slice(-10);
     if ((!fresh.length && !heard.length && !errands.length && !results.length && !loudIds.length && !skip) || !anchor) return null;
@@ -3377,10 +3413,17 @@ const NOTE_WINDOW = 30;
 
 // 节点检查／转向检查的判定（记在 meta 里，按规划存）：依据的那条消息已经不在这个窗口里（删了、改了、换到没有它的分支）就不算。
 // 9/27 实测：删掉"重组武侍"那几条后，转向判定还留着，下一次开口又为一个已经不存在的想法叫了规划者。
-export function verdictOf(store, chatKey, planId) {
+export const stageReceiptBasis = node => node?.[STAGE_RECEIPT]?.basis;
+function stageAt(store, chatKey, planId, through = Infinity) {
+    const messages = store.currentMessages(chatKey).filter(m => m.pos <= through);
+    return effectivePlanNode(store, chatKey, store.planById(planId), { messages })?.[STAGE_RECEIPT];
+}
+
+export function verdictOf(store, chatKey, planId, through = Infinity) {
     let v = null;
     try { v = JSON.parse(store.getMeta?.(`node_verdict:${planId}`) ?? 'null'); } catch {}
     if (!v?.at) return v;
+    if (v.at.pos > through || v.stageReceipt !== undefined && stageAt(store, chatKey, planId, v.at.pos)?.basis !== v.stageReceipt) return null;
     const cur = store.currentMessages(chatKey)[v.at.pos]?.fp;
     // 判定依据那一楼：问主件（旧读法含改稿链），没有后台读口时只比字
     return (store.historyOf ? store.historyOf(chatKey).sees(chatKey, v.at.pos, v.at.fp, v.at.sid) : sameText(cur, v.at.fp) || (cur && store.sameMessage?.(cur, v.at.fp))) ? v : null;
@@ -3614,9 +3657,6 @@ function refreshPinned(store, records, { chatKey, speaker, speakerName, present,
 }
 
 // 这一局的时间尺度（章程 G2）：开局单"时间"那一格的"尺度"；没写就是天。
-export function scaleFor(store, chatKey) {
-    try { return scaleOf(store.setupOf?.(setupKeyFor(store, chatKey))?.data ?? null); } catch { return DAY; }
-}
 // 这局的节奏（章程 H2）：开局单"节奏"那一格（快／中／慢）配这一局的尺度算出来的那组数；没写就是中。
 export function paceFor(store, chatKey) {
     try { return paceOf(store.setupOf?.(setupKeyFor(store, chatKey))?.data ?? null); } catch { return paceOf(null); }
@@ -3627,90 +3667,6 @@ export function planSystemOf(store, chatKey, model, config, { mode = 'full' } = 
     const base = planSystem({ ...options, accessContract: true }), pace = paceFor(store, chatKey);
     const system = [mode === 'beat' ? base : paceCap(base, pace), paceNote(pace)].filter(Boolean).join('\n');
     return renderPronouns(withIntimate(withTaste(system, { ...options, kind: 'plan', model }), intimateSetup(store, chatKey), options), playerContext(store, chatKey));
-}
-
-function timeNotesFor(store, chatKey, messages) {
-    const notes = store.stateNotesOf?.(chatKey) ?? [];
-    if (!notes.some(n => n.source === 'status')) return notes;
-    const byPos = new Map(messages.map(m => [m.pos, m.fp]));
-    return notes.filter(n => n.source !== 'status' || sameText(byPos.get(n.pos), n.fp));
-}
-
-export function timeMarksFor(store, records, chatKey, messages = store.currentMessages(chatKey), { provisional: includeProvisional = true, context: givenContext = null } = {}) {
-    const storyId = store.requireChat(chatKey).story_id; const SK = setupKeyFor(store, chatKey);
-    const rolled = new Set(givenContext?.rows.filter(r => r.statusRollover).map(r => r.pos));
-    const pending = includeProvisional ? messages.slice(-8).filter(m => !rolled.has(m.pos) && !(records?.isDone?.(storyId, m.fp))) : [];
-    const ts = scaleFor(store, chatKey);
-    const notes = timeNotesFor(store, chatKey, messages);
-    const timeRecs = timeRecordsWithStatus((records?.visible?.(chatKey) ?? []).filter(r => r.type === '时间'), notes);
-    const start = store.setupOf?.(SK)?.data?.时间 ?? null;
-    const headings = pending.map(m => ({ m, head: sceneHeading(m.text, ts) }))
-        .filter(x => x.head).map(x => {
-            const ambiguous = x.head.units > 0 && notes.some(n => n.aspect === '时段' && n.source !== 'status' && n.pos < x.m.pos && x.m.pos - n.pos <= 3
-                && messages.some(m => m.pos === n.pos && records?.isDone?.(storyId, m.fp)) && noteTime(n.text, ts).word === x.head.elapsed);
-            return { pos: x.m.pos, ...x.head, ...(ambiguous ? { units: 0, clock: { unsure: true } } : {}), fromHeader: true, provisional: true };
-        });
-    const isDone = m => !!records?.isDone?.(storyId, m.fp);
-    const context = !pending.length ? [] : givenContext
-        ? timeline({ messages, timeRecs: [], marks: headings, notes: [], start, isDone, noteDays: false, base: givenContext }).rows
-        : timeline({ messages, timeRecs, marks: headings, notes, start, isDone }).rows;
-    const provisional = pending.flatMap(m => {
-        const i = messages.indexOf(m), head = headings.find(h => h.pos === m.pos);
-        const previousPart = context[i - 1]?.part ?? null;
-        const phrase = timeSkipIn(m.text, { previousPart });
-        return [
-            ...(head ? [head] : []),
-            ...(phrase && !head?.units && !head?.clock?.unsure ? [{ pos: m.pos, elapsed: phrase, provisional: true }] : []),
-        ];
-    });
-    // 用户在消息"…"菜单里点的（最高权威，N-265）：从这条起算新的一天／这条是第几天（d:N，N 是标签上的天数）／这里没有跨天
-    const base = Number.isInteger(store.setupOf?.(SK)?.data?.时间?.第几天) ? store.setupOf(SK).data.时间.第几天 : 1;
-    // 手动定的时段（"…@下午"）只管时段，这里只看前半截的天
-    const user = messages.filter(m => String(m.mark ?? '').split('@')[0]).map(m => ({ ...m, mark: String(m.mark).split('@')[0] })).map(m => {
-        if (m.mark === 'day') return { pos: m.pos, elapsed: scaleFor(store, chatKey).nextText, manual: true };
-        if (m.mark === 'same') return { pos: m.pos, cancel: true };
-        const n = /^d:(\d{1,4})$/.exec(m.mark)?.[1];
-        return n ? { pos: m.pos, setDay: Number(n) - base, manual: true } : null;
-    }).filter(Boolean);
-    // 此刻的样子报的跨天：所在消息记过账才确认；未记账的只供暂定显示。时段照常可确认。
-    const doneAt = new Map(messages.map(m => [m.pos, !!records?.isDone?.(storyId, m.fp)]));
-    return withNoteMarks([...absenceMarks(store.absences?.(chatKey) ?? []), ...provisional, ...user], notes, timeRecs, ts, pos => doneAt.get(pos) === true);
-}
-
-export function confirmedDayFor(store, records, chatKey, messages = store.currentMessages(chatKey)) {
-    const notes = timeNotesFor(store, chatKey, messages);
-    // 有状态板时段才需要逐楼比较时段来推断跨天。
-    if (notes.some(n => n.source === 'status' && n.statusPart)) return timelineFor(store, records, chatKey, messages).dayOf;
-    const timeRecs = timeRecordsWithStatus((records?.visible?.(chatKey) ?? []).filter(r => r.type === '时间'), notes);
-    const marks = timeMarksFor(store, { ...records, visible: () => timeRecs }, chatKey, messages);
-    return dayIndex([...timeRecs, ...firmTimeMarks(store, records, chatKey, messages, timeRecs, marks)], messages.at(-1)?.pos ?? 0, scaleFor(store, chatKey), { start: store.setupOf?.(setupKeyFor(store, chatKey))?.data?.时间 });
-}
-
-function firmTimeMarks(store, records, chatKey, messages, timeRecs, marks) {
-    const storyId = store.requireChat(chatKey).story_id; const SK = setupKeyFor(store, chatKey);
-    const notes = timeNotesFor(store, chatKey, messages);
-    return withNoteMarks(marks.filter(m => !m.provisional), notes, timeRecs, scaleFor(store, chatKey),
-        pos => messages.some(m => m.pos === pos && records?.isDone?.(storyId, m.fp))).filter(m => !m.provisional);
-}
-
-// 这个窗口的剧情日期（timeline.mjs）：默认确认；仅显示和供料显式请求暂定视图。
-export function timelineFor(store, records, chatKey, messages = store.currentMessages(chatKey), { seen = false } = {}) {
-    const chat = store.requireChat(chatKey);
-    const start = store.setupOf?.(setupKeyOfChat(store, chat))?.data?.时间 ?? null;
-    const notes = timeNotesFor(store, chatKey, messages), baseMarks = timeMarksFor(store, records, chatKey, messages, { provisional: false });
-    const timeRecs = timeRecordsWithStatus((records?.visible?.(chatKey) ?? []).filter(r => r.type === '时间'), notes);
-    const isDone = m => !!records?.isDone?.(chat.story_id, m.fp);
-    // 暂定头只在 seen 中压过邻近 note；确认视图从已记账 note 独立重建日期记号。
-    const firmMarks = firmTimeMarks(store, records, chatKey, messages, timeRecs, baseMarks);
-    // 确认视图保留已记账消息的叙述时段，以及记账、手标和已落库的时段 note；未记账叙述只供暂定显示。
-    const firm = timeline({ messages: messages.map(m => isDone(m) ? m : { ...m, text: '' }), timeRecs,
-        marks: firmMarks, notes, start, isDone, noteDays: false, confirmedParts: true });
-    const pending = messages.some(m => !isDone(m)) || baseMarks.some(m => m.provisional);
-    const marks = seen && pending ? timeMarksFor(store, records, chatKey, messages, { context: firm }) : baseMarks;
-    const statusNotes = seen && pending ? notes.filter(n => n.source === 'status' && n.aspect === '时段') : [];
-    const seenTimeline = seen && pending ? timeline({ messages, timeRecs: timeRecs.filter(r => statusNotes.some(n => n.pos === r.pos)),
-        marks: marks.filter(m => m.provisional), notes: statusNotes, start, isDone, noteDays: false, base: firm }) : firm;
-    return { start, seed: chat.story_id, ...(seen ? seenTimeline : firm), timeView: seen ? 'seen' : 'firm', firmDayOf: firm.dayOf, firmToday: firm.today, firmPart: firm.part, firmRows: firm.rows };
 }
 
 // 按时间主件的确认日序与时段顺序编号。粗时段、冲突和楼后未定的时段都答不出精确位置。
@@ -3807,15 +3763,19 @@ export function promiseBrief(store, records, chatKey, s) {
     const tl = timelineFor(store, records, chatKey, s.messages);
     const rows = new Map(tl.rows.map(r => [r.pos, r.part]));
     const weekdayOf = d => weekdayIndex(tl.start, d);
-    const closedBy = settledBy(s.visible, { dayOf: s.dayOf, partAt: pos => rows.get(pos) ?? null, weekdayOf, timeScale: s.ts });
+    const visible = promiseRefusalView(store, records, chatKey, s.visible, s.messages.at(-1)?.pos ?? -1);
+    const results = promiseOutcomes(visible, { dayOf: s.dayOf, partAt: pos => rows.get(pos) ?? null, weekdayOf, timeScale: s.ts, messages: s.messages,
+        receiptRoster: () => store.receiptRosterOf?.(chatKey) });
     const attendance = promiseAttendance(store, s);
     let byId, roster;
     const open = [], done = [];
-    for (const r of promiseRefusalView(store, records, chatKey, s.visible, s.messages.at(-1)?.pos ?? -1).filter(r => r.promise)) {
+    for (const r of visible.filter(r => r.promise)) {
+        const result = results.get(r.id);
+        const end = explicitPromiseEnd(result);
+        if (result?.done && !end) continue;
         const p = promiseOf(r, { dayOf: s.dayOf, partAt: pos => rows.get(pos) ?? null, weekdayOf, timeScale: s.ts });
         if (!p) continue;
         const who = [...new Set([...p.doers, ...p.with])].join('和');
-        const end = closedBy.get(r.id);
         const { stage, outcome, cause, evidence, day } = promiseProgress(p, { today: s.today, part: tl.part, timeScale: s.ts }, end);
         if (stage === 'report' || end) {
             const pos = (evidence ?? end)?.pos;
@@ -4006,13 +3966,6 @@ function promisesFor(store, records, { chatKey, speaker, speakerName, anchor, pr
 // 约定（promises.mjs，N-268、D-140）此刻各走到哪一步；hold＝今天有在场的人说好要办的事时，后台排的事怎么让路（menuFor／stepPocket）。
 // 只看记账标了"约定"的；了结了的（记账记的办了、不办了、改了、没办成，或者程序记的"就这么过去了"）不算。
 // told＝只提一次的（明天的、条件到了的、等会儿就办却过了时段的、就这么过去了的）已经给谁提过（meta）。
-// 一段文字里说到了谁（别名也认）、两个称呼是不是同一个人。别名至少两个字才认（一个字的太容易撞上别的词）；名册里的名字照认。
-export function nameFinder(rel, rosterNames = []) {
-    const aliases = [...(rel?.人 ?? []).flatMap(p => [p.名, ...(p.又名 ?? [])].map(a => [a, p.名])).filter(([a]) => String(a ?? '').length >= 2), ...rosterNames.filter(Boolean).map(n => [n, n])];
-    const names = text => [...new Set(aliases.filter(([a]) => String(text).includes(a)).map(([, n]) => n))];
-    const same = (a, b) => a === b || sameName(a, b, rosterNames) || (!!rel && !!personOf(rel, a, rosterNames) && personOf(rel, a, rosterNames) === personOf(rel, b, rosterNames));
-    return { names, same };
-}
 // 只提一次的已经在眼下这条历史上提过了没有：提的那条删掉了（删回去重来、换了分支）就当没提过。
 // "就这么过去了"不靠这个记：它记成一条了结，了结在就是收了尾，跟着消息删了就重新收尾。老格式（只记了阶段）照旧当提过。
 export function toldHere(told, id, stage, messages, basisLive = () => true) {
@@ -4023,25 +3976,14 @@ export function toldHere(told, id, stage, messages, basisLive = () => true) {
 export const liveLongTold = (told, fpAt, basisLive = () => true) => told.filter(t => t && sameText(fpAt.get(t.pos), t.fp) && basisLive(t.pos, t.basisDay));
 const givenPos = e => typeof e === 'number' ? e : e?.pos;
 export const givenHere = (given, messages, lastPos, same = (a, b) => a === b, basisLive = () => true) => Object.fromEntries(Object.entries(given).map(([k, entries]) => [k, (entries ?? []).filter(e => typeof e === 'number' ? e <= lastPos : messages.some(m => m.pos === e.pos && same(m.fp, e.fp)) && basisLive(e.pos, e.basisDay))]));
-// 约定被了结在哪条上（idea_ref → 那条了结）。程序自己记的"就这么过去了"要按眼下的天数再核一遍：记它的时候天数算错了的不算
-// （试玩 10/6："从早上到午后"被算成过了一夜，那一拍把当天的五件约定都记成过去了，天数改回来以后它们还关着）。
-export function settledBy(visible, { dayOf = () => 0, partAt = () => null, weekdayOf = null, timeScale = DAY } = {}) {
-    const promises = new Map(visible.filter(r => r.promise).map(r => [r.id, r]));
-    const lapsedThen = r => { const pr = promises.get(r.idea_ref); const p = pr ? promiseOf(pr, { dayOf, partAt, weekdayOf, timeScale }) : null; return !p || ['lapse', 'overdue'].includes(timingStageOf(p, { today: dayOf(r.pos + 0.5), part: partAt(r.pos), timeScale })); };   // 差一天也认（同样的话前后出现过，记在前一处）
-    const out = new Map();
-    for (const r of visible) if (r.type === '了结' && r.idea_ref != null && !(out.get(r.idea_ref)?.pos <= r.pos) && (r.outcome !== LAPSED || lapsedThen(r))) out.set(r.idea_ref, r);
-    return out;
-}
 const ONCE = p => s => s === 'eve' || s === 'met' || s === 'lapse' || (s === 'late' && p.due?.soon);
 export function promisesNow(store, records, chatKey, { visible, messages, dayOf, today, present = [], rosterNames = [], rel = null, setup = null, tl = timelineFor(store, records, chatKey, messages) }) {
     visible = promiseRefusalView(store, records, chatKey, visible, messages.at(-1)?.pos ?? -1);
     const rows = new Map(tl.rows.map(r => [r.pos, r.part]));
     const weekdayOf = d => weekdayIndex(tl.start, d);
-    const settled = settledBy(visible, { dayOf, partAt: pos => rows.get(pos) ?? null, weekdayOf, timeScale: tl.scale });
-    const same = (a, b) => a === b || sameName(a, b, rosterNames) || (!!rel && !!personOf(rel, a, rosterNames) && personOf(rel, a, rosterNames) === personOf(rel, b, rosterNames));
-    const twins = settledTwins(visible.filter(r => r.promise), settled);
-    // 办了没人记了结的（用户 10/8）：办的人名下有一条说的是同一件的"做"，也算关上
-    const closed = new Set([...settled.keys(), ...twins, ...settledByDoing(visible.filter(r => r.promise && !settled.has(r.id) && !twins.has(r.id)), visible, { dayOf, same }).keys()]);
+    const { same, names } = nameFinder(rel, rosterNames);
+    const results = promiseOutcomes(visible, { messages, same, dayOf, partAt: pos => rows.get(pos) ?? null, weekdayOf, timeScale: tl.scale, receiptRoster: () => store.receiptRosterOf?.(chatKey) });
+    const closed = new Set([...results].filter(([, result]) => result.kind !== 'refused').map(([id]) => id));
     const start = setup?.钱 ?? [];
     const cast = store.getCast?.(setupKeyFor(store, chatKey)) ?? [], history = store.historyOf?.(chatKey);
     const balance = who => balances(visible, { start, people: [who], roster: rosterNames, cast, relation: rel, messages, history }).find(x => same(x.name, who))?.now ?? null;
@@ -4052,7 +3994,6 @@ export function promisesNow(store, records, chatKey, { visible, messages, dayOf,
         .map(p => ({ p, stage: timingStageOf(p, { today, part: tl.part, balance, timeScale: tl.scale }) }));
     const stages = allStages.filter(({ p, stage }) => !(ONCE(p)(stage) && toldHere(told, p.id, stage, messages, (pos, day) => store.basisLive?.(chatKey, pos, day) !== false)));
     // 约定里说到的人（别名也认）：后台排的事是不是由他牵头
-    const { names } = nameFinder(rel, rosterNames);
     const here = [...present];
     const lastPos = messages.at(-1)?.pos ?? 0;
     const todayFrom = messages.find(m => dayOf(m.pos + 0.5) >= today)?.pos ?? lastPos;
@@ -4235,17 +4176,21 @@ function pocketCapacityContext(store, records, chatKey, { menu, messages = store
     };
 }
 
-export function playerEntryMenuAt(store, records, chatKey, menu, messages, speaker, { refusalHold, includeHeld = false } = {}) {
+export function playerEntryMenuAt(store, records, chatKey, menu, messages, speaker, { refusalHold, includeHeld = false, avatar } = {}) {
     const through = messages.at(-1)?.pos ?? -1;
     if (!includeHeld) {
         refusalHold ??= refusalState(store, records, chatKey, { through }).hold;
         menu = menu.filter(m => !refusalHold(m.id));
     }
-    if (!records || !menu.some(hasPocketAccess)) return menu;
-    if (through >= (store.currentMessages?.(chatKey)?.at(-1)?.pos ?? -1)) return menu;
-    const { store: view } = planningView(store, records, chatKey, through);
-    const byId = new Map(view.menuOf(chatKey, { speaker }).map(m => [m.id, m]));
-    return menu.flatMap(m => hasPocketAccess(m) ? (byId.has(m.id) ? [byId.get(m.id)] : []) : [m]);
+    if (!records) return menu;
+    const scoped = m => hasPocketAccess(m) || promiseDependency(m);
+    if (menu.some(scoped) && through < (store.currentMessages?.(chatKey)?.at(-1)?.pos ?? -1)) {
+        const { store: view } = planningView(store, records, chatKey, through);
+        const byId = new Map(view.menuOf(chatKey, { speaker }).map(m => [m.id, m]));
+        menu = menu.flatMap(m => scoped(m) ? (byId.has(m.id) ? [byId.get(m.id)] : []) : [m]);
+    }
+    return menu.map(m => store.menuFulfillmentKnown?.(chatKey, m, { through, speaker, avatar }) === false
+        ? { ...m, [PLAN_FULFILLMENT]: { relation: '办成后', blocked: '收件人还不知道约定已办成' } } : m);
 }
 
 export function pocketAvailabilityFor(store, records, chatKey, options = {}) {
@@ -4263,7 +4208,10 @@ export function pocketAvailabilityFor(store, records, chatKey, options = {}) {
 // 规划里的"第几天后"按规划那条消息现在算第几天来折（存的是要规划那会儿算的天数：后来日子的认定改了——比如开场多算的一天被修掉——
 // 到时候的事就整体错开，试玩 10/1"明早第一站去老维那儿"那件因此晚了一天）。后来补进节点的几件（挂在别的消息上）照存的算。
 // 改期（章程 L1）：跳时间跳过了主线的活动，日子挪到跳后第一格（eventlead.moveEvent 记在 meta 里、挂在玩家那条上）——这里套上
-export function menuDays(store, menu, dayOf) {
+export function menuDays(store, menu, dayOf, { includeWithheld = false } = {}) {
+    // 用于调度的视图保留行和前件关系。排除只影响这一轮供料，目录及菜单日志仍为原状态。
+    if (!includeWithheld && menu.some(fulfillmentBlocked))
+        menu = menu.map(m => fulfillmentBlocked(m) ? { ...m, status: 'unavailable' } : m);
     const moved = list => { try { return list.length && store.getMeta ? applyMoves(list, movesOf(store, list[0].chat_key)) : list; } catch { return list; } };
     if (!dayOf || !store.planById) return moved(menu);
     const shift = new Map();
@@ -4419,7 +4367,8 @@ export function menuFor(store, chatKey, { records = null, isCarded = () => false
     const uptoMsgs = upto ?? store.currentMessages?.(chatKey) ?? [];
     const through = uptoMsgs.at(-1)?.pos ?? -1;
     const refusalHold = refusalState(store, records, chatKey, { through }).hold;
-    const rawMenu = playerEntryMenuAt(store, records, chatKey, store.menuOf(chatKey, { speaker }), uptoMsgs, speaker, { includeHeld: true });
+    const rawMenu = playerEntryMenuAt(store, records, chatKey, store.menuOf(chatKey, { speaker }), uptoMsgs, camera ? undefined : speaker,
+        { includeHeld: true, avatar: camera ? undefined : speakerAvatar ?? speakerRow?.avatar });
     const allMenu = menuDays(store, rawMenu, dayOf);
     if (!allMenu.length) return [];
     const sk = setupKeyFor(store, chatKey);
@@ -4813,6 +4762,11 @@ export function pulseFor(store, records, chatKey, { context = null, ready = null
     const items = store.planItems?.(chatKey, planned.map(p => p.id)) ?? [];
     const periodAt = pocketTime(s.timeline).periodAt;
     const dates = { dayOf: s.dayOf, partAt: pos => periodAt(pos)?.part, weekdayOf: d => weekdayIndex(s.timeline.start, d), timeScale: s.ts };
+    const results = promiseOutcomes(s.visible, { ...dates, messages: s.messages, receiptRoster: () => store.receiptRosterOf?.(chatKey) });
+    const settled = new Map([...results].map(([id, result]) => [id, explicitPromiseEnd(result)]).filter(([, end]) => end));
+    // 推定办成只排除欠办，走势的正向依据仍沿用明确了结。
+    const promises = s.visible.filter(r => r.promise && (!results.get(r.id)?.done || settled.has(r.id)))
+        .map(r => promiseOf(r, dates)).filter(Boolean);
     const appearances = store.menuAppearances?.(chatKey);
     const used = (appearances?.used ?? []).filter(r => r.pos <= s.lastPos);
     const reached = new Map([...(appearances?.shown ?? []), ...used]
@@ -4824,9 +4778,8 @@ export function pulseFor(store, records, chatKey, { context = null, ready = null
         clockReached: (m, r) => r.pos >= reached.get(m.id),
         planRounds: new Map(planned.map((p, i) => [p.id, { round: i, pos: p.anchor_pos }])),
         periodAt, messages: s.messages, dayOf: s.dayOf, menu: items, used,
-        promises: s.visible.filter(r => r.promise).map(r => promiseOf(r, dates)).filter(Boolean),
+        promises, settled,
         time: { today: s.today, part: s.timeline.firmPart, timeScale: s.ts },
-        settled: settledBy(s.visible, dates),
         planLeftLive: p => !!messageIn(s.messages, { pos: p.anchor_pos, fp: p.anchor_fp, sid: p.anchor_sid }),
         turnVisible: (m, target, result) => target?.type === '做' && !target.matter?.kind
             && target.pos >= reached.get(m.id) && result.pos >= target.pos,
@@ -4979,7 +4932,7 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
         && (['waiting', 'pocket'].includes(m.status) || (m.status === 'void' && m.why === '被重新规划替换'));
     const previousItems = [...new Map([...rerolledItems.filter(hasHistory), ...currentMenu.filter(m => !unseen(m))].map(m => [m.id, m])).values()];
     const handovers = handoverItems.filter(m => m.missed || !previousItems.some(row => row.id === m.id));
-    const menu = previousItems.filter(m => !handovers.some(row => row.missed && row.id === m.id)).map(m => ({
+    const menu = previousItems.filter(m => !fulfillmentWithdraws(m) && !handovers.some(row => row.missed && row.id === m.id)).map(m => ({
         ...m, response: responses.get(m.id), refusalPending: refusalHold(m.id),
         answeredBeforeSinking: /^sunk/.test(m.status) && m.settled_pos <= cutoff
             && choseBeforeMissed(sourceStore, sourceRecords, chatKey, m.id, m.settled_pos),
@@ -5096,9 +5049,14 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
     let intimateIds = [];
     const brief = squeezeBrief(store, chatKey, { ...s, visible: supply }, base, { budget, last, lastNode, menu,
         onIntimateHistory: onResponseBasis ? ids => { intimateIds = ids; } : undefined });
-    if (onResponseBasis) onResponseBasis(responseBasisFor(sourceStore, sourceRecords, chatKey, { through: cutoff, facts: responses,
-        menuIds: [...new Set([...menu.map(m => m.id), ...handovers.map(m => m.id), ...intimateIds,
-            ...rerollCandidates.filter(m => rerollTitles.includes(m.title)).map(m => m.id)])] }));
+    if (onResponseBasis) {
+        const basis = responseBasisFor(sourceStore, sourceRecords, chatKey, { through: cutoff, facts: responses,
+            menuIds: [...new Set([...menu.map(m => m.id), ...handovers.map(m => m.id), ...intimateIds,
+                ...rerollCandidates.filter(m => rerollTitles.includes(m.title)).map(m => m.id)])] });
+        const conditions = stageReceiptBasis(lastNode);
+        if (conditions !== undefined) basis.stageReceipt = { planId: last.id, conditions };
+        onResponseBasis(basis);
+    }
     return brief;
 }
 const SCENE_MESSAGES = 8, SCENE_CHARS = 500;
@@ -5198,7 +5156,7 @@ export function nodeCheckTaken(store, records, chatKey, planId) {
     let node = null;
     node = effectivePlanNode(store, chatKey, plan);
     const refusalHold = refusalState(store, records, chatKey, { through: store.currentMessages(chatKey).at(-1)?.pos ?? -1 }).hold;
-    const menu = store.menuOf(chatKey);
+    const menu = store.menuOf(chatKey).filter(m => !fulfillmentWithdraws(m));
     const bare = t => String(t ?? '').trim();
     const continued = (Array.isArray(node?.口子) ? node.口子 : []).filter(g => g?.处理 === '续' && bare(g.题)).slice(0, 12).map(g => {
         const next = bare(g.续成) ? menu.find(m => m.plan_id === planId && bare(m.title) === bare(g.续成)) ?? null : null;
@@ -5244,7 +5202,7 @@ export function prepMaterial(store, records, chatKey, { library = [], through = 
 export const IMPULSE_LIFE = 6;
 const goalOf = m => { try { return (typeof m?.trig === 'string' ? JSON.parse(m.trig) : m?.trig)?.goal || ''; } catch { return ''; } };
 export function earlyEligible(m, menu, { node = null, players = [], names = [] } = {}) {
-    if (!m || m.status !== 'waiting') return false;
+    if (!m || m.status !== 'waiting' || fulfillmentBlocked(m)) return false;
     const ttl = ttlOf(m);
     let trigger = m.trigger ?? m.trig;
     try { if (typeof trigger === 'string') trigger = JSON.parse(trigger); } catch { return false; }
@@ -5257,16 +5215,20 @@ export function earlyEligible(m, menu, { node = null, players = [], names = [] }
 }
 
 // 两路检查在请求前固定同一快照；迟回包只按当时的锚点写，不能挂到后来消息上。
-export function writeNodeVerdict(store, chatKey, planId, verdict, at) {
+export function writeNodeVerdict(store, chatKey, planId, verdict, at, stageReceipt) {
     const priority = { 转向: 4, 弄断: 4, 算成: 3, 落空: 3, 变了: 2 };
     if (!priority[verdict?.result] || !String(verdict.why ?? '').trim()) return false;
     if (store.lastReadyPlan(chatKey)?.id !== planId || store.lastPlan(chatKey)?.id !== planId) return false;
     const messages = store.currentMessages(chatKey);
     const live = a => a?.fp && Number.isInteger(a.pos) && !!messageIn(messages, a);
     if (!live(at)) return false;
+    if (stageReceipt !== undefined) {
+        const condition = stageAt(store, chatKey, planId, at.pos);
+        if (condition?.basis !== stageReceipt || verdict.result === '算成' && condition.pending) return false;
+    }
     const old = verdictOf(store, chatKey, planId);
     if (old && live(old.at) && (old.at.pos > at.pos || (old.at.pos === at.pos && (priority[old.result] ?? 0) >= priority[verdict.result]))) return false;
-    store.setMeta(`node_verdict:${planId}`, JSON.stringify({ result: verdict.result, why: verdict.why, ...(verdict.thread ? { thread: verdict.thread } : {}), at: { pos: at.pos, fp: at.fp } }));
+    store.setMeta(`node_verdict:${planId}`, JSON.stringify({ result: verdict.result, why: verdict.why, ...(verdict.thread ? { thread: verdict.thread } : {}), at: { pos: at.pos, fp: at.fp }, stageReceipt }));
     return true;
 }
 
@@ -5356,6 +5318,7 @@ export function driveMaterial(store, records, chatKey, { seeds = [], prices = nu
     // 用现成事账判是否仍有效；归并仅接受明确 promise_ref / matter.menu，不采用文字相似度。
     const tl = s.timeline ?? timelineFor(store, records, chatKey, s.messages);
     const pending = foldPending({ records: live, messages: s.messages, menu, timeline: tl, rosterNames: names,
+        receiptRoster: () => store.receiptRosterOf?.(chatKey),
         relation: normalizeRelations(store.relationsOf?.(setupKeyOfChat(store, s.chat))), named: namedParties(s.roster, s.userName) });
     const byRecord = new Map(live.map(r => [r.id, r]));
     for (const p of pending.items.filter(p => ['约定', '钱'].includes(p.kind) && ['排着', '等着', '到了'].includes(p.status))) {
@@ -5404,7 +5367,7 @@ export function sceneMaterial(store, records, chatKey, sources = {}) {
     const menu = store.menuOf?.(chatKey) ?? [], last = s.messages.at(-1);
     const refusalHold = refusalState(store, records, chatKey, { through: last?.pos ?? -1 }).hold;
     const availability = pocketAvailabilityFor(store, records, chatKey, { menu, messages: s.messages, timeline: tl, present: s.present });
-    const offered = menu.filter(m => !refusalHold(m.id) && ['pocket', 'shown'].includes(m.status) && availability.get(m.id)?.allowed !== false && m.held_pos === last?.pos - 1);
+    const offered = menu.filter(m => !fulfillmentBlocked(m) && !refusalHold(m.id) && ['pocket', 'shown'].includes(m.status) && availability.get(m.id)?.allowed !== false && m.held_pos === last?.pos - 1);
     const present = uniq(s.present.filter(n => n && n !== s.userName).map(n => ({ name: n, entry: roleOf(s.roster, n) })))
         .map(({ name, entry }) => {
             const card = members.length ? resolveIdentity(members, name).person : entry;
@@ -5619,6 +5582,11 @@ export async function buildSlot(store, { chatKey, speaker, speakerName, anchor, 
         const mindVersion = plan ? ':mind:' + createHash('sha1').update(nodeProjection(effectivePlanNode(store, chatKey, plan))).digest('hex').slice(0, 16) : '';
         const messages = store.currentMessages(chatKey), scopedMessages = uptoAnchor(messages, anchor), instance = scopedMessages.at(-1)?.sent_at;
         const groupThrough = anchor === 'start' ? -1 : scopedMessages.at(-1)?.pos ?? -1;
+        const dependencies = menu.filter(promiseDependency);
+        const fulfillmentRows = dependencies.length ? playerEntryMenuAt(store, records, chatKey, dependencies, scopedMessages,
+            speaker === CAMERA ? undefined : speakerName, { includeHeld: true, avatar: speaker === CAMERA ? undefined : speaker }) : [];
+        const fulfillmentVersion = fulfillmentRows.length ? ':fulfillment:' + createHash('sha1').update(JSON.stringify(fulfillmentRows
+            .map(m => [m.id, m[PLAN_FULFILLMENT] ?? null]))).digest('hex').slice(0, 16) : '';
         const scopedGroups = records?.eventGroups?.(chatKey, { through: groupThrough });
         const arrangements = records?.eventArrangements?.(chatKey, { through: groupThrough });
         const withdrawals = records?.eventArrangementWithdrawals?.(chatKey, { through: groupThrough });
@@ -5641,7 +5609,7 @@ export async function buildSlot(store, { chatKey, speaker, speakerName, anchor, 
         callGap = speaker === CAMERA ? '' : slotCallGap(messages, { anchor, callAnchor }, scene, messages.findLast(m => m.is_user)?.name);
         const sceneVersion = ':scene-v2:' + createHash('sha1').update(JSON.stringify([scene.person, scene.people.map(p => [p.avatar, p.status, p.way, p.since]), scene.arr,
             ...(scopedGroups?.some(g => g.members.some(m => m.travel)) ? [scene.board?.camera?.place] : []), ...(callGap ? [callGap] : [])])).digest('hex').slice(0, 16);
-        return sceneVersion + (instance ? ':instance:' + createHash('sha1').update(String(instance)).digest('hex').slice(0, 16) : '') + intimateSlotVersion(store, chatKey, (v => v ? ':time:' + v : '')(timeStateFor(store, records, chatKey, scopedMessages).version)) + (playModeOf(store, chatKey) === 'memory' ? ':memory' : '') + (leaks.length ? ':secrets:' + leaks.map(x => `${x.proof}:${x.事}:${x.谁知道了}`).join('|') : '') + arrivalsVersion + causalVersion + mindVersion + conditionVersion + checkVersion + entryVersion + siteVersion + choiceVersion + eventVersion + promiseVersion + refusalVersion + echoVersion + (repair ? `:swipe:${repair}` : '') + (correction ? `:fix:${correction}` : '');
+        return sceneVersion + (instance ? ':instance:' + createHash('sha1').update(String(instance)).digest('hex').slice(0, 16) : '') + intimateSlotVersion(store, chatKey, (v => v ? ':time:' + v : '')(timeStateFor(store, records, chatKey, scopedMessages).version)) + (playModeOf(store, chatKey) === 'memory' ? ':memory' : '') + (leaks.length ? ':secrets:' + leaks.map(x => `${x.proof}:${x.事}:${x.谁知道了}`).join('|') : '') + arrivalsVersion + causalVersion + mindVersion + conditionVersion + fulfillmentVersion + checkVersion + entryVersion + siteVersion + choiceVersion + eventVersion + promiseVersion + refusalVersion + echoVersion + (repair ? `:swipe:${repair}` : '') + (correction ? `:fix:${correction}` : '');
     };
     const stale = { ...shape('', null), pinned: false, mode: 'stale' };
     const retry = () => access.valid()

@@ -5,16 +5,13 @@ import { isRemote } from './arrival.mjs';
 import { amountsIn } from './money.mjs';
 import { sameFloor, sameSource, sameText, sameVersion } from '../extension/source-valid.mjs';
 import { resolveIdentity } from '../extension/sync.mjs';
+import { fresh, hypothetical, negative, uncertain } from './arrangement-source.mjs';
 import { arrangementEvidence, captureArrangement } from './event-arrangements.mjs';
 import { captureRetelling, originalActionQuotes } from './event-retellings.mjs';
 import { cnCount, DAY } from './timescale.mjs';
 
-const uncertain = /据说|听说|猜测|可能|也许|[？?]/;
-const negative = /尚未|并未|还没|没有|不曾|未曾|拒绝|未|没|不/;
-const hypothetical = /如果|要是|假设|倘若/;
 const indefiniteActor = /有人|某人|别人|他人/;
 const missingEvidence = /^(?:还缺|尚缺|缺少|仍缺|缺了|尚需|还要补)(?:一[份张本件])?([\p{Script=Han}A-Za-z0-9-]{2,24})$/u;
-const fresh = /另(?:一|有|起|开|接)|新(?:的一|委托|订单)|第二(?:笔|单|份)/;
 const resuming = /(?:原先|先前|之前|原来)(?:说定|答应|约好|说好|接下|那一?[单笔份])|照旧|照原约(?:定)?|继续(?:履行|办|完成)/;
 const linkageKinds = new Set(['回答', '改掉', '证实', '交代']);
 const sentences = /[。；;！!\n]+/;

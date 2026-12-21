@@ -2,6 +2,7 @@ import { resolveIdentity } from '../extension/sync.mjs';
 import { visibleTo } from './visibility.mjs';
 import { explicitAcceptance, parseAmount } from './money.mjs';
 import { knowsByName } from './records.mjs';
+import { citedSentences, confirmsReceiptRevision, receiptIdentity, receiptProposed, receiptRevision } from './arrangement-receipt.mjs';
 
 const wordSegments = new Intl.Segmenter('zh', { granularity: 'word' });
 const sentences = text => text.match(/[^。！？!?；;\n]+[。！？!?；;]?/gu) ?? [];
@@ -81,7 +82,7 @@ function playerAcceptance(part) {
     return { direct, head: part.slice(0, end), tail };
 }
 
-function confirmationOf({ current, previous, player, rows, roster, messages, scope, revision, quantities, releasesOldCondition, object, objects, people, approvedClause, quoted, exactSource, confirmationEvidence }) {
+function confirmationOf({ current, previous, player, rows, roster, messages, scope, revision, quantities, releasesOldCondition, object, objects, people, approvedClause, quoted, exactSource, confirmationEvidence, receipt }) {
     // 用当事人自己的真实消息确认新条件。相邻、报酬、同人均不能补齐所改条件。
     // 已核原话里若有其他委托的物件，须先排除该对象冲突。
     const later = messages.findLast(message => !message.hidden && message.is_user && message.pos < current.pos);
@@ -108,14 +109,17 @@ function confirmationOf({ current, previous, player, rows, roster, messages, sco
         && !partsOf(sentence).some(part => /[吗么]\s*$/u.test(part))
         && (!otherObjects.length || sentence.includes(object) && !otherObjects.some(other => sentence.includes(other)))
         && !roster.some(person => person.avatar !== current.holder && person.avatar !== 'user'
-            && person.name && sentence.includes(person.name));
+            && person.avatar !== receipt?.avatar && person.name && sentence.includes(person.name));
     if (confirmationEvidence !== undefined) {
         const { claim, source } = confirmationEvidence ?? {};
         if (claim?.判定 !== '明确同意' || claim.原约 !== previous.id || !exactSource(source, later)) return null;
         const sentence = matching(sentences(later.text), text => text.trim() === claim.原句);
         const at = later.text.indexOf(claim.原句);
         if (!sentence || !validSentence(sentence) || at < 0 || at !== later.text.lastIndexOf(claim.原句)
-            || at + claim.原句.length > source.visibleEnd || !supports(claim.条件)) return null;
+            || at + claim.原句.length > source.visibleEnd) return null;
+        if (receipt) return confirmsReceiptRevision(sentence, receipt, playerAcceptance, claim.条件)
+            ? { message: later, recordId: explicit?.id ?? null } : null;
+        if (!supports(claim.条件)) return null;
         const condition = matching(partsOf(sentence), part => approvedClause(part) && supports(part));
         if (!condition || !condition.includes(claim.条件) || sentence.indexOf(claim.条件) !== sentence.lastIndexOf(claim.条件)) return null;
         return { message: later, recordId: explicit?.id ?? null };
@@ -124,6 +128,7 @@ function confirmationOf({ current, previous, player, rows, roster, messages, sco
     // 旧格式只用能直接核定的条件分句。完整肯认保留冒号引语边界。
     const support = matching(sentences(later.text), sentence => {
         if (!validSentence(sentence)) return false;
+        if (receipt) return confirmsReceiptRevision(sentence, receipt, playerAcceptance);
         const parts = partsOf(sentence).map(text => ({
             text, acceptance: playerAcceptance(text), approved: approvedClause(text), supports: supports(text),
         }));
@@ -170,9 +175,25 @@ export function captureArrangement({ current, accepted, rows, events, people, ex
     if (!ownPromise(previous, actor.avatar, player.avatar, roster) || previous.pos >= current.pos) return null;
     const groupId = events.membership.get(previous.id) ?? events.arrangementMembers.get(previous.id);
     const group = events.groups.get(groupId);
-    if (!group || group.superseded || group.parties[0] !== actor.avatar || group.parties[1] !== player.avatar) return null;
-    const scope = conditionOf(previous, current, group.object, quoted, approvedClause, negativeClause);
-    if (!scope) return null;
+    if (!group || group.parties[0] !== actor.avatar || group.parties[1] !== player.avatar) return null;
+    const fullQuotes = row => citedSentences(row, messages.find(message => message.pos === row.pos), quoted(row));
+    const revised = fullQuotes(current);
+    const receiverChange = revised.some(receiptProposed);
+    let receipt, scope;
+    if (receiverChange) {
+        receipt = receiptRevision({ previous, current, object: group.object, party: actor.name, player: player.name,
+            original: fullQuotes(previous), revised });
+        const replacingOrigin = link?.kind === '改掉' && group.originId === previous.id && group.supersededBy === current.id;
+        if (!receipt || group.superseded && !replacingOrigin
+            && !events.arrangements.some(chain => chain.changes.at(-1)?.currentId === previous.id)) return null;
+        const avatar = receiptIdentity(receipt.name, roster, messages.filter(message => message.pos <= current.pos));
+        if (!avatar) return null;
+        receipt = { ...receipt, avatar, player: player.name };
+    } else {
+        if (group.superseded) return null;
+        scope = conditionOf(previous, current, group.object, quoted, approvedClause, negativeClause);
+        if (!scope) return null;
+    }
 
     const replacement = link?.kind === '改掉';
     const change = replacement ? null : matching(closures, row => row.idea_ref === previous.id);
@@ -185,10 +206,10 @@ export function captureArrangement({ current, accepted, rows, events, people, ex
     if (newQuotes.some(quote => objects.some(other => other !== group.object && quote.includes(other)))) return null;
 
     const confirmation = confirmationOf({ current, previous, player, rows, roster, messages, ...scope, object: group.object,
-        objects, people, approvedClause, quoted, exactSource, confirmationEvidence });
+        objects, people, approvedClause, quoted, exactSource, confirmationEvidence, receipt });
     if (!confirmation) return null;
     return { previousId: previous.id, groupId, changeId: change?.id ?? null, link: link?.kind ?? null,
-        confirmation: snapshot(confirmation.message), confirmationId: confirmation.recordId };
+        confirmation: snapshot(confirmation.message), confirmationId: confirmation.recordId, ...(receipt ? { receipt } : {}) };
 }
 
 export function arrangementEvidence(rows, events, { messages, limits, exactSource }) {
@@ -222,19 +243,19 @@ export function arrangementEvidence(rows, events, { messages, limits, exactSourc
             continue;
         }
         proposals.push({ groupId: saved.groupId, previous, current, evidenceIds,
-            confirmation: { ...saved.confirmation, pos: source.pos } });
+            confirmation: { ...saved.confirmation, pos: source.pos }, receipt: saved.receipt });
     }
     const outgoing = Map.groupBy(proposals, proof => proof.previous.id);
     const incoming = Map.groupBy(proposals, proof => proof.current.id);
     const chains = new Map();
     for (const proof of proposals) {
-        const { groupId, previous, current, evidenceIds, confirmation } = proof;
+        const { groupId, previous, current, evidenceIds, confirmation, receipt } = proof;
         if (outgoing.get(previous.id).length !== 1 || incoming.get(current.id).length !== 1) continue;
         const upstream = chains.get(previous.id);
         if ((incoming.has(previous.id) || events.evidence.get(previous.id)?.arrangement) && !upstream) continue;
         if ((members.get(previous.id) ?? events.membership.get(previous.id)) !== groupId) continue;
         const chain = upstream ?? { groupId, originalId: previous.id, changes: [] };
-        chain.changes.push({ previousId: previous.id, currentId: current.id, evidenceIds, confirmation });
+        chain.changes.push({ previousId: previous.id, currentId: current.id, evidenceIds, confirmation, ...(receipt ? { receipt } : {}) });
         chains.delete(previous.id);
         chains.set(current.id, chain);
         members.set(previous.id, groupId);

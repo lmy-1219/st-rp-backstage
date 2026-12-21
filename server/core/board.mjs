@@ -9,7 +9,7 @@ import { awayPlansOf } from './opening.mjs';
 import { arrivalState } from './landing.mjs';
 import { foldState } from './state.mjs';
 import { sameIdentity, resolveIdentity } from './cast.mjs';
-import { activeRoster, isCard } from '../extension/sync.mjs';
+import { activeRoster, boardRemoteWay, isCard } from '../extension/sync.mjs';
 import { presenceAt } from '../extension/presence.mjs';
 import { sourceIn, messageIn, sameText, sameSource } from '../extension/source-valid.mjs';
 import { knockState } from './knock.mjs';
@@ -248,7 +248,8 @@ export function boardAt(input = {}) {
             const from = opener ? Math.max(segment.from, Number(opener.at)) : segment.from;
             // 面板在这一段里标过「在场／远程」：那是对「怎么在」的纠正（前端 boardDecision 同样把远程标记读成这一段的方式）
             const markedWay = personMark && personMark.pos >= segment.from && ['在场', '远程'].includes(markedStatus) ? markedStatus : null;
-            const remote = markedWay === '在场' ? null : ['电话', '消息', '远程'].includes(segment.way) ? (segment.way === '电话' ? '电话' : '消息') : opener ? wayOf(opener) : markedWay ? '消息' : null;
+            const remote = markedWay === '在场' ? null : (markedWay && boardRemoteWay(marked))
+                || (['电话', '消息', '远程'].includes(segment.way) ? (segment.way === '电话' ? '电话' : '消息') : opener ? wayOf(opener) : markedWay ? '消息' : null);
             const met = remote && !markedWay && metInPerson(messages.filter(m => (m.pos ?? 0) >= from), { who: person.name, userName: [...messages].reverse().find(m => m.is_user)?.name ?? null,
                 since: from, others: roster.map(p => p.name), notes: (input.stateNotes ?? []).filter(n => messages.some(m => m.pos === n.pos)) });
             status = remote && !met ? 'remote' : 'present'; way = status === 'remote' ? remote : null;
@@ -273,7 +274,7 @@ export function boardAt(input = {}) {
         // 没卡的人（名册里的面孔）没有隔离区间可写：在不在场只能听面板标记（标「在场／远程」就在，标「不在／外头」就不在）。
         // 这一处在扫描表登记为「另起一套」候选（批 4：面孔的在场记录）。面孔认 face: 前缀（store.memberReaderKind 同一认法），名字碰巧像图片文件名的面孔也算
         const faceOnly = !isCard(person) || String(avatar ?? '').startsWith('face:');
-        if (faceOnly && !segment && ['在场', '远程'].includes(markedStatus)) { status = markedStatus === '远程' ? 'remote' : 'present'; since = personMark.pos; way = status === 'remote' ? '消息' : null; place = status === 'present' ? cameraPlace : null; stage = null; }
+        if (faceOnly && !segment && ['在场', '远程'].includes(markedStatus)) { status = markedStatus === '远程' ? 'remote' : 'present'; since = personMark.pos; way = status === 'remote' ? boardRemoteWay(marked) ?? '消息' : null; place = status === 'present' ? cameraPlace : null; stage = null; }
         // 正在进场／在门口／正在离开（ASK-004、批 4·握手）：后台的意图扩展还没写进区间。只说明、给调度「能不能叫他上来」，不改在不在。
         // 来源被撤（删楼、改稿、叩门作废）时，came/进场/叩门各自的现有核验（cameBasisLive、liveEntry、knockState）先把它剔掉，这里跟着消失。
         const latest = events.filter(e => Number(e.at) <= pos).at(-1);

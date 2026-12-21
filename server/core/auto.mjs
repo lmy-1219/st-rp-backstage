@@ -984,18 +984,23 @@ function leaveChecks(store, records, chatKey, options) {
     const people=ctx.board().people.filter(p=>['present','remote'].includes(p.status) && roster.some(e=>isCard(e)&&e.avatar===p.avatar));
     const asked=reviewsOf(store,chatKey,messages);
     const done=read(store,LEFT(chatKey),[]).filter(d=>!!messageIn(messages,{pos:d.at,fp:d.fp}));   // 判过的离场挂版原字（主件 text）
+    const facts = factInput(store, chatKey);
     return people.map(p=>{
         const avatar=p.avatar;
         const person={...p,avatar};
         const prior=asked.filter(d=>sameIdentity(d,p,roster) && (d.since??null)===(p.since??null)).at(-1);
-        const corrected = messages.filter(m => {
-            let mark; try { mark = typeof m.boardMark === 'string' ? JSON.parse(m.boardMark) : m.boardMark; } catch { return false; }
-            return mark?.people && (Object.hasOwn(mark.people, avatar) || resolveIdentity(roster.filter(e=>e.role!=='不用'), p.name).person?.avatar === avatar && Object.hasOwn(mark.people, p.name));
-        }).at(-1)?.pos;
+        const [corrected, , value] = factBasis({ ...p, through: messages.at(-1)?.pos }, facts).marks.at(-1) ?? [];
+        const manual = corrected >= (p.since ?? 0) && ['在场', '远程'].includes(value?.status ?? value);
         const since=Math.max(prior ? Math.max(num(p.since)??0,(prior.checkedAt??prior.at)+1) : num(p.since)??0, corrected == null ? 0 : corrected + 1);
-        const r=leftAt(messages,p.name,{avatar,userName,status:p.status,way:p.way??null,since,
+        const input = {avatar,userName,status:p.status,way:p.way??null,since,
             others:people.filter(x=>x.name!==p.name&&x.status==='present').map(x=>x.name),roster,relations,
-            remoteNames:people.filter(x=>x.status==='remote').map(x=>x.name),n:options.config?.auto?.remoteQuiet??3});
+            remoteNames:people.filter(x=>x.status==='remote').map(x=>x.name),n:options.config?.auto?.remoteQuiet??3};
+        let r = leftAt(messages, p.name, input);
+        if (manual && p.status === 'remote' && r.left === null) {
+            // 静默仅触发复核。手动区间内已经核实的挂断不被同一轮的静默计数盖过。
+            const explicit = leftAt(messages, p.name, { ...input, n: Infinity });
+            if (explicit.left === true) r = explicit;
+        }
         const pending=prior?.state==='被打发未动' && !messages.some(m=>m.pos>prior.evidenceAt&&isOwn(m,person));
         const settled=prior?.state==='走了' && since>messages.at(-1)?.pos;
         return {p:person,r,prior,pending,settled,done,messages,aliases:callsOf(p.name,{rel:relations?normalizeRelations(relations):null,names}),from:since,
@@ -1034,6 +1039,7 @@ export function leaveDoubts(store, records, chatKey, { present = [], config = nu
 }
 export function answerLeaves(store, chatKey, doubts, verdicts) {
     const messages=live(store.currentMessages(chatKey)), asked=reviewsOf(store,chatKey,messages), gone=[];
+    const facts = factInput(store, chatKey);
     for(const d of doubts) {
         if (!currentSource(store, chatKey, d)) continue;
         const v=verdictFor(store, chatKey, doubts, d, verdicts);
@@ -1049,12 +1055,19 @@ export function answerLeaves(store, chatKey, doubts, verdicts) {
         if(evidence.pos>through || (!legacy && evidence.pos<(d.from??d.since??d.at) && !(state==='被打发未动'&&evidence.pos===d.pendingAt))) continue;
         const last=messages.find(m=>m.pos===through);
         if(!last || (d.throughFp && !sameText(last.fp,d.throughFp))) continue;
-        if (state === '走了' && !completedDeparture(messages.filter(m => m.pos <= through), d.who, {
-            avatar: d.avatar, aliases: d.aliases, status: d.status, at: evidence.pos, quote: legacy ? null : v['引'],
-            roster: store.getCast(setupKeyFor(store, chatKey)) ?? [], remoteNames: d.remoteNames,
-        })) {
-            store.logEvent?.(chatKey, 'auto_left_rejected', { avatar: d.avatar, at: evidence.pos, reason: '引文不能确认本人已经离场，保留待核' });
-            continue;
+        if (state === '走了') {
+            const options = { avatar: d.avatar, aliases: d.aliases, status: d.status, roster: facts.roster, remoteNames: d.remoteNames };
+            const [corrected, , value] = factBasis({ ...d, through: messages.at(-1)?.pos }, facts).marks.at(-1) ?? [];
+            const manual = corrected >= (d.since ?? 0) && ['在场', '远程'].includes(value?.status ?? value);
+            const explicit = !manual || leftAt(messages.filter(m => m.pos <= evidence.pos), d.who, {
+                ...options, since: evidence.pos, n: Infinity,
+            }).left === true;
+            if (corrected >= evidence.pos || !explicit || !completedDeparture(messages.filter(m => m.pos <= through), d.who, {
+                ...options, at: evidence.pos, quote: legacy ? null : v['引'],
+            })) {
+                store.logEvent?.(chatKey, 'auto_left_rejected', { avatar: d.avatar, at: evidence.pos, reason: '引文不能确认本人已经离场，保留待核' });
+                continue;
+            }
         }
         const old=asked.filter(x=>sameFor(store,chatKey,x,d)&&x.state==='被打发未动'&&(x.since??null)===(d.since??null)).at(-1);
         // 指纹只覆盖实际给出的十条窗口；原始依据与已判末条另有锚点核验。
