@@ -1031,7 +1031,10 @@ function finishSlot(store, records, args, opts, { chat, messages, camera, eyes, 
         say(onwardLine({ messages, speaker, name, userName: userName ?? '对方' }));
         say(absentAskLine({ messages, speaker, name, names, present: args.present ?? [] }));
         const taken = { messages: upto, speaker, name, userName: userName ?? '对方', remote: stance?.status === 'remote' };
-        if (taken.remote || canWitness(stance)) say(takenLine(taken));
+        if (taken.remote || canWitness(stance)) {
+            const sees = taken.remote ? undefined : turnSources(store, chatKey, speaker, args.anchor).sees;
+            say(takenLine({ ...taken, sees }));
+        }
     }
     // 这一条的范围（用户 10/2，横向生长）：只写眼前这几分钟，停在对方能接的地方；对方没动，场面不挪、时间不跳。放在最末。
     if (opts.pace?.scope !== false && opts.pace?.lateral !== false && !camera) say(mark(scopeLine({ userName: userName ?? '对方' }), 2));

@@ -1,5 +1,6 @@
 import { ARRANGEMENT_RECEIPT, RECEIPT_CORRECTION, citedSentences, conflictingReceiptText,
     disqualifiesReceipt, receiptIdentity, receiptQualification, receiptResourcesFit } from './arrangement-receipt.mjs';
+import { actualDeliveryText, authorizedDelivery, deliveryActor, deliveryStepProofs, deliveryTerms, frameOf } from './delivery-proof.mjs';
 import { isPrivate, visibleTo } from './visibility.mjs';
 import { acceptedLegacyOverrides } from './response-facts.mjs';
 import { personWord } from './pronoun.mjs';
@@ -311,6 +312,25 @@ const CLAUSE = new RegExp(`${STEP.source}|[，,。．.；;！？!]`);
 const UNFINISHED = /没|未|不(?:曾|会|能|用|要|再|肯|去|把|将|送|带|交|验|签|结)|[要会][把将]|将要|将会|尚待|还要|还需|只差|接下来|明[天早晚日]|后天|届时|等会|待会|拒绝|可能|据说|以为|拟/;
 
 const clausesOf = text => text.split(CLAUSE).map(s => s.trim()).filter(Boolean);
+
+// 交付限制需要知道前后关系，拆分仍用原末步的分界。连写的“先…再”额外留下被原判据略过的先行分句。
+function deliveryClauses(text) {
+    const parts = [];
+    let from = 0, join = '';
+    for (const match of text.matchAll(new RegExp(CLAUSE.source, 'g'))) {
+        const separator = match[0];
+        const first = separator.startsWith('先') && separator.endsWith('再');
+        const stop = first ? match.index + separator.length - 1 : match.index;
+        const part = text.slice(from, stop).trim();
+        if (part) parts.push({ text: part, join });
+        const next = first ? separator.at(-1) : separator.replace(/[\p{P}\s]/gu, '');
+        if (part || next) join = next;
+        from = match.index + separator.length;
+    }
+    const part = text.slice(from).trim();
+    if (part) parts.push({ text: part, join });
+    return parts;
+}
 const statedObject = text => /[把将]([^把将]+)$/.exec(text)?.[1];
 const ARRIVAL = /^(?:送[交到达去]|带[到去])$/;
 const DELIVERY = /^(?:交[给到还]|还给|交付(?:给)?|交货)$/;
@@ -324,11 +344,16 @@ function deliveryAction(clause) {
     return { verb: m[0], before: clause.slice(0, m.index), target, completed: tail.startsWith('了') || tail.endsWith('了') };
 }
 
+function completesTransfer(action, clause, record) {
+    const marked = action.completed || /已(?:经)?(?:[把将][^把将]+)?$/u.test(action.before);
+    return !ON_THE_WAY.test(action.verb) && (marked
+        || HANDED_OVER.test(clause) && (record.type === '做' || action.verb !== '交到'));
+}
+
 const linkedToPromise = (r, x) => x.idea_ref === r.id
     || x.record_links?.some(l => l.to === r.id && ['回答', '证实', '交代'].includes(l.kind));
 
-function confirmsEnd(r, x, end, objects, clauses) {
-    const linked = linkedToPromise(r, x);
+function confirmsEnd(r, x, end, objects, clauses, linked = linkedToPromise(r, x)) {
     if (!objects.length && !linked) return false;
     if (objects.length && termObjects(x).some(key => !objects.includes(key))) return false;
     const aim = deliveryAction(end);
@@ -347,8 +372,7 @@ function confirmsEnd(r, x, end, objects, clauses) {
         const namedSubject = action.before.replace(/已(?:经)?$/, '');
         if (object && object !== actualObject && !(objects.includes(object) && !actualObject && namedSubject === object)) return false;
         if (!object && !objects.every(key => key === (actualObject ?? namedSubject) || key === action.target)) return false;
-        const marked = action.completed || /已(?:经)?(?:[把将][^把将]+)?$/.test(action.before);
-        return !ON_THE_WAY.test(action.verb) && (marked || HANDED_OVER.test(clause) && (x.type === '做' || action.verb !== '交到'));
+        return completesTransfer(action, clause, x);
     });
 }
 
@@ -399,6 +423,7 @@ function sourceClauses(row, { messages, messageOf } = {}) {
     return adopted.length ? evidenceClauses(source.text, adopted) : [];
 }
 const admissibleClause = text => !EXPECTED_HANDOFF.test(text) && !UNFINISHED.test(text);
+const admissibleEnd = evidence => !evidence.some(({ text }) => !admissibleClause(text));
 const ongoing = /(?:正在|开始|刚开始|正要|才动手)/;
 const observesAnother = /^(?:我(?:亲眼)?(?:看见|看到|见到|目睹|听见|听到)|(?:听说|据说))/;
 const remaining = /^(?:还(?:有(?:[零一二两三四五六七八九十几0-9]+[\p{Script=Han}]{1,2})?)?|尚|仍)(?:还|尚|也|都)?(?:没|未|不曾)/u;
@@ -564,7 +589,7 @@ const namesReceiptParty = (label, expected) => sameIdentity({ name: label }, { n
 const receiptTransferFits = (transfer, receipt) => transfer?.object === receipt.object
     && namesReceiptParty(transfer.from, receipt.player) && namesReceiptParty(transfer.to, receipt.name);
 
-function readReceiptClause(text, receipt, narrated) {
+function readReceiptClause(text, receipt, narrated, identifiesCourier = false) {
     if (!admissibleClause(text)) return null;
     const action = RECEIPT.exec(text);
     if (!action) return null;
@@ -575,7 +600,9 @@ function readReceiptClause(text, receipt, narrated) {
     const tail = text.slice(action.index + action[0].length).replace(/^了/u, '').trim();
     const identifiesObject = tail.startsWith('的是');
     const target = identifiesObject ? tail.slice(2).trim() : tail;
-    const transfer = receiptTransfer(target, receipt, narrated, true);
+    const delegate = identifiesCourier && /^(.+?)代(?:为)?(?:交付|交|送交|送)(?:给我)?的(.+)$/u.exec(target);
+    const transfer = receiptTransfer(target, receipt, narrated, true) ?? (delegate
+        ? { from: receiptPerson(delegate[1], receipt.name, narrated), object: delegate[2], to: receipt.name } : null);
     return { transfer, object: transfer?.object ?? target.replace(/^这(?:本|份|件|个)?/u, ''),
         identifiesObject, signed: action[0] === '签收', place: /(?:在|于)(.+?)(?:当面|亲自|亲手)?$/u.exec(prefix)?.[1] ?? null };
 }
@@ -686,13 +713,170 @@ function receiptFor(current, records, context) {
     return handoff.row;
 }
 
+function deliverySource(row, context) {
+    const adopted = messageIn(context.messages ?? [], row);
+    return typeof adopted?.text === 'string' ? adopted : context.messageOf?.(row);
+}
+
+function promisedDeliveryAction(text) {
+    const action = deliveryAction(text);
+    return action && DELIVERY.test(action.verb) ? { ...action, object: deliveryObject(action) } : null;
+}
+
+function restrictedDelivery(row, context) {
+    const source = deliverySource(row, context);
+    const proof = !row.source_unknown && sourceUsable(row, source, context.messages)
+        && (!source || sameIdentity(recordActor(row), messageActor(source))) ? source : null;
+    return deliveryTerms(row, rawOf(row), proof, promisedDeliveryAction, deliveryClauses);
+}
+
+function deliveryParty(name, messages, roster, pos, author = null) {
+    if (sameIdentity(author, { name })) return author;
+    const heard = messages.filter(message => !message.hidden && message.pos <= pos).map(messageActor);
+    const known = resolveIdentity([...roster, ...heard], { name });
+    return known.status === 'ambiguous' ? null : known.person ?? { name };
+}
+
+function deliveryReferences(row) {
+    return [row.idea_ref, ...(row.record_links ?? []).filter(link =>
+        ['回答', '证实', '交代'].includes(link.kind)).map(link => link.to)].filter(id => id != null);
+}
+
+function deliveryFor(promise, agreement, terms, record, records, context, original = promise) {
+    if (terms.blocked || agreement.cond?.money || record.pos <= promise.pos
+        || !agreement.with.some(name => context.same(name, terms.target))) return null;
+    const numbered = termObjects(promise);
+    const promises = new Set(records.filter(row => row.promise).map(row => row.id));
+    const originalIds = new Set([original.id, promise.id]);
+    const related = row => {
+        const references = deliveryReferences(row);
+        const objects = termObjects(row);
+        return !references.some(id => !originalIds.has(id) && promises.has(id))
+            && (references.some(id => originalIds.has(id)) || numbered.length > 0 && numbered.every(key => objects.includes(key)))
+            && objects.every(key => numbered.includes(key));
+    };
+    const qualifiedSource = row => {
+        const message = deliverySource(row, context);
+        return safeActual(row) && row.job_id != null && !row.source_basis && !row.source_unknown
+            && message?.sent_at && !message.hidden && sameIdentity(recordActor(row), messageActor(message))
+            && related(row) ? message : null;
+    };
+    const message = qualifiedSource(record);
+    if (!message) return null;
+    const { target, object } = terms;
+    const adopted = context.messages ?? [];
+    const roster = context.receiptRoster?.() ?? [];
+    const people = [...roster, ...adopted.filter(row => row.pos <= record.pos && !row.hidden).map(messageActor)];
+    const recipient = deliveryParty(target, adopted, roster, promise.pos);
+    if (!recipient) return null;
+    const authoredByRecipient = (row, source) => actsAs(promise, row, target, context)
+        && sameIdentity(messageActor(source), recipient, people);
+    const receipt = { name: target, object };
+    const recipientReports = (row, source) => authoredByRecipient(row, source)
+        ? sourceClauses(row, context).flatMap(({ text, cited }) => {
+            const received = actualDeliveryText(text) && readReceiptClause(text, receipt, false, true);
+            return received && cited && received.object === object ? [{ ...received, part: text }] : [];
+        }) : [];
+    const closeReceipts = recipientReports(record, message);
+    const directAction = (row, source) => {
+        const fromSource = sourceClauses(row, context);
+        if (!fromSource.length || !admissibleEnd(fromSource)) return null;
+        const candidates = fromSource.flatMap(({ text, cited }) => {
+            const action = deliveryAction(text);
+            if (!action || deliveryObject(action) !== object || !DELIVERY.test(action.verb) || !actualDeliveryText(text)) return [];
+            const person = deliveryActor(action, source, people, terms.route);
+            return [{ person, action, part: text, actual: cited && completesTransfer(action, text, row) }];
+        });
+        const [hit] = candidates.filter(({ person, action, actual }) => actual && person && context.same(action.target, target));
+        if (!hit || candidates.some(candidate => !context.same(candidate.action.target, target)
+            || candidate.person && !sameIdentity(candidate.person, hit.person, people))) return null;
+        if (source.speaker !== 'narrator' && !sameIdentity(hit.person, messageActor(source), people)) return null;
+        return { row, person: hit.person, part: hit.part };
+    };
+    const closure = record.type === '了结';
+    const soleReceiptIsValid = closeReceipts.length && !sourceClauses(record, context).some(({ text }) =>
+        !actualDeliveryText(text) && (text.includes(object) || /^(?:其实|实际(?:上)?|但)?(?:我)?(?:还没|没有|未)(?:收到|收妥|签收)/u.test(text)));
+    const proofs = records.filter(row => row.pos > promise.pos && row.pos <= record.pos && !row.superseded_by)
+        .flatMap(row => {
+            const source = qualifiedSource(row);
+            return source ? [{ row, message: source }] : [];
+        }).sort((a, b) => a.row.pos - b.row.pos || a.row.id - b.row.id);
+    const parties = names => names.map(name => deliveryParty(name, adopted, roster, promise.pos, recordActor(promise))).filter(Boolean);
+    const doers = parties(agreement.doers);
+    const receivers = parties(agreement.with);
+    const isDoer = person => doers.some(doer => sameIdentity(person, doer, people));
+    const terminalProof = action => {
+        if (!terms.terminal) return null;
+        const { order, text: end } = terms.terminal;
+        return proofs.find(({ row, message: source }) => {
+            if (row.promise || !['做', '说', '了结'].includes(row.type)
+                || order === 'after' && row.pos < action.row.pos || order === 'before' && row.pos > action.row.pos
+                || row.type === '了结' && row.outcome && row.outcome !== '做了') return false;
+            const evidence = sourceClauses(row, context);
+            if (!admissibleEnd(evidence)) return false;
+            const sameFloor = order && row.pos === action.row.pos;
+            const orderAt = sameFloor ? source.text.indexOf(action.part) : -1;
+            if (sameFloor && orderAt < 0) return false;
+            return evidence.some(({ text, cited }) => {
+                if (!cited) return false;
+                if (sameFloor) {
+                    const stepAt = source.text.indexOf(text);
+                    if (stepAt < 0 || (order === 'after' ? stepAt <= orderAt : stepAt >= orderAt)) return false;
+                }
+                const frame = frameOf(text, source, people);
+                if (!frame || !isDoer(frame.person) && !sameIdentity(frame.person, action.person, people)) return false;
+                // 末步仍查原动作。原引明确的第一人称完成助词留给原末步判词。
+                const lead = text.slice(0, text.length - frame.body.length);
+                const stated = /已(?:经)?/u.test(lead) ? '已' + frame.body : frame.body;
+                return confirmsEnd(promise, row, end, numbered, [stated], true);
+            });
+        })?.row ?? null;
+    };
+    const provesAction = action => {
+        if (!isDoer(action.person) && !authorizedDelivery(terms, action, proofs, doers, receivers, people,
+            adopted.findLast(row => row.is_user && row.pos <= action.row.pos)?.name)) return null;
+        const steps = deliveryStepProofs(terms, action, proofs, people);
+        if (!steps) return null;
+        const signature = terms.signature && proofs.find(({ row, message: source }) => row.pos >= action.row.pos
+            && recipientReports(row, source).some(received => received.signed))?.row;
+        if (terms.signature && !signature) return null;
+        const terminal = terminalProof(action);
+        if (terms.terminal && !terminal) return null;
+        return { steps, signature, terminal };
+    };
+    const direct = directAction(record, message);
+    if (direct && provesAction(direct)) return record;
+    const preceding = proofs.filter(({ row }) => row.pos < record.pos && ['做', '说'].includes(row.type) && !row.promise)
+        .map(({ row, message: source }) => directAction(row, source)).filter(Boolean);
+    const receiptMatches = action => soleReceiptIsValid && closeReceipts.every(({ transfer }) => !transfer || sameIdentity(
+        deliveryParty(transfer.from, adopted, roster, action.row.pos, recordActor(promise)), action.person, people));
+    for (const action of preceding) {
+        if (typeof context.dayOf !== 'function' || !(context.dayOf(action.row.pos) - context.dayOf(promise.pos) <= 2)) continue;
+        const proof = provesAction(action);
+        if (!proof) continue;
+        if (proof.terminal?.id === record.id || !closure && (proof.steps.includes(record.id) || proof.signature?.id === record.id)
+            || closure && receiptMatches(action)) return record;
+    }
+    if (preceding.length || !closure || !soleReceiptIsValid) return null;
+    // 收件者的原话可以直接指认原执行人交付。时间笼统的收条不能替代代办人的实际行动，或把晚到的授权往前挪。
+    return closeReceipts.some(({ transfer, part, place }) => {
+        if (!transfer?.from || transfer.object !== object || !context.same(transfer.to, target)
+            || terms.route && (terms.route.kind !== 'place' || terms.route.label !== place)) return false;
+        const person = deliveryParty(transfer.from, adopted, roster, record.pos, recordActor(promise));
+        return person && isDoer(person) && provesAction({ row: record, person, part });
+    }) ? record : null;
+}
+
 // 明示了结仍按有效原约号接入。转交须由原引证明末步；原约号和摘要不能代替交收。
 export function promiseClosureFits(promise, record, options = {}, records = []) {
-    if (record.outcome !== '做了') return true;
+    if (record.outcome != null && record.outcome !== '' && record.outcome !== '做了') return true;
     if (!safeActual(record)) return false;
-    if (record.job_id == null && !jsonArray(record.quotes).length) return !record.source_unknown;
     const context = { same: (a, b) => a === b, ...options };
     const agreement = promiseOf(promise);
+    const terms = agreement && restrictedDelivery(promise, context);
+    if (terms) return record.idea_ref === promise.id && !!deliveryFor(promise, agreement, terms, record, records, context);
+    if (record.outcome !== '做了') return true;
+    if (record.job_id == null && !jsonArray(record.quotes).length) return !record.source_unknown;
     if (!agreement || ![...agreement.doers, ...agreement.with].some(name => actsAs(promise, record, name, context))) return false;
     const evidence = sourceClauses(record, context);
     const cited = evidence.filter(clause => clause.cited).map(clause => clause.text);
@@ -736,7 +920,10 @@ export function settledByDoing(list, records, options = {}) {
             || !sourceUsable(r, context.messageOf?.(r) ?? messageIn(context.messages ?? [], r), context.messages)) continue;
         const names = [...p.doers, ...p.with];
         const said = dayOf(r.pos), end = promiseEnd(r);
+        const terms = restrictedDelivery(r, context);
         const done = records.find(x => {
+            if (terms) return !x.promise && ['做', '说'].includes(x.type) && dayOf(x.pos) - said <= 2
+                && !!deliveryFor(r, p, terms, x, records, context);
             if (x.pos <= r.pos || !['做', '说'].includes(x.type) || x.promise || !(dayOf(x.pos) - said <= 2)
                 || !p.doers.some(d => actsAs(r, x, d, context))) return false;
             if ([x.idea_ref, ...(x.record_links ?? []).filter(l => ['回答', '证实', '交代'].includes(l.kind)).map(l => l.to)]
@@ -744,7 +931,7 @@ export function settledByDoing(list, records, options = {}) {
             const evidence = sourceClauses(x, context);
             const clauses = evidence.filter(({ text, cited }) => cited && admissibleClause(text) && !contradictedTerms(r, text))
                 .map(clause => clause.text);
-            if (end && evidence.some(({ text }) => !admissibleClause(text))) return false;
+            if (end && !admissibleEnd(evidence)) return false;
             if ((!x.job_id && !jsonArray(x.quotes).length) && !admissibleClause(rawOf(x))) return false;
             if (end) return confirmsEnd(r, x, end, termObjects(r), clauses);
             return ordinaryActionFits(r, x.type, evidence, names);
@@ -757,7 +944,7 @@ export function settledByDoing(list, records, options = {}) {
 // 同一件约定记了好几条（试玩 10/5：四条"明天去老维那儿"，诊所看完了结了一条，另外三条一直挂着"今天要办"）：
 // 只连带完成结果之前说的、执行人有交集、字面很像且物件词和检索词都对得上的约定。
 // settled：约定编号 → 了结记录。旧调用只给消息位置时按默认完成处理。
-export function settledTwins(list, settled, matched = null) {
+export function settledTwins(list, settled, matched = null, accepts = () => true) {
     const of = r => { let p = r.promise; if (typeof p === 'string') { try { p = JSON.parse(p); } catch { p = null; } } return p; };
     const doersOf = r => (Array.isArray(of(r)?.doers) && of(r).doers.length ? of(r).doers : [r.holder_name ?? r.holder]);
     const sameKeys = (a, b) => {
@@ -793,7 +980,7 @@ export function settledTwins(list, settled, matched = null) {
         const objects = new Set(termObjects(r));
         const twin = done.find(c => c.pos > (r.pos ?? 0) && c.objects.size === objects.size
             && [...objects].every(key => c.objects.has(key)) && sameDoer(c.r, r)
-            && overlap(plainOf(c.r.text), plainOf(r.text)) >= 0.4 && sameKeys(c.r, r));
+            && overlap(plainOf(c.r.text), plainOf(r.text)) >= 0.4 && sameKeys(c.r, r) && accepts(r, c.r));
         if (twin) { out.add(r.id); matched?.set(r.id, twin.r.id); }
     }
     return out;
@@ -808,7 +995,15 @@ export function promiseOutcomes(records, options = {}) {
     const results = settledBy(records, options, (promise, close) =>
         !promise[ARRANGEMENT_RECEIPT] || close.outcome !== '做了' || receipts.get(promise.id)?.pos < close.pos);
     const twinOf = new Map();
-    settledTwins(ordinary, results, twinOf);
+    const context = { same: (a, b) => a === b, ...options };
+    settledTwins(ordinary, results, twinOf, (promise, completed) => {
+        const terms = restrictedDelivery(promise, context);
+        if (!terms) return true;
+        if (terms.blocked) return false;
+        const origin = restrictedDelivery(completed, context) ?? promisedDeliveryAction(promiseEnd(completed) ?? '');
+        if (!origin || origin.blocked || origin.object !== terms.object || !context.same(origin.target, terms.target)) return false;
+        return !!deliveryFor(promise, promiseOf(promise), terms, results.get(completed.id), records, context, completed);
+    });
     const pending = ordinary.filter(r => !results.has(r.id) && !twinOf.has(r.id) && !r.refused_by?.length);
     const inferred = settledByDoing(pending, records, options);
     const byId = new Map(records.map(r => [r.id, r]));

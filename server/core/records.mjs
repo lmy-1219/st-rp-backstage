@@ -852,8 +852,15 @@ export function openRecords(db) {
             record.audience = memo('recordAudience', chatKey, () => recordAudienceFor(db, chatKey, setupKeyOf))(record);
             return record;
         };
-        const messageOf = r => q('select s.sent_at, s.hidden, m.text, m.speaker, m.name from chat_seq s join messages m on m.story_id = ? and m.fp = s.fp where s.chat_key = ? and s.pos = ? and s.fp = ?')
-            .get(r.story_id, chatKey, r.pos, r.fp);
+        const messageOf = r => {
+            const message = q(`select s.pos, s.sent_at, s.hidden, m.text, m.speaker, m.name, m.is_user,
+                nullif(coalesce(s.vis, m.vis), 'null') as vis
+                from chat_seq s join messages m on m.story_id = ? and m.fp = s.fp
+                where s.chat_key = ? and s.pos = ? and s.fp = ?`).get(r.story_id, chatKey, r.pos, r.fp);
+            if (!message) return null;
+            const callContext = recordContextsByDb.get(db)?.read(chatKey)?.get(message.pos);
+            return { ...message, extra: { rp_vis: message.vis }, callContext };
+        };
         const dayOf = pos => {
             proofClock ??= recordContextsByDb.get(db)?.clock(chatKey, through ?? Infinity,
                 rows.filter(r => r.type === '时间' && !superseded.has(r.id))

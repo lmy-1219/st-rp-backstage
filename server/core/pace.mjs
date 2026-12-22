@@ -70,15 +70,16 @@ const base = n => String(n ?? '').replace(/[（(][^）)]*[）)]\s*$/, '').trim()
 // 群聊里别的角色的话在模型那头和它自己写过的同一边，它容易当成"自己刚写的"跳过去，只回玩家那句——点名上一条是谁的、说了什么，可以冲他去。
 // 旁白那段里没卡的人说的、做的也算。
 // remote：他是发消息、打电话来的（人不在这儿）——这屋里的话他听不见，不给这一句（用户 10/15：发消息来的人被告知"都看见听见了"，写成了人在屋里接话）
-export function takenLine({ messages, speaker, name, userName = '对方', remote = false }) {
+export function takenLine({ messages, speaker, name, userName = '对方', remote = false, sees = () => true }) {
     if (remote) return null;
     let i = messages.length - 1;
     while (i >= 0 && !messages[i].is_user) i--;
     if (i < 0) return null;
     const seen = new Set();
-    const before = messages.slice(i + 1).filter(m => !m.is_user && m.speaker !== speaker && m.speaker !== 'narrator' && !seen.has(m.speaker) && seen.add(m.speaker));
+    const before = messages.slice(i + 1).filter(m =>
+        !m.is_user && m.speaker !== speaker && m.speaker !== 'narrator' && !seen.has(m.speaker) && sees(m) && seen.add(m.speaker));
     const last = messages.at(-1);
-    const other = last && !last.is_user && last.speaker !== speaker && plain(last.text).trim() ? last : null;
+    const other = last && !last.is_user && last.speaker !== speaker && sees(last) && plain(last.text).trim() ? last : null;
     if (!before.length && !other) return null;
     const head = m => {
         const first = (plain(m.text).split(/(?<=[。！？!?…\n])/).map(s => s.trim()).find(s => /[一-鿿]/.test(s)) ?? '').replace(/^[（(]/, '').replace(/[）)]$/, '');
