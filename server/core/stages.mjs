@@ -194,9 +194,11 @@ export function createStagesAdmin({ home, db = null, fetchImpl = fetch, onKeys =
 
     function setStage(id, v) {
         if (!STAGES.some(s => s.id === id)) bad('没有这个环节');
+        const was = id === 'extract' ? loadConfig(home).stages.extract.model : null;
         patch(raw => {
             const keys = Array.isArray(raw.keys) ? raw.keys : [];
             const ov = { ...(raw.stages?.[id] ?? {}) };
+            const hadEffort = ov.effort;
             // 没选钥匙时，这一格原来写着、钥匙簿里还没有的名字（推荐配置要的那把）留着：面板的下拉里没有它，空着不等于用户要清掉它（杂务窗 9/30：清掉了，名字改对了也补不上）
             if ('key' in v) {
                 const hit = v.key ? keys.find(k => sameKeyName(k?.name, v.key)) : null;
@@ -210,6 +212,8 @@ export function createStagesAdmin({ home, db = null, fetchImpl = fetch, onKeys =
                 else { const n = Number(v[f]); if (!Number.isFinite(n) || n < 0 || n > 1000) bad('单价不对'); ov[f] = n; }
             }
             if ('effort' in v) { if (v.effort && !EFFORTS.includes(v.effort)) bad('没有这个思考档'); if (v.effort) ov.effort = v.effort; else delete ov.effort; }
+            // 记账换了型号、思考档还是原来那个（面板灰掉的下拉也会照交）：那不是给新型号选的，回默认档（T264）
+            if (id === 'extract' && (ov.model || raw.extractor?.model || null) !== was && (!('effort' in v) || v.effort === hadEffort)) delete ov.effort;
             if ('off' in v) { if (id !== 'embed') bad('只有向量能关'); if (v.off) ov.off = true; else delete ov.off; }
             raw.stages = { ...(raw.stages ?? {}), [id]: ov };
             if (!Object.keys(ov).length) delete raw.stages[id];

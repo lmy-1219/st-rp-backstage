@@ -2,12 +2,12 @@ import { freshChain, memberReaderKind } from './store.mjs';
 import { sameText } from '../extension/source-valid.mjs';
 import { callAudienceOf, isPrivate, visibilityTag, visOf, visibleTo } from './visibility.mjs';
 import { activeRoster, isCard, isSelfLabel } from '../extension/sync.mjs';
-import { parseOutput } from './extract-output.mjs';
+import { decodeOutput, parseOutput } from './extract-output.mjs';
 import { SITUATION_RECIPIENT, programMissedMenu, sourceRows, sourceProjection, presenceOpts, presentIn } from './landing.mjs';
 import { boardLoader } from './board.mjs';
 import { menuMatterNeedsResult } from './menu-evidence.mjs';
 import { ARRANGEMENT_RECEIPT, RECEIPT_CORRECTION } from './arrangement-receipt.mjs';
-import { PROMISE_ORIGINAL, promiseClosureFits } from './promises.mjs';
+import { PROMISE_ORIGINAL, RECEIPT_CLAIM, promiseClosureFits } from './promises.mjs';
 import { setupKeyOfChat } from './setup-key.mjs';
 import { captureEventArrangement, captureEventGroupEvidence, eventGroupMember, readEventGroupEvidence } from './event-groups.mjs';
 import { correctionOperation, correctionView, eventCorrectionModel, eventCorrectionVersion as correctionVersion } from './event-corrections.mjs';
@@ -298,6 +298,14 @@ export function decideRecordKnowledge(record, reader, { speakerName, names, sour
     return { allow: true, reason: 'legacy-name' };
 }
 
+// 收件依据只交给 receiptFor：普通输出行里没有这一格。用 Symbol 键，序列化看不到，按行展开复制时仍跟着。
+// 库里的内容解析不了或不是对象时，按没有声明处理，不让整个窗口读不出记录。
+const withReceiptClaim = (claim, row) => {
+    let value = null;
+    try { value = claim ? JSON.parse(claim) : null; } catch {}
+    return value && typeof value === 'object' && !Array.isArray(value) ? Object.assign(row, { [RECEIPT_CLAIM]: value }) : row;
+};
+
 export function openRecords(db) {
     db.exec(SCHEMA);
     let sourceLive = null, sourceReader = null, setupKeyOf = null, refusalBasisForWrite = null;
@@ -323,6 +331,7 @@ export function openRecords(db) {
     try { db.exec('alter table records add column refusal_basis text'); } catch {}
     try { db.exec('alter table records add column refusal_aftermath text'); } catch {}
     try { db.exec('alter table records add column event_group_basis text'); } catch {}
+    try { db.exec('alter table records add column receipt_claim text'); } catch {}
     db.exec("create index if not exists records_refusal_basis on records(story_id) where refusal_basis is not null and status = 'ok'");
     db.exec(`update records as r set source_instance = coalesce((
         select json_object('fp', r.fp, 'pos', s.pos, 'sentAt', s.sent_at, 'sw', s.sw, 'legacy', 1)
@@ -359,13 +368,13 @@ export function openRecords(db) {
     const q = sql => db.prepare(sql);
     const now = () => new Date().toISOString();
     // 记录的写入统一走这里（新写入与重核共用）。
-    const COLUMNS = 'source_instance, story_id, fp, job_id, type, text, about, tense, quotes, todo, todo_kind, fabricated, duration, elapsed, idea_ref, outcome, holder, holder_name, audience, keys, money, relation, wide, faction, standing, clock, unfinished, promise, lasting, known, lesson, life, rep, guess, matter, reach, source_basis, refusal_aftermath, status, reason, created_at';
+    const COLUMNS = 'source_instance, story_id, fp, job_id, type, text, about, tense, quotes, todo, todo_kind, fabricated, duration, elapsed, idea_ref, outcome, holder, holder_name, audience, keys, money, relation, wide, faction, standing, clock, unfinished, promise, lasting, known, lesson, life, rep, guess, matter, reach, source_basis, refusal_aftermath, receipt_claim, status, reason, created_at';
     // 被拦下的记录可能对不上任何一条消息（模型报错了消息号），指纹记成 '-' 照样留痕。
     const valuesOf = (storyId, jobId, r, status, reason, aftermath = null) => [
         r.sourceInstance ? JSON.stringify(r.sourceInstance) : null, storyId, r.fp ?? '-', jobId, r.type ?? '?', r.text ?? '', r.about ?? null, r.tense ?? null,
         JSON.stringify(r.quotes ?? []), r.todo ? 1 : 0, r.todoKind ?? null, r.fabricated ? 1 : 0, r.duration ?? null, r.elapsed ?? null,
         r.ideaRef ?? null, r.outcome ?? null, r.holder ?? '?', r.holderName ?? null, JSON.stringify(r.audience ?? []),
-        r.keys?.length ? JSON.stringify(r.keys) : null, r.money ? JSON.stringify(r.money) : null, r.relation ? JSON.stringify(r.relation) : null, r.wide?.length ? JSON.stringify(r.wide) : null, r.faction ? JSON.stringify(r.faction) : null, r.standing ? 1 : 0, r.clock ? JSON.stringify(r.clock) : null, r.unfinished ? 1 : 0, r.promise ? JSON.stringify(r.promise) : null, r.lasting ? 1 : 0, r.known?.length ? JSON.stringify(r.known) : null, r.lesson ? JSON.stringify(r.lesson) : null, r.life ? JSON.stringify(r.life) : null, r.rep ? JSON.stringify(r.rep) : null, r.guess ? 1 : 0, r.matter ? JSON.stringify(r.matter) : null, r.reach ?? null, r.source_basis ? JSON.stringify(r.source_basis) : null, aftermath?.length ? JSON.stringify(aftermath) : null, status, reason, now()];
+        r.keys?.length ? JSON.stringify(r.keys) : null, r.money ? JSON.stringify(r.money) : null, r.relation ? JSON.stringify(r.relation) : null, r.wide?.length ? JSON.stringify(r.wide) : null, r.faction ? JSON.stringify(r.faction) : null, r.standing ? 1 : 0, r.clock ? JSON.stringify(r.clock) : null, r.unfinished ? 1 : 0, r.promise ? JSON.stringify(r.promise) : null, r.lasting ? 1 : 0, r.known?.length ? JSON.stringify(r.known) : null, r.lesson ? JSON.stringify(r.lesson) : null, r.life ? JSON.stringify(r.life) : null, r.rep ? JSON.stringify(r.rep) : null, r.guess ? 1 : 0, r.matter ? JSON.stringify(r.matter) : null, r.reach ?? null, r.source_basis ? JSON.stringify(r.source_basis) : null, aftermath?.length ? JSON.stringify(aftermath) : null, r.receiptClaim ? JSON.stringify(r.receiptClaim) : null, status, reason, now()];
     const hasRefusalBases = chatKey => !!q("select 1 from chats c join records r on c.story_id = r.story_id where c.key = ? and r.refusal_basis is not null and r.status = 'ok' limit 1").get(chatKey);
     const insertRecord = () => q(`insert into records(${COLUMNS}) values (${COLUMNS.split(',').map(() => '?').join(', ')})`);
     // 同一段里接上的、了结的（extract.verify 存的是那条在 accepted 里的位置）：落账后换成记录号。
@@ -745,7 +754,7 @@ export function openRecords(db) {
         const { rows, bases, boundTargets } = sourceRows(db, chatKey, { status, type, through: through ?? Infinity, rawBasis, excludeRefusalProjection });
         if (basisDetails) Object.assign(basisDetails, { bases, boundTargets });
         const copies = memo('legacyMenuCopies', chatKey, () => legacyMenuCopies(db, chatKey));
-        const out = rows.filter(r => !copies.has(r.id)).map(({ event_group_basis, ...r }) => ({ ...r, quotes: JSON.parse(r.quotes), audience: JSON.parse(r.audience), keys: r.keys ? JSON.parse(r.keys) : [], money: r.money ? JSON.parse(r.money) : null, relation: r.relation ? JSON.parse(r.relation) : null, clock: r.clock ? JSON.parse(r.clock) : null, wide: r.wide ? JSON.parse(r.wide) : [], faction: r.faction ? JSON.parse(r.faction) : null, promise: r.promise ? JSON.parse(r.promise) : null, known: r.known ? JSON.parse(r.known) : [], lesson: r.lesson ? JSON.parse(r.lesson) : null, life: r.life ? JSON.parse(r.life) : null, rep: r.rep ? JSON.parse(r.rep) : null, matter: r.matter ? JSON.parse(r.matter) : null })).filter(r => rawBasis || (liveSource(r.known, chatKey, check) && (!r.source_basis || !check || check(r.source_basis))));
+        const out = rows.filter(r => !copies.has(r.id)).map(({ event_group_basis, receipt_claim, ...r }) => withReceiptClaim(receipt_claim, { ...r, quotes: JSON.parse(r.quotes), audience: JSON.parse(r.audience), keys: r.keys ? JSON.parse(r.keys) : [], money: r.money ? JSON.parse(r.money) : null, relation: r.relation ? JSON.parse(r.relation) : null, clock: r.clock ? JSON.parse(r.clock) : null, wide: r.wide ? JSON.parse(r.wide) : [], faction: r.faction ? JSON.parse(r.faction) : null, promise: r.promise ? JSON.parse(r.promise) : null, known: r.known ? JSON.parse(r.known) : [], lesson: r.lesson ? JSON.parse(r.lesson) : null, life: r.life ? JSON.parse(r.life) : null, rep: r.rep ? JSON.parse(r.rep) : null, matter: r.matter ? JSON.parse(r.matter) : null })).filter(r => rawBasis || (liveSource(r.known, chatKey, check) && (!r.source_basis || !check || check(r.source_basis))));
         const audience = memo('recordAudience', chatKey, () => recordAudienceFor(db, chatKey, setupKeyOf));
         for (const r of out) r.audience = audience(r);
         if (status !== 'ok') return out;
@@ -943,7 +952,11 @@ export function openRecords(db) {
                 });
                 return i < 0 ? null : existing.splice(i, 1)[0];
             };
-            const values = (r, status, reason) => valuesOf(storyId, jobId, r, status, reason);
+            // 重核拿到的行认不出回包是否修补过，回到存下的原始输出上看；收件依据以这次重核为准，不沿用旧值。
+            const storedRaw = q('select raw from extract_jobs where id = ?').get(jobId)?.raw;
+            let repaired = false;
+            try { repaired = storedRaw != null && decodeOutput(storedRaw).repaired; } catch {}
+            const values = (r, status, reason) => valuesOf(storyId, jobId, repaired ? { ...r, receiptClaim: null } : r, status, reason);
             const insert = insertRecord();
             const update = q(`update records set ${COLUMNS.split(',').map(c => `${c.trim()} = ?`).join(', ')} where id = ?`);
             const unchanged = new Set(), keepLinks = new Map();

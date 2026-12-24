@@ -8,6 +8,7 @@ import { personWord } from './pronoun.mjs';
 // 规划写了"来由"（这件事背后是怎么回事）：有人追查时交给镜头一截；规划看得见还没下文的这些，好排后续。
 // 局势传到主角这边的消息也算一件（situation.deliverDue 记的时候就标上）。
 import { entryOf, reachedFor, weakPair, WORLD, ifSunkOf, ifTakenOf } from './planner.mjs';
+import { promiseDependency } from './plan-fulfillment.mjs';
 import { plainOf } from './promises.mjs';
 import { knowsByName } from './records.mjs';
 import { choseBeforeMissed } from './refusal-dependencies.mjs';
@@ -149,7 +150,8 @@ export function settleMatters({ store, records, chatKey, storyId, messages, pres
         // 当着人拿出来的（T140b）：菜单命中只说明这件被递出、被认出过，不说明计划里写的露面、应答、知情真在正文里发生了。
         // 这件"碰上的事"只由记账核过、绑在这件上的实际记录本身来当（它有自己的引文、出处、谁知道；删稿改稿跟着撤），
         // 这里不再照抄计划补记"碰上了""牵头的""那时知道的"；牵头的人自己做的、说的，那条实际记录本来就在他名下。
-        if (!own || have.has(m.id)) continue;
+        // 只为办成原约的场外安排，递出或露面本身不能证明那些动作发生了。
+        if (!own || have.has(m.id) || promiseDependency(m)?.relation === '只为办成') continue;
         const holderName = m.who;
         const audience = [m.who];
         const text = `${m.who}这段时间自己碰上过：${m.surface ?? m.title ?? ''}${m.respond ? `——${m.respond}` : ''}`.slice(0, 240);

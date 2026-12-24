@@ -18,7 +18,8 @@ import { diceLines } from './dice.mjs';
 import { PULSE_HEADING, pulseLines, romancePulse } from './pulse.mjs';
 import { profileParts } from './profile.mjs';
 import { RETIRES_POCKET, hisReply } from './store.mjs';
-import { evaluationState, VERIFY_VETO, supplyVerdict, ECHO_PREDECESSOR_MISSING, units, mainScene, fulfillmentBlocked, PLAN_FULFILLMENT } from './plan-supply.mjs';
+import { OPTIONAL_WAIT, OPTIONAL_WAIT_PLAN, optionalWaitAll, optionalWaitChanges, optionalWaitClaim, optionalWaitClaimLine, optionalWaitLines, optionalWaitRelated, packOptionalWait, sentOptionalWaitMaterial } from './optional-wait.mjs';
+import { candidateBlocked, optionalWaitBlocked, evaluationState, VERIFY_VETO, supplyVerdict, ECHO_PREDECESSOR_MISSING, units, mainScene, fulfillmentBlocked, PLAN_FULFILLMENT } from './plan-supply.mjs';
 import { scaleOf, scaleNote, DAY, cnCount } from './timescale.mjs';
 import { paceOf, paceNote, spreadLine } from './tempo.mjs';
 import { dateIn, dayNumber, internalDayOf, internalDayOfDate } from './timeline.mjs';
@@ -34,7 +35,8 @@ import { namedTravelSubjectIn, travelEncounterAction } from './event-groups.mjs'
 import { planTravelNoticeId } from './event-material.mjs';
 import { ARRANGEMENT_RECEIPT, receiptIdentity, receiptPromiseRecipient, stageReceiptCondition } from './arrangement-receipt.mjs';
 import { STAGE_RECEIPT, stageReceiptDeclarations, verifiedStageReceiptNode } from './stage-receipt.mjs';
-import { promiseRelationOf, promiseVersion } from './plan-fulfillment.mjs';
+import { stageEvidenceReader } from './stage-evidence.mjs';
+import { promiseDependency, promiseRelationOf, promiseVersion } from './plan-fulfillment.mjs';
 
 export { evaluationState, VERIFY_VETO, isVerifyVeto, supplyVerdict, SUPPLY_EXHAUSTED, ECHO_PREDECESSOR_MISSING, units, mainScene, EXPIRY_REVIEW } from './plan-supply.mjs';
 
@@ -251,11 +253,13 @@ export const TURN_CHECK_SYSTEM = [
     "五、刚发生的事里有没有会在外头发酵的（闹大了）——当众亮了身份、报了名号；动了手、伤了人、死了人；得罪了有来头的人或一伙人；放了狠话；大笔钱进出；被不该看见的人看见了；有人说要把话传出去。会有人听说、会有人找上门、会引来反应的才算；两个人关起门说的话、日常小事不算。",
     "六、对【逐件核对】里每一件，按已经发生的原话答：还成立／前提没了／演过了／办完了／拿不准。办完了优先于演过了：要引原话，严格对上这件事的对象、动作和收尾；收尾模糊、否定、打算、同人同线都不足以认办完。演过了只表示正文露过面，剩余应答照交。露面条件空着表示没有露面门槛，不因此认已露面、已办完或其他条件通过。前提没了包括承诺改了、换了办法、对象换了，以及持续条件被推翻或时效写的“直到”已经发生；只是还没到时候不算。还成立要有正向依据，覆盖前提、持续条件及结束条件，不能因为没看到反证就答还成立。每件都引本次给出的原话；漏掉、材料不足、冲突不能确认的答拿不准。另对【心事与开口条件】逐条答已说出／机会已到过／还成立／拿不准，也引原话；机会已到只撤原来等待机会的那截，不表示话已说出，不替角色决定要说。已说出优先于仅机会已到过。引用【玩家已确认的事实】时带给出的事实编号和原文，按它的范围、谁知道核；有效确认优先于模型候选、角色猜测和冲突的新回忆。只处理严格对上的对象，不因一个物件已取回就关闭其他事。",
     "七、【各人心里的缘由】里哪条出发点已经被刚发生的事或聊天里已发生的事带过去了（缘由过了）？例如说“还没”“不肯”“气对方不来”的那件事已经当面说开、问过答过或办了；只是仍挂在心上、还没解决的不算，拿不准就算没过。",
-    "八、这一段的收束标志已经在正文里发生了吗（算成）？逐字对照【怎样算成】和已发生的事实；打算、承诺、候选不算，只有一条支线办成不等于整段算成。拿不准就算没有。",
+    "八、这一段的收束标志已经在正文里发生了吗（算成）？逐字对照【怎样算成】和已发生的事实；条件是双方谈妥时，核对本人明确同意同一项。收到、提议和打算不算谈妥，谈妥不代表履行或付清。只有一条支线办成不等于整段算成，切换焦点也不能代替全段条件。拿不准就算没有。",
     "只按原话判断，不猜。候选、心事和目标的核对拿不准就按各自约定留未知；“没有”、空白不算还成立。节点修订只写目标、线、心事、假设：哪格、材料给的稳定编号、现在、原话依据。线只答还在或暂停；假设只答还在、被推翻或拿不准；心事只写状态与机会原话。目标现在只写布尔值，且与目标还在一致；没有证据就不写目标修订。不改关系或其他格。其余布尔判断拿不准按没有，沿用原八问。只输出下面形状的 JSON，没有的数组给空数组。",
+    "对本次阶段判断用到的事实，有编号时在阶段引用里逐项抄完整原句，保留说话人原意、限定和否定。仅拒绝一个办法时按拒绝范围核，暂时受阻或还有等效途径时保留原方向；查明必要条件已无法恢复、没有合法替代，或已实际失败，再按原来判断处理。已办成的事和独立义务各按自己的依据核。没有可引的编号原话就省去阶段引用。",
     "{",
     "  \"算成\": false,",
     "  \"算成依据\": \"\",",
+    "  \"阶段引用\": [{\"记录\":1,\"原文\":\"本次实际用到的完整原句\"}],",
     "  \"转向\": false,",
     "  \"弄断\": false,",
     "  \"变了\": true,",
@@ -312,8 +316,9 @@ function verificationPromptNode(node, verification) {
     }
     return node;
 }
-export function turnCheckPrompt({ node = null, reserve = [], main = [], ideas = [], others = [], changes = [], acts = [], outside = [], waiting = [], completed = [], onEvidence = null, verification = null }) {
+export function turnCheckPrompt({ node = null, reserve = [], main = [], ideas = [], others = [], changes = [], acts = [], outside = [], waiting = [], completed = [], onEvidence = null, verification = null, stageCheck = null }) {
     node = verificationPromptNode(node, verification);
+    const offerStageEvidence = stageEvidenceReader(stageCheck);
     const cut = (t, n) => {
         const text = Array.isArray(t) ? partsText(t) : String(t ?? '');
         const clipped = text.length > n ? `${text.slice(0, n)}…` : text;
@@ -330,10 +335,15 @@ export function turnCheckPrompt({ node = null, reserve = [], main = [], ideas = 
             verification.sentHistory.push({ ...r, raw_text: r.raw_text ?? r.text, [TEXT_PARTS]: parts });
         return partsText(parts);
     };
-    const render = r => (strings, ...values) => material(r, strings.flatMap((text, i) => [
-        { text, sources: materialSources(r) },
-        ...(i < values.length ? Array.isArray(values[i]) ? values[i] : [{ text: String(values[i]), sources: materialSources(r) }] : []),
-    ]));
+    const render = (r, numbered = false, numberStageLine = false) => (strings, ...values) => {
+        const parts = strings.flatMap((text, i) => [
+            { text, sources: materialSources(r) },
+            ...(i < values.length ? Array.isArray(values[i]) ? values[i] : [{ text: String(values[i]), sources: materialSources(r) }] : []),
+        ]);
+        const text = material(r, parts);
+        const offered = (numbered || numberStageLine) && offerStageEvidence(r, parts, text, numberStageLine);
+        return offered && numberStageLine ? `[记录${r.id}] ${text}` : text;
+    };
     const valueParts = (r, value) => [{ text: String(value ?? ''), sources: materialSources(r) }];
     const stageHeading = [{ text: '【眼下这个阶段】', sources: materialSources(node) }];
     if (node) material(node, stageHeading);
@@ -348,18 +358,18 @@ export function turnCheckPrompt({ node = null, reserve = [], main = [], ideas = 
             `焦点：${node?.焦点 ?? '（没有）'}`, '【可修订的线】', ...rowsOrNone((node?.核验条目?.线 ?? node?.线 ?? []).map(x => JSON.stringify(x))),
             '【节点假设】', ...rowsOrNone((node?.核验条目?.假设 ?? node?.假设 ?? []).map(x => JSON.stringify(x)))]
             : [node?.目标 ? `目标：${node.目标}` : '（还没有阶段规划）', ...(node?.线 ?? []).map(l => `· ${l.名}：${l.走向}`)]),
-        ...(node?.算成 ? [`【怎样算成】${node.算成}`, '【这一段已发生的事实】', ...completed.slice(-60).map(t => render(t)`${cut(recordParts(t), 240)}`)] : []),
+        ...(node?.算成 ? [`【怎样算成】${node.算成}`, '【这一段已发生的事实】', ...completed.slice(-60).map(t => render(t, false, true)`${cut(recordParts(t), 240)}`)] : []),
         ...(node?.局面 ? [`规划时看的局面：${cut(node.局面, 500)}`] : []),
         ...(node?.关系?.length ? ['规划时各人的关系：', ...node.关系.map(r => `· ${r.谁}对${r.对谁}：${cut(r.现在, 120)}`)] : []),
         ...(node?.往后?.length ? ['规划时想的往后：', ...node.往后.map(x => `· ${cut(x, 120)}`)] : []),
         ...(reasons.length ? ['', '【各人心里的缘由】', ...reasons.map(r => `· [心${r.id}] ${r.who}：${cut(r.why, 120)}`)] : []),
         '', '【这一局备着的线】', ...(reserve.length ? reserve.map(x => render(x)`· ${x.名}：${sliceParts(valueParts(x, x.内容 ?? ''), 160)}`) : ['（没有）']),
         ...(main.length ? ['', '【主线（只当主题）】', ...main.map(x => render(x)`· ${x.名}：${sliceParts(valueParts(x, x.内容 ?? ''), 120)}`)] : []),
-        '', '【玩家刚提出的想法、刚说的话】', ...(ideas.length ? ideas.map(r => render(r)`· [${r.id}] ${recordParts(r)}${r.quotes?.length ? `（原话：${r.quotes.join('……')}）` : ''}`) : ['（没有）']),
-        ...(others.length ? ['', '【别的角色刚起的念头】', ...others.map(r => render(r)`· [${r.id}] ${r.holder_name ?? r.holder}：${recordParts(r)}${r.quotes?.length ? `（原话：${r.quotes.join('……')}）` : ''}`)] : []),
-        ...(changes.length ? ['', '【刚发生的变化】（关系、一直算数的改变）', ...changes.map(r => render(r)`· [${r.id}] ${r.holder_name ?? r.holder}：${recordParts(r)}${r.relation?.now ? `（现在：${r.relation.now}）` : ''}`)] : []),
+        '', '【玩家刚提出的想法、刚说的话】', ...(ideas.length ? ideas.map(r => render(r, true)`· [${r.id}] ${recordParts(r)}${r.quotes?.length ? `（原话：${r.quotes.join('……')}）` : ''}`) : ['（没有）']),
+        ...(others.length ? ['', '【别的角色刚起的念头】', ...others.map(r => render(r, true)`· [${r.id}] ${r.holder_name ?? r.holder}：${recordParts(r)}${r.quotes?.length ? `（原话：${r.quotes.join('……')}）` : ''}`)] : []),
+        ...(changes.length ? ['', '【刚发生的变化】（关系、一直算数的改变）', ...changes.map(r => render(r, true)`· [${r.id}] ${r.holder_name ?? r.holder}：${recordParts(r)}${r.relation?.now ? `（现在：${r.relation.now}）` : ''}`)] : []),
         ...(outside.length ? ['', '【镜头外刚有的动向、传开】（局势推演刚记下的；看它让规划设想的局面还成不成立——"变了"）', ...outside.map(t => render(t)`· ${cut(recordParts(t), 160)}`)] : []),
-        ...(acts.length ? ['', '【这一轮各人做的、说的】（在场＝当时看见听见的人）', ...acts.map(r => render(r)`· [${r.id}] ${r.holder_name ?? r.holder}：${cut(recordParts(r), 160)}（在场：${[...new Set([r.holder_name, ...(r.audience ?? [])].filter(Boolean))].join('、')}）`)] : []),
+        ...(acts.length ? ['', '【这一轮各人做的、说的】（在场＝当时看见听见的人）', ...acts.map(r => render(r, true)`· [${r.id}] ${r.holder_name ?? r.holder}：${cut(recordParts(r), 160)}（在场：${[...new Set([r.holder_name, ...(r.audience ?? [])].filter(Boolean))].join('、')}）`)] : []),
         ...(!verification && waiting.length ? ['', '【还等着的事和它们的前提】（后台排着、还没拿出来的；前提＝这件事成立靠的什么还没变——看刚发生的事有没有让它不成立了）',
             ...waiting.map(w => render(w)`· [事${w.id}] ${w.who}「${w.title}」：${cut(valueParts(w, w.premise ?? ''), 120)}`)] : []),
         ...(verification ? ['', '【逐件核对】（后台排着、在口袋里，以及已经露面但应答还没交的；逐件核已经发生的事，不把候选当事实）',
@@ -371,11 +381,20 @@ export function turnCheckPrompt({ node = null, reserve = [], main = [], ideas = 
             '【心事与开口条件】（这是本人候选处置；已说出、机会已到过、仍未说清分开核）', ...verification.hearts.map(h => JSON.stringify({ 编号: h.编号, 谁: h.谁, 对谁: h.对谁, 事: h.事, 处置: h.处置, 为什么: h.为什么,
                 开口条件: h.开口条件, 说的场合: h.说的场合, 以前核验: h.状态 ?? '未核', 相关历史记录: verification.history.filter(r => r.holder_name === h.谁 || r.audience?.includes(h.谁)).map(r => r.id) })),
             '【与这些对象相关的已发生原话】（可早于本规划；只取当前分支、检查截止前、实际给出的证据）',
-            ...rowsOrNone(verification.history.map(r => render(r)`[记录${r.id}] ${r.holder_name ?? r.holder}：${recordParts(r)}（谁看见或听见：${(r.audience ?? []).join('、')}）`)),
+            ...rowsOrNone(verification.history.map(r => render(r, true)`[记录${r.id}] ${r.holder_name ?? r.holder}：${recordParts(r)}（谁看见或听见：${(r.audience ?? []).join('、')}）`)),
             '【玩家已确认的事实】（只列已确认开局单中常驻为 true、且不是“某人记得的版本”的前史；空表不代表事实不存在）',
             ...verification.facts.map(f => JSON.stringify({ 编号: f.id, 原前史序号: f.index, 开局单版本: f.setupVersion, 事: f.text, 作用范围: f.scope, 谁知道: f.knownBy })),
             PLAYER_FACT_NOTE, REVISION_NOTE, VERIFICATION_NOTE] : []),
-    ].join('\n');
+    ].concat(optionalWaitReviewLines(verification)).join('\n');
+}
+
+function optionalWaitReviewLines(snapshot) {
+    if (!snapshot?.optionalMaterial?.length) return [];
+    const pack = packOptionalWait(snapshot.optionalMaterial, snapshot.menu.flatMap(m => m[OPTIONAL_WAIT]?.claim ? [{ claim: m[OPTIONAL_WAIT].claim, own: m }] : []));
+    if (!pack.entries.length) return [];
+    const lines = optionalWaitLines(pack.rows, true);
+    snapshot.sentOptionalWait = sentOptionalWaitMaterial(lines.join('\n'), pack.rows);
+    return [...lines, ...pack.entries.map(optionalWaitClaimLine)];
 }
 
 function expiryReviewLines(expiries) {
@@ -395,6 +414,12 @@ export function turnWorth({ ideas = [], others = [], changes = [], acts = [], ou
     if (!loud.length) return { worth: false, why: ideas.length ? '玩家随口说的，没有拿主意的字眼' : acts.length ? '做的事里没有闹大的字眼' : '没有新的' };
     if (Number.isFinite(Number(actsAt)) && lastPos - Number(actsAt) < every) return { worth: false, why: `只因做的事而问的才隔了 ${lastPos - Number(actsAt)} 条（要隔够 ${every} 条）` };
     return { worth: true, why: '做的事里有闹大的字眼', actsOnly: true };
+}
+
+function stageReferencesOf(strict, raw, text) {
+    if (strict && Object.hasOwn(strict, '阶段引用')) return { stageReferences: strict.阶段引用 };
+    // 旧答仍按原协议读取；修过格式的新引用不能借旧协议落判。
+    return !strict && (raw && Object.hasOwn(raw, '阶段引用') || /["“]阶段引用["”]\s*:/u.test(text)) ? { stageReferences: null } : {};
 }
 
 export function parseTurnCheck(text) {
@@ -417,8 +442,9 @@ export function parseTurnCheck(text) {
         return match ? Number(match[1]) : 0;
     }).filter(n => Number.isSafeInteger(n) && n > 0))];
     const stale = staleIds.length ? { ids: staleIds, why: typeof raw?.['缘由依据'] === 'string' ? raw['缘由依据'].trim().slice(0, 200) : '' } : null;
-    return { target: typeof strict?.目标还在 === 'boolean' ? strict.目标还在 : null,
+    return { ...stageReferencesOf(strict, raw, m?.[0]), target: typeof strict?.目标还在 === 'boolean' ? strict.目标还在 : null,
         ...(strict && Object.hasOwn(strict, '引用') ? { 引用: strict.引用, 解释: strict.解释 } : {}),
+        ...(strict?.邀约复核 !== undefined ? { optionalWait: strict.邀约复核 } : {}),
         checks: Array.isArray(strict?.候选) ? strict.候选 : [], heartChecks: Array.isArray(strict?.心事核对) ? strict.心事核对 : [], revisions: Array.isArray(strict?.节点修订) ? strict.节点修订 : [],
         done: strict?.['算成'] === true && !!doneWhy, doneWhy, turn: raw?.['转向'] === true, broke: raw?.['弄断'] === true, shift: raw?.['变了'] === true, thread: typeof raw?.['对得上'] === 'string' ? raw['对得上'].slice(0, 40) : '', why: typeof raw?.['依据'] === 'string' ? raw['依据'].slice(0, 300) : '', idea, loud, ...(gone ? { gone } : {}), ...(stale ? { stale } : {}) };
 }
@@ -439,7 +465,8 @@ export function verificationSnapshot(store, records, chatKey, planId, through = 
     // 新近变化仍能触发旧转向检查；是否额外补进历史段与是否触发检查分别决定。
     const recent = visible.filter(r => r.pos > (plan?.anchor_pos ?? -1) && ['想法', '说', '做', '钱', '关系', '改变'].includes(r.type)).slice(-60);
     const facts = confirmedFacts(store, chatKey).filter(f => f.objective);
-    const snapshot = { chatKey, planId, requested: store.lastPlan(chatKey)?.id, node, nodeText: plan?.node, nodeBasis: nodeBasis(node, store, chatKey, planId), messages, menu, catalog, hearts, history, recent, facts, evidenceRecords: visible,
+    const optionalMaterial = menu.some(m => m[OPTIONAL_WAIT]?.claim) ? optionalWaitAll(store.optionalWaitMaterial?.(chatKey, through)) : null;
+    const snapshot = { chatKey, planId, optionalMaterial, requested: store.lastPlan(chatKey)?.id, node, nodeText: plan?.node, nodeBasis: nodeBasis(node, store, chatKey, planId), messages, menu, catalog, hearts, history, recent, facts, evidenceRecords: visible,
         correction: correctionRev(store, chatKey), through: messages.at(-1)?.pos ?? -1 };
     return selection ? selectVerification(snapshot, { state: evaluationState(store, chatKey), ...selection }) : snapshot;
 }
@@ -456,7 +483,7 @@ export function signalEvaluation(store, chatKey, signal) {
 }
 const vetoed = (m, opts) => supplyVerdict(m, opts).state === '否决';
 // 返回布尔照旧：可供或未知 → true。合同件／开着核验时，否决的不交付（已露面待应答的照旧交后半截）；其余件照旧不看核验。
-export const deliveryVerified = (store, chatKey, m, exhausted = null) => !fulfillmentBlocked(m)
+export const deliveryVerified = (store, chatKey, m, exhausted = null) => !candidateBlocked(m)
     && (!(m.contract === 1 || evaluationState(store, chatKey).enforce) || m.status === 'shown' || !vetoed(m, { exhausted }));
 export const facesForItems = (faces, items) => faces.filter(f => items.some(m => m.who === f.name || JSON.stringify(m).includes(f.name)));
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -464,7 +491,9 @@ const digest = value => createHash('sha256').update(JSON.stringify(value)).diges
 // 节点修订、确认事实、场面（日子、时段、地点、在场的人等）变了。所以核验耗尽（同一依据下失败到上限）要等依据变了才重新核，不是来一楼就重新核。
 // 全局材料只收相关人物的历史和新近变化；每件再带自己的同件关联记录（结构字段改了也算），无关旧记录改删不重开别件的预算。
 const itemBasis = (m, snapshot) => [menuEvidenceVersion(m), m.ttl, m.ready_day,
-    menuLinkedRecords(m, snapshot.evidenceRecords ?? snapshot.history).map(menuRecordVersion)];
+    menuLinkedRecords(m, snapshot.evidenceRecords ?? snapshot.history).map(menuRecordVersion),
+    // 只计有关记录：无关记录不重置无结论的累计次数。
+    ...(m[OPTIONAL_WAIT]?.claim ? [m[OPTIONAL_WAIT].claim, optionalWaitRelated(snapshot.optionalMaterial ?? [], m[OPTIONAL_WAIT].claim, m).map(row => row.编号)] : [])];
 export function evaluationBasis(snapshot, scene = {}, { includeStageReceipt = true } = {}) {
     return digest([snapshot.planId, snapshot.requested, snapshot.nodeBasis, snapshot.correction, snapshot.facts,
         [...new Map([...snapshot.history, ...(snapshot.recent ?? [])].map(r => [r.id, r])).values()].map(r => [menuRecordVersion(r), partsText(recordParts(r)), partsSources(recordParts(r))]),
@@ -514,9 +543,19 @@ export function firstVerificationDue(agenda, state, basis) {
     if (state.checked === basis && !Object.keys(state.verification ?? {}).length) return false;
     return agenda.some(x => x.due && !x.previous?.attempted);
 }
+const optionalWaitFitsAlone = (snapshot, entry) => packOptionalWait(snapshot.optionalMaterial ?? [], [entry]).entries.length === 1;
 // 先让冷却、耗尽和已知项让位，再限制请求大小；三个宿主共用同一批编号。
 export function selectVerification(snapshot, { scene = {}, state = {}, keys, nowMs = Date.now() } = {}) {
-    const items = askableAgenda(verificationAgenda(snapshot, scene, state, nowMs), state.retryMax ?? 3).filter(x => keys ? keys.includes(x.key) : x.due)
+    const wanted = askableAgenda(verificationAgenda(snapshot, scene, state, nowMs), state.retryMax ?? 3).filter(x => keys ? keys.includes(x.key) : x.due);
+    // 邀约声明的材料有总上限：最久没问过的先装，装不下的整件留到下一批，不记次数。
+    const asked = x => state.verification?.[x.key]?.sequence ?? 0;
+    const claims = wanted.toSorted((a, b) => asked(a) - asked(b)).flatMap(x => {
+        const own = snapshot.menu.find(m => `事:${m.id}` === x.key);
+        return own?.[OPTIONAL_WAIT]?.claim ? [{ claim: own[OPTIONAL_WAIT].claim, own, key: x.key }] : [];
+    });
+    const fits = new Set(claims.length ? packOptionalWait(snapshot.optionalMaterial ?? [], claims).entries.map(entry => entry.key) : []);
+    const later = new Set(claims.filter(entry => !fits.has(entry.key) && optionalWaitFitsAlone(snapshot, entry)).map(entry => entry.key));
+    const items = wanted.filter(x => !later.has(x.key))
         .sort((a, b) => Number(!!b.expiry) - Number(!!a.expiry)).slice(0, 20);
     const allowedKeys = items.map(x => x.key);
     return { ...snapshot, allowedKeys, menu: snapshot.menu.filter(m => allowedKeys.includes(`事:${m.id}`)),
@@ -546,6 +585,7 @@ export function classifySupply(menu, ctx) {
         else if (m.purpose === '亲密' && ctx.allowIntimate?.(m) !== true) { kind = '未核'; reason = '核心亲密资格未通过'; }
         else if (ctx.refusalHold?.(m.id)) { kind = '让路'; reason = '相关安排待核'; }
         else if (m.status === 'shown') kind = '待应答';
+        else if (optionalWaitBlocked(m)) { kind = '暂停'; reason = verdict.reason; }
         else if (fulfillmentBlocked(m)) {
             kind = m[PLAN_FULFILLMENT].relation === '办成后' ? '未到' : '退出';
             reason = verdict.reason;
@@ -568,7 +608,7 @@ export function classifySupply(menu, ctx) {
         return { id: m.id, kind, ...(reason ? { reason } : {}), ...(place?.review ? { followup: place.followup, review: place.review } : {}) };
     });
 }
-export function planningDecision({ snapshot, menu = snapshot.menu, scene, state = {}, lastPlan, verdict = null, running = false, nowMs = Date.now(), exhausted = null }) {
+export function planningDecision({ snapshot, menu = snapshot.menu, scene, state = {}, lastPlan, verdict = null, running = false, nowMs = Date.now(), exhausted = null, usedUp = false }) {
     const basis = evaluationBasis(snapshot, scene);
     const agenda = verificationAgenda(snapshot, scene, state, nowMs);
     const supply = classifySupply(menu, { ...scene, exhausted: exhausted ?? exhaustedSupply(agenda, state, { at: scene.at }) });
@@ -588,9 +628,11 @@ export function planningDecision({ snapshot, menu = snapshot.menu, scene, state 
     if (ask.some(x => x.expiry && x.due)) return result('verify', '先核到期大戏的前提');
     if (!stuck && (snapshot.menu.length || snapshot.hearts.length) && ask.some(x => x.due)
         && (firstVerificationDue(ask, state, basis) || ask.some(x => x.due && x.previous?.unknown))) return result('verify', '先核旧件与心事');
-    const full = needsPlan({ lastPlan, nodeOver: verdict?.result, target: snapshot.node?.目标状态 });
+    const full = needsPlan({ lastPlan, nodeOver: verdict?.result, target: snapshot.node?.目标状态, usedUp });
     if (full && ask.some(x => x.expiry && !verificationSpent(x, max) && x.previous?.unknown && x.previous.failures < max))
         return result('wait', '等到期大戏的前提核验');
+    // 「全部用完」还要等待记账完成：没记的那几楼可能改变逐件的处置。
+    if (full === 'used_up' && scene.awaiting) return decided('wait', '场面正在承接');
     if (full) return decided('full', full);
     if (!lastPlan || lastPlan.status !== 'ready') return decided('wait', '没有就绪节点');
     if (scene.hold || scene.stacked > 0 || scene.awaiting || supply.some(x => x.kind === '待应答')) return decided('wait', '场面正在承接');
@@ -696,6 +738,9 @@ export function commitVerification(store, chatKey, snapshot, result) {
         || store.planById(snapshot.planId)?.node !== snapshot.nodeText || correctionRev(store, chatKey) !== snapshot.correction
         || nodeBasis(effectivePlanNode(store, chatKey, store.planById(snapshot.planId)), store, chatKey, snapshot.planId) !== snapshot.nodeBasis) return [];
     const ctx = nodeContext(store, chatKey), accepted = [], current = store.menuOf(chatKey);
+    for (const change of optionalWaitChanges(result.optionalWait, snapshot.sentOptionalWait, snapshot.menu)) {
+        if (store.commitOptionalWaitChange?.(chatKey, snapshot.through, change)) accepted.push({ item: change.item, state: '邀约已有实际变化' });
+    }
     for (const row of result.checks ?? []) {
         const item = snapshot.menu.find(m => m.id === row?.事), now = current.find(m => m.id === row?.事);
         if (!item || !now || (snapshot.allowedKeys && !snapshot.allowedKeys.includes(`事:${item.id}`)) || !['还成立', '前提没了', '演过了', '办完了', '拿不准'].includes(row.现在)) continue;
@@ -780,7 +825,8 @@ export const premiseVoids = (waiting, gone) => (gone?.ids ?? []).map(id => waiti
 export const NODE_CHECK_SYSTEM = [
     '下面是一部长篇角色扮演眼下这个阶段的目标，以及最近记下的事。判断这个阶段算成了、明显落空了，还是都还没有。',
     '另外看一眼【续了的那几件】（上一份规划里拿出来了还没下文、这一份说要接着写的：原来那件 → 接着它的那件）：在最近记下的事和【还排着的事】里看接着它的那件接上没有（冒出来了、有人接着办、有了结果）。没接上的，把原来那件的题写进"没接上"——只是提醒，不因此改结果。别的事有没有后续不用管。',
-    '只按记下的事判断，不猜；拿不准就算"还没"。只输出一个 JSON：{"结果": "算成|落空|还没", "依据": "一句，引记下的事", "没接上": ["续了还没接上的那几件的题"], "漏了": [{"事": "原事文", "谁知道了": "名字", "怎么": "谁说的或亲眼撞见", "依据": "引用聊天或账里的原话"}]}。没有漏了就空数组。',
+    '核全段条件。条件是双方谈妥时，核对本人明确同意同一项。收到、提议和打算不算谈妥，谈妥不代表履行或付清。切换焦点照旧核全段。临时受阻、只拒绝一个办法或还有等效途径时保留待核；必要条件已无法恢复且没有合法替代，或已实际失败时，再核落空。已办事项和独立义务各按自己的依据核。',
+    '只按记下的事判断，不猜；拿不准就算"还没"。阶段引用只列本次判断实际用到的编号和完整原句，保留限定和否定；没有可引的编号原话就省去这格。只输出一个 JSON：{"结果": "算成|落空|还没", "依据": "一句，引记下的事", "阶段引用": [{"记录":1,"原文":"本次实际用到的完整原句"}], "没接上": ["续了还没接上的那几件的题"], "漏了": [{"事": "原事文", "谁知道了": "名字", "怎么": "谁说的或亲眼撞见", "依据": "引用聊天或账里的原话"}]}。没有漏了就空数组。',
 ].join('\n');
 
 const knowersOf = r => [...new Set([r.holder_name, ...(r.audience ?? [])].filter(Boolean))].join('、');
@@ -1336,6 +1382,7 @@ const REASONS = {
     first: '这一局还没有规划：从开场出发，规划第一个节点。',
     node_done: '上一个节点算成了：规划下一个节点。',
     node_failed: '上一个节点明显落空了：从眼下的局面重新规划一个节点。',
+    used_up: '手上的事都有了结果：重新安排接下来的一段。上一段写了目标的，先对照已有结果看它到了哪一步，没达成就接着往下走，已经达成就接下一段。已有的结果都要承接。',
     notes: '玩家用 /聊 说了新的想法：照着调整，规划这个节点。',
     turn: '玩家的角色认真提出了一个新的长期方向（见依据）：接住它，规划一个节点——可以和手上的线并行，也可以放到前面；对得上开局单哪条储备线，就照那条的写法（条件、露法、门槛、拉扯）来；它是引力，不是轨道，别一口气写完。',
     // 用户 10/4：两人当场在一起了，规划里"关系慢慢来"、"他去附近租房"一截对不上，转向检查却只看玩家有没有提出新方向
@@ -1644,6 +1691,7 @@ export function verifiedPlanSourceIds(store, records, chatKey, brief, through = 
     const results = new Set(visible.filter(r => r.type === '了结' && r.outcome && matters.has(r.idea_ref)).map(r => matters.get(r.idea_ref)));
     const node = effectivePlanNode(store, chatKey, store.lastReadyPlan(chatKey));
     const verifiedRecords = new Set([...ids.records].filter(id => recordIds.has(id)));
+    const optionalWait = material.includes(OPTIONAL_WAIT_PLAN) ? sentOptionalWaitMaterial(material, store.optionalWaitMaterial?.(chatKey, through ?? Infinity) ?? []) : null;
     let travelNotices, roster;
     const travelNoticesFor = who => {
         if (!verifiedRecords.size) return [];
@@ -1704,7 +1752,7 @@ export function verifiedPlanSourceIds(store, records, chatKey, brief, through = 
         travelNoticeActor, travelNoticesFor,
         sourcePlayer: () => entryPlayerAt(store.currentMessages(chatKey), through ?? Infinity),
         promises: new Set(promises.map(r => r.id)),
-        promiseVersions, stageReceiptSource,
+        promiseVersions, stageReceiptSource, optionalWait,
         assumptions: new Set((node?.假设 ?? []).filter(h => material.includes(h.编号)).map(h => h.编号)),
         minds: new Set([...(node?.心事 ?? []), ...(node?.已说出的心事 ?? [])].filter(h => material.includes(h.编号)).map(h => h.编号)) };
 }
@@ -1887,6 +1935,12 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
             ...(m['入戏依据'] != null ? { entryBasis: basisOf(m['入戏依据'], m['谁去'], str(m['题'], 30)) } : {}) };
         // 从原回包判断整件是否专用。归正时去掉一条坏依据，不能让剩下的一条取得唯一资格。
         const relation = intact ? promiseRelationOf(given, sourceIds) : null;
+        const optionalWait = intact && !item.promiseRef && !item.offscreen && !['主线', '亲密'].includes(item.purpose)
+            ? optionalWaitClaim(m.邀约等待, sourceIds?.optionalWait, item) : null;
+        // 新件与前事都写了场所、现有地点判定认不出是同一处时，不接受声明。
+        const priorPlace = optionalWait && sourceIds.optionalWait.get(optionalWait.receipt).场地;
+        if (optionalWait && (!item.place || !priorPlace || atEventPlace(item, priorPlace) && atEventPlace({ place: priorPlace }, item.place)))
+            item[OPTIONAL_WAIT] = { claim: optionalWait };
         if (contract) {
             item.contract = 1;
             item.premise = m.前提.trim(); item.closeText = m.收尾.trim();
@@ -2211,7 +2265,7 @@ export const pickLine = p => p.kind === 'write' ? `· 没选，自己写（当�
 
 // 该不该叫规划者（N-88：一个主线节点规划一次）：还没有规划；玩家用 /聊 说了新的方向；上一个节点算成或明显落空了
 // （每个剧情日由便宜模型看一眼，见 NODE_CHECK_SYSTEM）；节点里的事都放完了（接了或沉了）。⛔ 不按剧情日、不按菜单剩几条叫。
-export function needsPlan({ lastPlan, activeItems, newNotes, directNotes = false, nodeOver = null, target = null }) {
+export function needsPlan({ lastPlan, usedUp = false, newNotes, directNotes = false, nodeOver = null, target = null }) {
     if (!lastPlan) return 'first';
     if (lastPlan.status !== 'ready') return null;   // 已经在等了（或没成，等用户在面板上再要）
     if (newNotes && directNotes) return 'notes';
@@ -2219,6 +2273,7 @@ export function needsPlan({ lastPlan, activeItems, newNotes, directNotes = false
     if (nodeOver === '落空') return 'node_failed';
     if (nodeOver === '转向') return 'turn';
     if (target === false) return 'shift';
+    if (usedUp) return 'used_up';   // 本份规划的事逐件都有了实际处置（plan-usage.mjs）
     return null;
 }
 
@@ -2291,8 +2346,11 @@ export function responseResultLine(menu, fact, { situation = false, missed = '',
 // 节点检查那一问：目标、算成、落空＋最近记下的事。
 // continued：续了的那几件（这一份规划"口子"里答了续的：原来那件 → 接着它的那件，见 slot.nodeCheckTaken）；queued：还排着的事——
 // 节点检查顺带看续了的接上没有（只提醒，不强制重规划；章程 K1）
-export function nodeCheckPrompt(node, lines, { continued = [], queued = [], secrets = [], sceneSkip = [] } = {}) {
-    return [`【这个阶段的目标】${node.目标}`, `【怎样算成】${node.算成 || '（没写）'}`, `【怎样算落空】${node.落空 || '（没写）'}`, '', '【最近记下的事】', ...lines,
+export function nodeCheckPrompt(node, lines, { continued = [], queued = [], secrets = [], sceneSkip = [], stageCheck = null } = {}) {
+    const offerStageEvidence = stageEvidenceReader(stageCheck);
+    const recent = lines.map(row => typeof row === 'string' ? row
+        : offerStageEvidence(row, recordParts(row), row.text, true) ? `[记录${row.id}] ${row.text}` : row.text);
+    return [`【这个阶段的目标】${node.目标}`, `【怎样算成】${node.算成 || '（没写）'}`, `【怎样算落空】${node.落空 || '（没写）'}`, '', '【最近记下的事】', ...recent,
         ...sceneSkip,
         ...(continued.length ? ['', '【续了的那几件】（原来那件 → 接着它的那件）', ...continued] : []), ...(continued.length && queued.length ? ['', '【还排着的事】', ...queued] : []),
         ...(secrets.length ? ['', '【有人瞒着的事】下面这些事有人瞒着谁。看聊天和账，被瞒的人现在是不是已经知道了；知道了写哪件、谁知道了、怎么知道的、依据一句。亲耳听到、亲眼看到、被人告诉才算；猜测不算，拿不准就不算。事文和名字照原文。', ...secrets.map(x => `· ${x.事}；知道的人：${x.知道.join('、')}；瞒着：${x.不让.join('、')}`)] : [])].join('\n');
@@ -2301,12 +2359,14 @@ export function parseNodeCheck(text) {
     const m = String(text ?? '').match(/\{[\s\S]*\}/);
     let raw = null;
     raw = m ? looseJson(m[0]) : null;   // 正文里的半角引号修一遍（B 段实测：转向检查判对了"弄断"，引号没转义整句丢了）
+    let strict = null;
+    try { strict = m ? JSON.parse(m[0]) : null; } catch {}
     const result = ['算成', '落空', '还没'].includes(raw?.['结果']) ? raw['结果'] : '还没';
     // 续了还没接上的（章程 K1）：写进判词里，规划和日志都看得见；不改结果
     const loose = (Array.isArray(raw?.['没接上']) ? raw['没接上'] : []).map(x => String(x ?? '').trim().replace(/^「|」$/g, '')).filter(Boolean).slice(0, 8);
     const why = typeof raw?.['依据'] === 'string' ? raw['依据'].slice(0, 300) : '';
     const leaks = (Array.isArray(raw?.漏了) ? raw.漏了 : []).filter(x => x && ['事', '谁知道了', '怎么', '依据'].every(k => typeof x[k] === 'string' && x[k].trim())).slice(0, 20).map(x => Object.fromEntries(['事', '谁知道了', '怎么', '依据'].map(k => [k, x[k].trim().slice(0, k === '事' ? 2000 : 300)])));
-    return { result, why: loose.length ? `${why}${why ? '；' : ''}续了还没接上：${loose.map(t => `「${t}」`).join('')}` : why, ...(leaks.length ? { leaks } : {}) };
+    return { ...stageReferencesOf(strict, raw, m?.[0]), result, ...(loose.length ? { stageWhy: why } : {}), why: loose.length ? `${why}${why ? '；' : ''}续了还没接上：${loose.map(t => `「${t}」`).join('')}` : why, ...(leaks.length ? { leaks } : {}) };
 }
 
 // 掷骰（可复现）：同一条、同一天，结果不变。
@@ -2385,6 +2445,8 @@ export function stepPocket(menu, ctx) {
         const basis = staleBy(m);
         if (!basis) continue;
         const entry = capacityEntry(m, ctx).entry;
+        // 暂停的可选邀约不因久放沉底（沉底会当成已放下），原有期限照走。
+        if (entry === 'normal' && optionalWaitBlocked(m)) continue;
         const change = entry === 'normal'
             ? { id: m.id, status: 'sunk', ...(keep(m) ? { why: `递了 ${m.offered_n} 次没人接，不再等说好的那件事` } : {}) }
             : { id: m.id, status: 'expired', why: entry === 'waiting' ? '等玩家主动行动的期限已过' : '复查期限已过，尚未交付后续' };
@@ -2442,7 +2504,7 @@ export function pocketGate(menu, ctx = {}) {
         return expiries.get(m.id);
     };
     const valid = m => {
-        if (fulfillmentBlocked(m) || !applies(m) || ['waiting', 'unverified'].includes(entry(m))
+        if (candidateBlocked(m) || !applies(m) || ['waiting', 'unverified'].includes(entry(m))
             || ((verified || m.contract === 1 || entry(m) === 'triggered') && vetoed(m, { exhausted }))) return false;
         if (entry(m) === 'triggered' && m.purpose === '亲密' && ctx.allowIntimate && !ctx.allowIntimate(m)) return false;
         const expiry = expiryOf(m);
@@ -2455,7 +2517,7 @@ export function pocketGate(menu, ctx = {}) {
     const otherwiseReady = menu.filter(m => valid(m) && (readyDay(m) || m.id === ctx.earlyId) && triggerTimeReady(m, part, time))
         .sort((a, b) => (hasTriggered ? order(a) - order(b) : 0) || rankOf(a, intimateFirst) - rankOf(b, intimateFirst) || a.ready_day - b.ready_day || a.id - b.id);
     const ready = otherwiseReady.filter(m => !refusalHold(m.id));
-    const stillIn = menu.filter(m => !fulfillmentBlocked(m) && statusOf(m) === 'pocket' && entryOf(m) !== '眼前'
+    const stillIn = menu.filter(m => !candidateBlocked(m) && statusOf(m) === 'pocket' && entryOf(m) !== '眼前'
         && (retained(m) || ['normal', 'unverified'].includes(entry(m))));
     // 同锚点重取时，本轮已正常入袋的件仍计入本轮扩容量尺。
     const newlyAdmitted = hasTriggered ? stillIn.filter(m => m.pocket_pos === at && !m.pocket_by && entry(m) === 'normal').length : 0;
@@ -2465,7 +2527,7 @@ export function pocketGate(menu, ctx = {}) {
     const kinds = new Map(Object.keys(p.mix).map(k => [k, stillIn.filter(m => entryOf(m) !== '到现场' && m.purpose === k).length]));
     const blockedBy = (id, { ignoreReadyDay = false } = {}) => {
         const m = byId.get(id);
-        if (fulfillmentBlocked(m)) return fulfillmentBlocked(m);
+        if (candidateBlocked(m)) return candidateBlocked(m);
         if (m && refusalHold(id)) return '相关安排待核';
         if (m && entry(m) === 'waiting') return '待玩家发起';
         if (m && entry(m) === 'unverified') return '玩家主动行动的起步条件未核实';
@@ -2514,7 +2576,7 @@ export function pocketGate(menu, ctx = {}) {
             if (countsForBudget(m) && !hold && !now(m) && full()) stop = true;
         }
         for (const m of menu) if (!results.has(m.id)) results.set(m.id, row(m,
-            fulfillmentBlocked(m) || refusalHold(m.id) || applies(m) || retained(m) || ['waiting', 'unverified'].includes(entry(m)) ? blockedBy(m.id) : null));
+            candidateBlocked(m) || refusalHold(m.id) || applies(m) || retained(m) || ['waiting', 'unverified'].includes(entry(m)) ? blockedBy(m.id) : null));
         return results;
     };
     return { ready, blockedBy, canEnter: (id, options) => !blockedBy(id, options), take, full, allocate };
@@ -2734,9 +2796,14 @@ export function timePassed(m, { at, dayOf = null, partAt = () => null, away = fa
 const eventBullet = text => `· ${text}`;
 export function offscreenLines(m, { userName = '玩家' } = {}) {
     if (!m.surface && !m.respond) return [];
-    return [`这段时间里${m.who}自己碰上过一件事（${userName}不在跟前的时候）：`,
+    const prior = priorIntentNote(m);
+    return [prior
+        ? `这段时间里${m.who}原先想过的一件事（${userName}不在跟前的时候）：`
+        : `这段时间里${m.who}自己碰上过一件事（${userName}不在跟前的时候）：`,
         m.surface && m.respond ? `· ${m.surface}——${m.respond}` : eventBullet(m.surface || m.respond),
-        `  （这是${m.who}自己的经历：提不提、什么时候提、怎么提、说几分，照${personWord(m.who)}的性子；要是这段时间${personWord(m.who)}一直守在${userName}身边、没离开过，就当没发生，别提）`];
+        prior
+            ? `  （${prior}只把确知发生的部分当作自己的经历。提不提、什么时候提、怎么提、说几分，照${personWord(m.who)}的性子；要是这段时间${personWord(m.who)}一直守在${userName}身边、没离开过，就当没发生，别提）`
+            : `  （这是${m.who}自己的经历：提不提、什么时候提、怎么提、说几分，照${personWord(m.who)}的性子；要是这段时间${personWord(m.who)}一直守在${userName}身边、没离开过，就当没发生，别提）`];
 }
 export function errandLines(m, { goer }) {
     const what = String(m.entryText ?? '').trim();
@@ -2782,13 +2849,22 @@ export function entryProjection(m, { viewer, visible = [], same = (a, b) => a ==
 const fitShown = fit => String(fit ?? '').replace(/[，,；;]?\s*或者[^，,；;]*(?:说起|讲起|提起|回来说|回来讲)[^，,；;]*/g, '').trim();
 const OFFSCREEN_NOTE = "要是它在玩家不在的时候发生在〔当事人〕身上，那就是〔当事人〕自己的经历：提不提、什么时候提、怎么提、说给谁、说几分，照〔当事人〕自己的性子——不在乎的可能懒得提，也可能一句带过、当笑话讲、瞒着、改天再说；别为了交代它专门停下来讲一段";
 
+// 这里只说明原材料怎么用。是否已经办成仍由原约的履行依据决定。
+export function priorIntentNote(m) {
+    return promiseDependency(m)?.relation === '只为办成'
+        ? '这是先前的打算。按当事人自己知道的最新经过往下接。已经办过的不用重来，确知还缺什么才催什么。情况不明就别断言没办。'
+        : null;
+}
+
 // 给前台的口气（用户 10/1：角色不是报幕的主持人）：口袋里的是可能发生在他身边、或者他手上有的一件事，不是要他宣布、转交的消息；
 // 写到它冒出来、他有了自己的反应就停。他怎么看它、接不接、告诉谁、说多少、瞒不瞒，照他自己的性子——瞒下的、说错的，往后可能被翻出来。
 // camera：镜头（N-276，玩家一个人时的旁白）——它不是人，没有"他的反应"：写到冒出来就停，后面看玩家
 export function pocketLines(m, { userName = '玩家', speaker = null, camera = false, faceLead = false } = {}) {
     if (!m.surface) return [];
+    const prior = priorIntentNote(m);
     if (entryOf(m) === '眼前') return [
-        '幕后口袋（这件事就在眼前，不用等空当，看见什么随口带一句进戏里）：',
+        prior ? '幕后口袋（眼前的一件事，合适才随口带一句）：' : '幕后口袋（这件事就在眼前，不用等空当，看见什么随口带一句进戏里）：',
+        ...(prior ? [prior] : []),
         eventLine(m, m.surface, speaker),
         ...knowLine(m, speaker),
     ];
@@ -2801,6 +2877,7 @@ export function pocketLines(m, { userName = '玩家', speaker = null, camera = f
     return [
         camera ? `幕后口袋（可能发生在${userName}身边的一件事；由你挑时候：有自然的空当就让它冒出来；场面对不上就一直放着）：`
             : renderPronouns("幕后口袋（可能发生在〔当事人〕身边、或者〔当事人〕手上有的一件事；由你挑时候：有自然的空当就让它冒出来，正说到要紧处就先放着；场面对不上就一直放着）：", { person: speaker ?? m.who }),
+        ...(prior ? [prior] : []),
         `${eventLine(m, m.surface, speaker)}（${notes.join('；')}）`,
         ...knowLine(m, speaker),
     ];
@@ -2810,12 +2887,19 @@ const HIS_WAY = "怎么说、说到什么份上由〔当事人〕：可以讲条
 const eventHeading = (m, text) => m.title ? text : text.replace(/「(?:undefined|null)?」/, '');
 export function respondLines(m, { userName = '玩家', speaker = null, faceLead = false } = {}) {
     if (!m.respond) return [];
-    return [eventHeading(m, `${userName}伸手接了「${m.title}」这件事，这回别吊着、别挤牙膏（${renderPronouns(HIS_WAY, { person: faceLead ? m.who : speaker ?? m.who })}；这场戏什么时候散看${userName}和场面，别替它收尾、别让谁提前走）：`), eventLine(m, m.respond, speaker), ...knowLine(m, speaker)];
+    const prior = priorIntentNote(m);
+    const lead = prior
+        ? `${userName}这回提到了「${m.title}」这件事，照这次的问法和话头接，该说的别吊着、别挤牙膏`
+        : `${userName}伸手接了「${m.title}」这件事，这回别吊着、别挤牙膏`;
+    return [eventHeading(m, `${lead}（${renderPronouns(HIS_WAY, { person: faceLead ? m.who : speaker ?? m.who })}；这场戏什么时候散看${userName}和场面，别替它收尾、别让谁提前走）：`),
+        ...(prior ? [prior] : []), eventLine(m, m.respond, speaker), ...knowLine(m, speaker)];
 }
 // 角色已经把这件事拿出来了（记账认出来的）：下一次它牵头的人开口时交出后半截——玩家接了、问了就别吊着，没接不硬塞。
 export function shownLines(m, { userName = '玩家', speaker = null, faceLead = false } = {}) {
     if (!m.respond) return [];
-    return [eventHeading(m, `「${m.title}」这件事已经冒出来了：${userName}要是接了、问了，这回别吊着；没接就不用硬塞（${renderPronouns(HIS_WAY, { person: faceLead ? m.who : speaker ?? m.who })}；这场戏什么时候散看${userName}和场面，别替它收尾）：`), eventLine(m, m.respond, speaker), ...knowLine(m, speaker)];
+    const prior = priorIntentNote(m);
+    return [eventHeading(m, `「${m.title}」这件事已经冒出来了：${userName}要是接了、问了，这回别吊着；没接就不用硬塞（${renderPronouns(HIS_WAY, { person: faceLead ? m.who : speaker ?? m.who })}；这场戏什么时候散看${userName}和场面，别替它收尾）：`),
+        ...(prior ? [prior] : []), eventLine(m, m.respond, speaker), ...knowLine(m, speaker)];
 }
 export function sinkLines(m) {
     if (!m.sink) return [];

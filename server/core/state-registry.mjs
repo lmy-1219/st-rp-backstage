@@ -33,7 +33,7 @@ export const DROP_FIELDS = ['id', 'chat_key', 'story_id', 'chatKey', 'storyId', 
 export const TABLES = [
     // —— 第 1 种：挂在消息上、整局共用 ——
     table('messages', 'fp', 'follow-message', 'follow-message', 'YYP', 'A1', { note: 'vis/lore 回填走同一行 coalesce，一窗补写别窗读到' }),
-    table('records', 'fp', 'follow-message', 'follow-message', 'YYY', 'A2', { strip: ['job_id', 'idea_ref', 'refusal_basis', 'refusal_aftermath', 'event_group_basis'], note: '读口 records.visible；按本窗重核当时谁在场、拒绝依据及已送后续。事件归属按有效原稿重核。逐条私有凭据不进倒出' }),
+    table('records', 'fp', 'follow-message', 'follow-message', 'YYY', 'A2', { strip: ['job_id', 'idea_ref', 'refusal_basis', 'refusal_aftermath', 'event_group_basis', 'receipt_claim'], note: '读口 records.visible；按本窗重核当时谁在场、拒绝依据及已送后续。事件归属按有效原稿重核。逐条私有凭据不进倒出' }),
     table('record_vectors', 'global', 'follow-message', 'cache', 'YYY', 'A2', { knows: false, dump: false, note: '向量缓存，按记录编号；不倒' }),
     table('text_vectors', 'global', 'follow-message', 'cache', 'YYY', 'A2', { knows: false, dump: false, note: '向量缓存，按文本；不倒' }),
     table('extract_done', 'fp', 'follow-message', 'follow-message', 'YYY', 'A3', { strip: ['job_id'] }),
@@ -178,6 +178,7 @@ export const META = [
     meta('request_round', 'window', 'sid', 'none', 'counter', '+新', '+新(C9)', { knows: false, note: 'T219 合并核验用本窗和玩家楼编号持久化原子占额，重启后保留，子窗另算' }),
     meta('request_evidence', 'window', 'ver', 'follow-parent', 'per-window', '+新', '+新(C11)', { note: 'T219 按窗与菜单项、版本、分项存储。产品读口按当前候选及实际采用稿核实，父窗证据只沿共同历史可见' }),
     meta('request_choice', 'window', 'sid', 'follow-parent', 'per-window', '+新', '+新(C11)', { note: 'T220 显式选择挂真实玩家楼，按请求精确证明和共同历史读，保留改选修订，分支切出后的修订不带入' }),
+    meta('notice_claim', 'window', 'menu', 'follow-parent', 'per-window', '+新', '+新(C11)', { note: 'T256 按窗与场次保存原稿核实。采用稿的有效版本和共同历史决定父窗依据是否可沿用。倒出只保留核对用的场次与楼位' }),
     // C11 挂在规划/菜单/步骤编号上的附属
     meta('plan_attempt_context', 'plan', 'none', 'follow-owner', 'cache', 'YYY', 'C11', { knows: false, note: '键用尝试编号（uuid）' }),
     meta('plan_basis', 'plan', 'none', 'follow-owner', 'follow-owner', 'YYY', 'C11', { strip: ['fp'], note: 'plansOf 读它判规划还认不认' }),
@@ -193,7 +194,9 @@ export const META = [
     meta('mind_stale', 'plan', 'none', 'follow-owner', 'cache', 'YYY', 'C11', { knows: false }),
     meta('menu_condition', 'step', 'none', 'follow-owner', 'follow-owner', 'YYY', 'C11'),
     meta('menu_contract', 'step', 'none', 'follow-owner', 'follow-owner', 'YYY', 'C11', { strip: ['echoes', 'echoEventFloor', 'echoAnchor'], note: '追加件使用的逐项回响凭据供程序复核' }),
-    meta('menu_proof', 'step', 'none', 'follow-owner', 'follow-owner', 'YYY', 'C11', { note: '键用菜单日志那一步的编号' }),
+    meta('menu_proof', 'step', 'none', 'follow-owner', 'follow-owner', 'YYY', 'C11', {
+        note: '键用菜单日志那一步的编号。通知的私有凭据只经专门有效投影倒出', strip: ['noticeBasis', 'noticeSource', 'optionalAt'],
+    }),
     meta('event_source', 'step', 'none', 'follow-owner', 'follow-owner', 'YYY', 'C11'),
     meta('back_planned', 'step', 'none', 'follow-owner', 'cache', 'YYY', 'C11', { knows: false, note: '键用离开记录编号' }),
     // A8 改稿链、左滑冲突（全局按指纹，不分局）
@@ -261,12 +264,14 @@ export const ADDED = [
     { key: 'meta:request_round', as: 'C9', why: 'T219 按玩家楼限制同轮合并核验的持久占额' },
     { key: 'meta:request_evidence', as: 'C11', why: 'T219 按本件本版分项保留提出、实际接收及决定权凭据' },
     { key: 'meta:request_choice', as: 'C11', why: 'T220 保存与实际玩家回应楼和请求实例关联的显式选择，各消费方共用有效结果' },
+    { key: 'meta:notice_claim', as: 'C11', why: 'T256 保存实际核实的活动通知，依原场次、原稿版本及共同历史重算送达与失效' },
 ];
 
 // 看不出前缀的动态拼键调用点，按调用点登记（不按文件放行）：file＝文件名；match＝该行内容里必须出现的特征串；count＝现有处数。
 // 新增一处动态拼键（或某处行内容变了）测试就红：要么改成字面量前缀，要么在这里补一条并写清读写的是哪些已登记前缀。
 // 只传参 key / k 的透传包装（函数里的 setMeta(key, …)）不在此列，前缀由调用点另行扫到。
 export const DYNAMIC_KEY_SITES = [
+
     { file: 'state-dump.mjs', match: '(entry.prefix)', count: 1, note: '量尺按登记表的 entry.prefix 读，前缀本来就是从登记表来的' },
     { file: 'state-dump.mjs', match: 'value = store', count: 1, note: 'key 来自 metaRows(entry.prefix)，同上' },
     { file: 'main.mjs', match: '`${k}:${progressKeyOfChat(store, chat)}`', count: 1, note: 'meta(k)，k 取 long_rolled / long_events 等已登记前缀' },

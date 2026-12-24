@@ -14,6 +14,7 @@ import { sourceMessage } from './source-basis.mjs';
 import { eventGroupDeclaration } from './event-groups.mjs';
 import { presentIn } from './landing.mjs';
 import { MENU_EVIDENCE_PROTOCOL, menuEvidenceVersion, menuSource, actualMenuRecord, quotedMenuRecord } from './menu-evidence.mjs';
+import { captureNoticeClaims, declaresNoticeClaim, noticeClaimPrompt, NOTICE_CLAIM_SYSTEM, parseNoticeClaims } from './notice-claim.mjs';
 import { inspectRequestRows } from './request-reply.mjs';
 import { declaresRefusal, prepareRefusalEvidence, refusalBinder, refusalClaimIdentity, sameBatchRefusalBinder, withoutRefusalClaims } from './refusal-evidence.mjs';
 import { messageIn, sameSource } from '../extension/source-valid.mjs';
@@ -24,6 +25,18 @@ export { repairQuotes, parseOutput } from './extract-output.mjs';
 export const TYPES = ['说', '心里', '做', '想法', '改变', '时间', '了结', '钱', '关系', '协议', '归属', '立场', '余波'];
 const ARRANGEMENT_INSTRUCTION = '某条「说」另记一个已经谈妥的新约时，同时核对玩家本人是否确实同意这一项。若本次给出了旧约和玩家答复，在该条新约上写「改约确认」：{"原约":当次给出的旧约数字编号,"答复楼":玩家消息号,"判定":"明确同意/未同意/待核","原句":"包含语气和同句上下文的玩家完整原句","条件":"该原句中本次改变的连续原文"}。按完整答复判断；拿不准填待核。前文引文仅供这一格核实，不能给前文另记普通记录。';
 const DELIVERY_INSTRUCTION = '某条「做」记到交付且能指出本楼发生的动作时，在该条加「交付依据」：{"判定":"本人交付/他人交付/待核","施事":"原文中完整动作者","动作":"本楼连续原动作分句","对象":"原文中的完整物件","去向":"原文中的实际去向"}。动作分句保留身份、动作、对象及去向。按实际动作判断，拿不准填待核。';
+// 收件依据（T263）：措辞经真模型试填和复验。改动前先复验。
+const RECEIPT_INSTRUCTION = `【收件依据】
+系统靠记账判断：说好由某人收下的东西，这个人到底收到了没有。错记成"收到了"，一件还没交割的事会被当成办完；错记成"没发生"或漏填，玩家明明交了东西还会一直被催。照实判断，拿不准填"待核"。
+要记的消息里写到有人收下、接到别人交来的东西时，把这件事记成一条「做」（它会有后续，值得记），并在这条上加"收件依据"。字面上写了收下、其实并没有发生的（梦里、信里、打算之类），不要为它记「做」，该记成「说」「心里」「想法」的照常记；如果还是记成了「做」，照样填收件依据，"内容"如实写明并没有发生。格式：
+{"收下者":"…","动作":"…","对象":"…","实况":"实际发生/未实际发生/待核","退还":"是/否/待核"}
+五项都要填：
+- 收下者：这一次动作里实际接到东西的人。照原文写名字，原文里自称"我"的就写"我"。事后又交给别人，这一项不改；也不要按约定里该由谁收来填。
+- 动作：本条消息里写"收下"的那一段原文，连续摘抄，一字不改。
+- 对象：被收下的东西，照原文里的名称。
+- 实况：故事的当下真的发生了才填"实际发生"。只存在于梦、回忆、别人的转述、书信文字、想象、打算或做样子的演示里，或者对方根本没有接，都是"未实际发生"。
+- 退还：收下之后有没有又还给交东西来的人。交给第三个人保管、收起来放好，都不算退还。
+下判断前把整条消息连同前文读完。单看一句像是收下了，它前面、后面或隔几句的话可能说明那并不是真的，或者东西随即又退了回去。一条消息里有几次交接，就各记各的「做」，各填各的。`;
 
 const TENSES = ['当时', '现在', '将来'];
 const DURATIONS = ['当场', '几天', '几周', '直到被改变', '永久'];
@@ -291,6 +304,13 @@ export function replyWindow(positions, fps, messages, originals = null) {
 }
 const replyPosOf = m => m.replyPos ?? m.pos;
 
+// 「做」上的收件依据（T263）：五项齐全、两项取值认得才带走；不合格只丢这一格，记录照收。
+function receiptClaimOf(value) {
+    const fields = ['收下者', '动作', '对象', '实况', '退还'];
+    if (!evidenceObject(value, fields) || !['实际发生', '未实际发生', '待核'].includes(value.实况) || !['是', '否', '待核'].includes(value.退还)) return null;
+    return Object.fromEntries(fields.map(field => [field, value[field].trim()]));
+}
+
 // linkRows：这次给过的【还开着的】各条 {holder, guess}（证实、否定只接猜的那几条，而且猜的那个人得在场）
 export function verify(items, { window, clean, presenceOf, remoteOf = () => [], facePresentOf = () => [], openIdeaIds, perMessageCap = 4, windowCap = null, onlyTypes = null, linkIds = new Set(), linkRows = new Map(), recent = [], known = [], bindRefusal = null }) {
     const knownByN = new Map(known.map(k => [k.n, k]));
@@ -319,7 +339,9 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
             && old.money.amount === r.money.amount && old.quotes?.some(quote => r.quotes.includes(quote)));
         const names = [r.holderName, r.holder, ...r.audience].filter(Boolean);
         const mine = gist(r.text, names);
-        return mine.length >= 8 && [...recent, ...accepted].find(o => o !== r && !hasRefusal(r) && !hasRefusal(o)
+        // 了结和它指向的那份约定本来就说的是同一件事，字面相近不算重复记录
+        const closes = o => r.type === '了结' && !!o.promise && (o.id != null ? o.id === r.ideaRef : o._n === r.selfIdea);
+        return mine.length >= 8 && [...recent, ...accepted].find(o => o !== r && !hasRefusal(r) && !hasRefusal(o) && !closes(o)
             && (o.holder === r.holder || o.holder_name === r.holderName) && gist(o.text, names).length >= 8 && similar(gist(o.text, names), mine) >= SAME);
     };
     const ordered = items.map((item, i) => ({ item, i })).sort((a, b) => rank(a.item) - rank(b.item) || a.i - b.i).map(x => x.item);
@@ -366,6 +388,8 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
         // 谁听见、看见了：照这条记的是什么、谁的（隔着电话、消息的人只算玩家和他自己说出口的，presentAt）
         if (m) record.audience = presenceOf(m, record);
         record._n = nOf.get(raw);
+        const receiptClaim = record.type === '做' ? receiptClaimOf(item?.['收件依据']) : null;
+        if (receiptClaim) record.receiptClaim = receiptClaim;
         const reject = reason => rejected.push({ record, reason });
         const declaration = declaresRefusal(item);
         const claimedAction = bindRefusal && declaration && m ? exactAction(record, m, clean(m.text)) : null;
@@ -729,7 +753,7 @@ function arrangementSources(window, context, clean, openItems) {
     return sources.length ? { sources, oldIds } : null;
 }
 
-export function prepareWindow({ store = null, records, config, chat, window, context, names, onlyTypes = null, pocket = [], known = [], remoteOf = () => [], facePresentOf = () => [], presence = {}, refusalSnapshot = undefined, arrangementSnapshot = undefined }) {
+export function prepareWindow({ store = null, records, config, chat, window, context, names, onlyTypes = null, pocket = [], known = [], remoteOf = () => [], facePresentOf = () => [], presence = {}, refusalSnapshot = undefined, arrangementSnapshot = undefined, noticeSnapshot = undefined }) {
     const clean = stripper(config.strip);
     const presenceOf = windowPresence(chat, names, remoteOf, presence);
     const openIdeas = records.openIdeas(chat.key);
@@ -747,8 +771,11 @@ export function prepareWindow({ store = null, records, config, chat, window, con
     const system = refusal ? `${baseSystem}\n\n${refusal.system}` : baseSystem;
     const arrangement = arrangementSnapshot !== undefined ? arrangementSnapshot
         : store && !onlyTypes ? arrangementSources(window, context, clean, openItems) : null;
+    const notice = noticeSnapshot !== undefined ? noticeSnapshot
+        : store && !onlyTypes ? captureNoticeClaims(store, chat.key, pocket, window, context, clean) : null;
     const evidenceUser = arrangement ? '\n\n【可核改约的玩家楼】' + arrangement.sources.map(source => source.pos).join('、') : '';
-    const evidenceInstructions = store && !onlyTypes ? [DELIVERY_INSTRUCTION, ...(arrangement ? [ARRANGEMENT_INSTRUCTION] : [])] : [];
+    const evidenceInstructions = store && !onlyTypes ? [DELIVERY_INSTRUCTION, ...(arrangement ? [ARRANGEMENT_INSTRUCTION] : []),
+        ...(notice ? [NOTICE_CLAIM_SYSTEM] : []), RECEIPT_INSTRUCTION] : [];
     const eventSystem = evidenceInstructions.length ? [system, ...evidenceInstructions].join('\n\n') : system;
     const conditionItems = new Map(pocket.filter(m => String(m.showCondition ?? '').trim()).map(m => [m.id,
         { condition: m.showCondition, source: m.sourceAt ? { ...m.sourceAt } : null }]));
@@ -756,7 +783,9 @@ export function prepareWindow({ store = null, records, config, chat, window, con
     const menuRefs = new Map(pocket.map(m => [m.id, { id: m.id, who: m.who, title: m.title ?? '', status: m.status ?? 'pocket', entry: m.entry ?? null, origin: m.origin ?? null,
         source: menuSource(m) ? { ...menuSource(m) } : null, version: menuEvidenceVersion(m),
         show: String(m.showCondition || m.surface || '').trim(), close: String(m.closeText ?? '').trim(), conditioned: !!String(m.showCondition ?? '').trim() }]));
-    return { clean, presenceOf, remoteOf, facePresentOf, openIdeas, linkIds: new Set(openItems.map(r => r.id)), linkRows: new Map(openItems.map(r => [r.id, { holder: r.holder_name ?? r.holder, guess: !!r.guess, matter: !!r.matter }])), recent, known: givenKnown, pocketIds: new Set(pocket.filter(m => (m.status ?? 'pocket') === 'pocket').map(m => m.id)), menuIds: new Set(pocket.filter(m => ['pocket', 'waiting'].includes(m.status ?? 'pocket')).map(m => m.id)), conditionItems, menuRefs, user: user + evidenceUser, system: eventSystem, refusalSnapshot: refusal?.snapshot ?? refusalSnapshot ?? null, arrangementSnapshot: arrangement };
+    return { clean, presenceOf, remoteOf, facePresentOf, openIdeas, linkIds: new Set(openItems.map(r => r.id)), linkRows: new Map(openItems.map(r => [r.id, { holder: r.holder_name ?? r.holder, guess: !!r.guess, matter: !!r.matter }])), recent, known: givenKnown, pocketIds: new Set(pocket.filter(m => (m.status ?? 'pocket') === 'pocket').map(m => m.id)), menuIds: new Set(pocket.filter(m => ['pocket', 'waiting'].includes(m.status ?? 'pocket')).map(m => m.id)), conditionItems, menuRefs,
+        user: user + evidenceUser + noticeClaimPrompt(notice), system: eventSystem,
+        refusalSnapshot: refusal?.snapshot ?? refusalSnapshot ?? null, arrangementSnapshot: arrangement, noticeSnapshot: notice };
 }
 
 // 露面：要有本楼引文，证明里存候选版本；只证明露面，不升级成收尾。没认的带上原因，交给 worker 留痕。
@@ -773,8 +802,11 @@ function showProofs(items, window, prepared) {
         if (!squash(quote)) { miss('露面缺引文未认'); continue; }
         if (!squash(prepared.clean(m.text)).includes(squash(quote))) { miss('露面引文不在本楼原文里'); continue; }
         if (!ref.source || !Number.isInteger(ref.source.pos) || m.pos <= ref.source.pos) { miss('露面不在这件放出以后'); continue; }
+        const noticeSource = prepared.noticeSnapshot?.items.some(item => item.lead === id)
+            ? prepared.noticeSnapshot.sources.find(source => source.at.pos === replyPosOf(m))?.at ?? null : undefined;
         shown.push({ id, pos: m.pos, fp: m.fp, conditionProof: { condition: conditioned, protocol: MENU_EVIDENCE_PROTOCOL, menu: id, version: ref.version, boundary: '露面',
-            evidence: { pos: m.pos, fp: m.fp }, source: ref.source, quote, ...(conditioned ? { conditionText: prepared.conditionItems.get(id).condition } : {}) } });
+            evidence: { pos: m.pos, fp: m.fp }, source: ref.source, quote, ...(conditioned ? { conditionText: prepared.conditionItems.get(id).condition } : {}),
+            ...(noticeSource !== undefined ? { noticeSource } : {}) } });
     }
     return { shown, unshown };
 }
@@ -831,14 +863,17 @@ function eventCaptureClaims(items, arrangement) {
 export function applyReply({ store = null, records, config, chat, window, prepared, jobId, raw, usage = null, onlyTypes = null, receiveRequests = false, verificationOnlyPos = null }) {
     let decoded;
     try { decoded = decodeOutput(raw); } catch (error) { error.invalidReply = true; throw error; }
+    // 格式修补过的回包，收件依据整批不采用。
+    if (decoded.repaired) for (const item of decoded.items) if (item && typeof item === 'object') delete item.收件依据;
     // 核实行独立核对，不能进普通记录、露面、作废，也不能填过空答守卫。
     const { requestIndexes, answers: requestAnswers } = inspectRequestRows(decoded.body, decoded.items, { receive: receiveRequests && !decoded.repaired });
     // 「本段N」仍按模型原数组的行序，和露面、作废一样保留跳过的行号。
     const items = decoded.items.filter((item, index) => {
-        if (requestIndexes.has(index)) return false;
+        if (requestIndexes.has(index) || declaresNoticeClaim(item)) return false;
         if (item && typeof item === 'object') item.__n = index + 1;
         return true;
     });
+    const noticeClaims = !onlyTypes && !decoded.repaired ? parseNoticeClaims(decoded.items, prepared.noticeSnapshot, store, chat.key) : [];
     // 一大段一条都没记，多半是模型整段放弃（比如碰到敏感内容），不当作"记完了"，让它重试或最终跳过留痕。
     // 核验专用楼误写成普通行时仍可留拒收痕，但不能证明普通记账已有回答。
     const answered = items.some(item => verificationOnlyPos === null || Number(item?.['消息号']) !== verificationOnlyPos);
@@ -878,7 +913,8 @@ export function applyReply({ store = null, records, config, chat, window, prepar
     }
     const counts = records.finishJob(write);
     return { jobId, accepted: counts?.accepted ?? accepted.length, rejected: counts?.rejected ?? rejected.length,
-        costUsd, usage: used, shown, voided, unshown: [...unshown, ...unbound], ...(receiveRequests ? { requestAnswers } : {}) };
+        costUsd, usage: used, shown, voided, unshown: [...unshown, ...unbound], ...(receiveRequests ? { requestAnswers } : {}),
+        ...(noticeClaims.length ? { noticeClaims } : {}) };
 }
 
 export async function runWindow({ store = null, records, client, config, chat, window, currentView = null, context, names, onlyTypes = null, pocket = [], known = [], remoteOf = () => [], facePresentOf = () => [], presence = {}, requestBatch = null, onRequestResult = null }) {

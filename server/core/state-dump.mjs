@@ -9,11 +9,15 @@
 //   cache ：knows=false 的类（缓存/游标/提示/序号/流水），只记有几条，不比；
 //   规范化：去掉登记表 DROP_FIELDS 和该项 strip 里的字段（递归）、窗/局的随机标识换成占位、对象键排序。
 import { liveEchoes, situationAftermathCheck, situationReader, situationTickTimeLive } from './situation.mjs';
-import { timeBasisLive, timelineFor } from './slot.mjs';
+import { confirmedDayFor, menuDays, timeBasisLive, timelineFor } from './slot.mjs';
 import { DROP_FIELDS, TABLES, META } from './state-registry.mjs';
 import { setupKeyFor } from './setup-key.mjs';
 import { readRequestEvidence } from './request-evidence.mjs';
 import { readRequestChoices } from './request-choice.mjs';
+import { leadOf, readNoticeClaims } from './notice-claim.mjs';
+import { noticeEvidenceFor } from './notice-evidence.mjs';
+import { noticeClaimKey } from './notice-source.mjs';
+import { requestSourceContext } from './request-source.mjs';
 
 const CHAT = '<chat>', STORY = '<story>';
 // 跟着设定归属键存的 meta；剧情进度那批（g2）跟着进度归属键；其余 story 域的（correction_rev、vis_protocol）仍按 story_id
@@ -216,6 +220,37 @@ export function dumpWindow(store, chatKey, { records = null, situation = null } 
         return v;
     };
     const requestAt = at => at ? { pos: at.pos, sw: at.sw, sentAt: at.sentAt, fp: msgs.find(m => m.pos === at.pos)?.fp } : null;
+    const noticeState = entry => {
+        const keys = new Set(metaRows(entry.prefix));
+        if (!keys.size) return [];
+        const active = store.lastReadyPlan(chatKey, { through })?.id;
+        const tracked = menuItems.filter(m => (m.plan_id === active || m.kept_pos != null)
+            && m.status !== 'void' && h.keys.some(origin => keys.has(noticeClaimKey(origin, m.id))));
+        if (!tracked.length) return [];
+        const context = requestSourceContext(store, chatKey, through, { historical: true });
+        const history = new Map(store.responseMenuHistory(chatKey, { through }).map(m => [m.id, m]));
+        time ??= timelineFor(store, rec, chatKey, msgs);
+        const dayOf = confirmedDayFor(store, rec, chatKey, msgs);
+        const menu = menuDays(store, menuItems, dayOf, { includeWithheld: true });
+        const dated = new Map(menu.map(m => [m.id, m]));
+        const parts = new Map(time.firmRows.filter(row => !row.unsure && !row.provisional).map(row => [row.pos, row.part]));
+        const statusOf = noticeEvidenceFor(store, rec, chatKey, { menu, through, today: dayOf(through + 0.5), dayOf,
+            partAt: pos => parts.get(pos), start: time.start });
+        return tracked.flatMap(row => {
+            const event = dated.get(row.id), lead = history.get(leadOf(event, menu)?.id);
+            if (!lead || lead.requestWithdrawn) return [];
+            const { state, received, canDecide, directPositions } = statusOf(event, lead);
+            const direct = new Set(directPositions);
+            const sources = readNoticeClaims(store, context, event, lead)
+                .filter(row => !row.original || row.originalMessage || direct.has(row.message.pos))
+                .map(row => ({ pos: row.message.pos, stance: row.stance,
+                    originalPos: direct.has(row.message.pos) ? null : row.originalMessage?.pos ?? null }))
+                .sort((a, b) => a.pos - b.pos || a.stance.localeCompare(b.stance) || a.originalPos - b.originalPos);
+            if (!sources.length) return [];
+            return [{ menu: itemLabel.get(event.id), lead: itemLabel.get(lead.id), state, received, canDecide,
+                sources: [...new Map(sources.map(value => [JSON.stringify(value), value])).values()] }];
+        }).sort((a, b) => a.menu.localeCompare(b.menu));
+    };
     const readMeta = entry => {
         if (entry.prefix === 'situation_echo_consumptions') {
             const rows = store.planEchoConsumptions(chatKey, { through, messages: msgs });
@@ -233,6 +268,7 @@ export function dumpWindow(store, chatKey, { records = null, situation = null } 
             menu: itemLabel.get(e.menu), part: e.part, proposed: e.proposed, received: e.received, canDecide: e.canDecide, missing: e.missing,
             proposedAt: requestAt(e.proposedAt), receivedAt: requestAt(e.receivedAt), decisionAt: requestAt(e.decisionAt),
         }));
+        if (entry.prefix === 'notice_claim') return noticeState(entry);
         const out = {};
         if (entry.scope === 'global') {   // 无后缀的全局键，键名就是前缀本身
             const v = store.getMeta(entry.prefix);

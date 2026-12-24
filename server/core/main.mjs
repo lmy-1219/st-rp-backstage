@@ -67,7 +67,7 @@ import { LORE_SYSTEM, lorePrompt, parseLore, LORE_VERSION, loreBatch, loreTried,
 import { createMaterials, createRelationsDrafts, LOOK_SYSTEM, lookPrompt, parseLook, RELATIONS_SYSTEM } from './materials.mjs';
 import { weekOf, rollLong, activeLong, LONG_SYSTEM, longPrompt, parseLong } from './drift.mjs';
 import { briefSection, activeIntimate } from './setup.mjs';
-import { playModeOf, playStop, holdPlanPersona, clockFor, requestPlanNow, stablePlanEdge, stateBlock, timelineFor, pocketTime, timeStateFor, timeVersionOf, timeBasisFor, timeBasisLive, confirmedDayFor, settledBy, CAMERA_NAME, scaleFor, pastNodesOf, RECENT_NODES, sofarOf, planSystemOf } from './slot.mjs';
+import { playModeOf, playStop, holdPlanPersona, clockFor, requestPlanNow, stablePlanEdge, stateBlock, timelineFor, pocketTime, timeStateFor, timeVersionOf, timeBasisFor, timeBasisLive, confirmedDayFor, settledBy, CAMERA_NAME, scaleFor, pastNodesOf, RECENT_NODES, sofarOf, sofarMatches, sofarStage, planSystemOf } from './slot.mjs';
 import { withTaste } from './taste.mjs';   // 模型口味层：规划、检查的通用底后面按型号补几句口味（用户 10/15）
 import { extractSystem } from './extract.mjs';
 import { bindPromptEnvironment, promptOptionsFor } from './prompt-slots.mjs';
@@ -231,11 +231,12 @@ const freshBrief = (planId, onResponseBasis, persist = true) => {
         const through = store.planResponseCutoff(plan);
         if (through == null && plan.anchor_pos != null) throw new Error('plan_late：原截止楼已失效');
         // 备料、参谋备忘放在设定之后、局面之前（三家对比：接在末尾离输出最近，被原样搬进规划）
-        const brief = planBrief(store, records, plan.chat_key, { reason: plan.reason, rerollOf: Number(store.getMeta(`replan_of:${planId}`)) || null, verdict: v?.verdict ?? null, thread: v?.thread ?? null, factionNet: packOf(plan.chat_key)?.factions ?? null, seeds: packOf(plan.chat_key)?.seeds ?? [], sit: getConfig().situation.enabled ? situation : null, prices: packOf(plan.chat_key)?.table ?? null, facts: packOf(plan.chat_key)?.facts ?? null, prep: [prep, memo], budget: getConfig().planner.briefChars, through, onResponseBasis: value => { responseBasis = value; } });
+        const brief = planBrief(store, records, plan.chat_key, { reason: plan.reason, rerollOf: Number(store.getMeta(`replan_of:${planId}`)) || null, verdict: v?.verdict ?? null, thread: v?.thread ?? null, stageVerdict: responseBasis?.stageVerdict, factionNet: packOf(plan.chat_key)?.factions ?? null, seeds: packOf(plan.chat_key)?.seeds ?? [], sit: getConfig().situation.enabled ? situation : null, prices: packOf(plan.chat_key)?.table ?? null, facts: packOf(plan.chat_key)?.facts ?? null, prep: [prep, memo], budget: getConfig().planner.briefChars, through, onResponseBasis: value => { responseBasis = value; } });
         if (persist) store.setPlanBrief(plan.id, brief, responseBasis);
         onResponseBasis?.(responseBasis);
         return brief;
     } catch (error) {
+        if (error.stageVerdict) throw error;
         log(`plan ${planId} rebrief failed: ${error.message}`);
         onResponseBasis?.(persist ? store.planResponseBasis(planId) : null);
         return plan.brief;
@@ -642,7 +643,8 @@ async function checkTurn({ chatKey, planId, ideas = [], others = [], changes = [
     // 还等着的事连前提（章程 F1）：本来就要跑这一问，顺带看前提还在不在；不另加调用
     const waiting = premiseWaiting(store.menuOf(chatKey));
     const tipAtRequest = at ?? messagesAtRequest.at(-1);
-    const checkedAt = tipAtRequest ? { pos: tipAtRequest.pos, fp: tipAtRequest.fp } : null;
+    const checkedAt = tipAtRequest ? { pos: tipAtRequest.pos, fp: tipAtRequest.fp, sid: tipAtRequest.sid } : null;
+    const stageCheck = { store, chatKey, at: checkedAt };
     const evidence = [];
     let invalidMaterial = false;
     const onEvidence = (row, parts) => {
@@ -671,7 +673,7 @@ async function checkTurn({ chatKey, planId, ideas = [], others = [], changes = [
         verificationItems ? { keys: verificationItems } : null);
     if (expiries.length) verification.expiries = expiries.filter(({ id }) => verification.menu.some(m => m.id === id));
     const stageNode = stageReceiptBasis(verification.node) === undefined ? node : { ...node, 算成: verification.node.算成 };
-    const prompt = turnCheckPrompt({ node: stageNode, reserve: setup?.储备线 ?? [], main: setup?.主线 ?? [], ideas, others, changes, acts, outside, waiting, completed, onEvidence, verification });
+    const prompt = turnCheckPrompt({ node: stageNode, reserve: setup?.储备线 ?? [], main: setup?.主线 ?? [], ideas, others, changes, acts, outside, waiting, completed, onEvidence, verification, stageCheck });
     // 已知来源失效的材料不能送出；没有历史来源的材料仍按兼容路径处理。
     if (invalidMaterial) return;
     try {
@@ -688,7 +690,7 @@ async function checkTurn({ chatKey, planId, ideas = [], others = [], changes = [
         const v = parseTurnCheck(r.text);
         const beforeCommit = basis && planningInput(store, records, chatKey, { through: stablePlanEdge(currentMessages)?.pos ?? -1 });
         const sameInput = beforeCommit && evaluationBasis(beforeCommit.snapshot, beforeCommit.scene) === basis;
-        const accepted = receivePlanningCheck(store, chatKey, verification, v, { at: checkedAt, completed, verdict: !staleReply });
+        const accepted = receivePlanningCheck(store, chatKey, verification, v, { at: checkedAt, completed, verdict: !staleReply, stageCheck });
         if (staleReply) return { stale: true };
         const done = v.done && !!node?.算成 && completed.length > 0;
         log(`plan ${planId} turn check on ${[...ideas, ...others, ...changes, ...acts].map(i => i.id).join(',')}: ${v.turn ? '转向' : v.broke ? '弄断' : done ? '算成' : v.shift ? '局面变了' : '没有'}${v.thread ? `（${v.thread}）` : ''}${v.why ? `（${v.why}）` : ''}${v.idea ? `；念头：${v.idea.who}——${v.idea.what}` : ''}${v.loud ? `；发酵：${v.loud.ids.join(',')}（${v.loud.why}）` : ''}`);
@@ -2033,19 +2035,23 @@ async function extendSofar(chatKey) {
     const cfg = getConfig(), a = cfg.stages.judge, p = cfg.planner;
     if (!p.judge || !a.baseUrl || !a.apiKey || !p.judgeModel) return;
     const chat = store.requireChat(chatKey);
-    const earlier = pastNodesOf(store, chatKey).slice(0, -RECENT_NODES);
+    const earlierNodes = () => pastNodesOf(store, chatKey).slice(0, -RECENT_NODES);
+    const earlier = earlierNodes();
     let cur = sofarOf(store, progressKeyOfChat(store, chat)) ?? { ids: [], text: '' };
-    if (cur.ids.length > earlier.length || cur.ids.some((id, i) => earlier[i].id !== id)) cur = { ids: [], text: '' };
+    if (!sofarMatches(store, chatKey, earlier, cur)) cur = { ids: [], text: '' };
     for (const node of earlier.slice(cur.ids.length, cur.ids.length + 10)) {
         if (records.spentToday() >= cfg.extractor.dailyBudgetUsd) return;
+        const stages = [...(cur.stages ?? Array(cur.ids.length).fill(false)), sofarStage(node.verdict)];
+        const next = { ids: [...cur.ids, node.id], stages };
+        if (!sofarMatches(store, chatKey, earlierNodes(), next)) return;
         const started = Date.now();
         try {
             const r = await createModelClient({ ...a, maxOutputTokens: 1200 }).complete({ system: SOFAR_SYSTEM, user: sofarPrompt(cur.text, node) });
             const costUsd = ((r.usage?.input ?? 0) * p.judgePriceInPerM + (r.usage?.output ?? 0) * p.judgePriceOutPerM) / 1e6;
             records.logAssemble({ chatKey, speaker: '(前情大意)', model: p.judgeModel, servedModel: r.servedModel, status: 'done', usage: r.usage, costUsd, ms: Date.now() - started, raw: r.text });
             const text = parseSofar(r.text);
-            if (!text) return;
-            cur = { ids: [...cur.ids, node.id], text };
+            if (!text || !sofarMatches(store, chatKey, earlierNodes(), next)) return;
+            cur = { ...next, text };
             store.setMeta(`story_sofar:${progressKeyOfChat(store, chat)}`, JSON.stringify(cur));
         } catch (error) {
             records.logAssemble({ chatKey, speaker: '(前情大意)', model: p.judgeModel, status: 'failed', ms: Date.now() - started, error: error.message });
@@ -2065,14 +2071,15 @@ async function checkNode({ chatKey, planId, at = null }) {
     const checkedAt = at ?? messages.at(-1);
     const node = effectivePlanNode(store, chatKey, plan, { messages: messages.filter(m => m.pos <= (checkedAt?.pos ?? -1)) });
     if (!node?.目标) return;
-    const lines = nodeCheckLines(store, records, chatKey, planId, checkedAt?.pos);
+    const lines = nodeCheckLines(store, records, chatKey, planId, checkedAt?.pos, { withSources: true });
+    const stageCheck = { store, chatKey, at: checkedAt };
     if (!lines.length) return;
     const started = Date.now();
     try {
         let extra = {};
         try { extra = nodeCheckTaken(store, records, chatKey, planId); } catch {}
         const secrets = secretCandidates(store, chatKey, records);
-        const r = await createModelClient({ ...a, maxOutputTokens: secrets.length ? 2400 : 400 }).complete({ system: withTaste(NODE_CHECK_SYSTEM, { kind: 'judge', model: a.model ?? p.judgeModel, config: cfg }), user: nodeCheckPrompt(node, lines, { ...extra, secrets }) });
+        const r = await createModelClient({ ...a, maxOutputTokens: secrets.length ? 2400 : 400 }).complete({ system: withTaste(NODE_CHECK_SYSTEM, { kind: 'judge', model: a.model ?? p.judgeModel, config: cfg }), user: nodeCheckPrompt(node, lines, { ...extra, secrets, stageCheck }) });
         const costUsd = ((r.usage?.input ?? 0) * p.judgePriceInPerM + (r.usage?.output ?? 0) * p.judgePriceOutPerM) / 1e6;
         records.logAssemble({ chatKey, speaker: '(节点检查)', model: p.judgeModel, servedModel: r.servedModel, status: 'done', usage: r.usage, costUsd, ms: Date.now() - started, raw: r.text });
         const v = parseNodeCheck(r.text);
@@ -2080,7 +2087,7 @@ async function checkNode({ chatKey, planId, at = null }) {
         // 判定挂在检查时的最后一条消息上（删到它之前、换分支就不算，verdictOf）。
         const last = checkedAt;
         recordSecretLeaks(store, { chatKey, candidates: secrets, leaks: v.leaks, evidence: records.visible(chatKey), at: last ? { pos: last.pos, fp: last.fp } : null });
-        writeNodeVerdict(store, chatKey, planId, v, checkedAt, stageReceiptBasis(node));
+        writeNodeVerdict(store, chatKey, planId, v, checkedAt, stageReceiptBasis(node), stageCheck);
     } catch (error) {
         records.logAssemble({ chatKey, speaker: '(节点检查)', model: p.judgeModel, status: 'failed', ms: Date.now() - started, error: error.message });
     }

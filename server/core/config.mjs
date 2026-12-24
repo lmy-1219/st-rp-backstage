@@ -98,6 +98,8 @@ export function loadConfig(home) {
     // 各环节换钥匙、换模型（D-106）：记账那档先换，下面各格"不填就用记账的"都跟着它
     const book = keyBook(raw.keys), probes = raw.effortProbe && typeof raw.effortProbe === 'object' ? raw.effortProbe : {}, over = raw.stages && typeof raw.stages === 'object' ? raw.stages : {};
     const stages = { extract: resolveStage(connOf(extractor), over.extract, book, probes) };
+    // 记账选的思考档只归记账（T264）：跟着记账走的环节拿换档之前用户手写的 extraBody
+    const handExtra = extractor.extraBody;
     Object.assign(extractor, connOf(stages.extract));
     const a = raw.assembler ?? {};
     const own = typeof a.model === 'string' && a.model;
@@ -220,7 +222,7 @@ export function loadConfig(home) {
         packs: { dir: typeof raw.packs?.dir === 'string' && raw.packs.dir ? raw.packs.dir : '素材包' },
     };
     const embedProbes = raw.embedProbe && typeof raw.embedProbe === 'object' ? raw.embedProbe : {};
-    return withStages(config, stages, over, book, probes, embedProbes);
+    return withStages(config, stages, over, book, probes, embedProbes, handExtra);
 }
 
 // ---------- 各环节的钥匙和模型（D-106：划掉 ComfyUI，改在面板里选） ----------
@@ -300,7 +302,7 @@ export function resolveStage(def, ov, book = [], probes = {}) {
     return { baseUrl, apiKey, model, priceInPerM, priceOutPerM, extraBody, effort, key: k?.name ?? null, ...(alone ? { alone: true } : {}), chosen: !!(k || !same || typeof ov.priceInPerM === 'number' || effort) };
 }
 
-function withStages(config, stages, over, book, probes, embedProbes = {}) {
+function withStages(config, stages, over, book, probes, embedProbes, handExtra) {
     const x = config.extractor, a = config.assembler, p = config.planner, f = config.fresh;
     const one = (id, def) => (stages[id] = resolveStage(def, over[id], book, probes));
     // 组装模型可能借别的格的线路（via，见上）：面板没选钥匙时照借；选了就组装、检索词、去复读都跟着选的那把
@@ -312,7 +314,7 @@ function withStages(config, stages, over, book, probes, embedProbes = {}) {
     // 转向和节点检查没单独给型号时跟组装模型同一条线路（judgeVia，质量窗 9/28）
     const judge = one('judge', { ...connOf(a), ...(p.judgeVia ? { baseUrl: a.modelBaseUrl, apiKey: a.modelApiKey } : {}), model: p.judgeModel, priceInPerM: p.judgePriceInPerM, priceOutPerM: p.judgePriceOutPerM });
     Object.assign(p, { judgeModel: judge.model, judgePriceInPerM: judge.priceInPerM, judgePriceOutPerM: judge.priceOutPerM });
-    const plan = one('plan', { ...connOf(x), model: p.model, priceInPerM: p.priceInPerM, priceOutPerM: p.priceOutPerM });
+    const plan = one('plan', { ...connOf(x), extraBody: handExtra, model: p.model, priceInPerM: p.priceInPerM, priceOutPerM: p.priceOutPerM });
     Object.assign(p, { model: plan.model, priceInPerM: plan.priceInPerM, priceOutPerM: plan.priceOutPerM });
     // 离开推演：原来是 absence.model，不填用记账那档；价按它是哪档算
     const awayModel = config.absence.model || x.model || a.model;
@@ -333,8 +335,8 @@ function withStages(config, stages, over, book, probes, embedProbes = {}) {
     const embed = one('embed', { baseUrl: embedAuto?.baseUrl ?? null, apiKey: embedAuto?.apiKey ?? null, model: EMBED_MODEL, priceInPerM: 0.15, priceOutPerM: 0, extraBody: null });
     if (embedOff) Object.assign(embed, { baseUrl: null, apiKey: null, model: null, key: null, off: true });
     else if (!embed.key && embedAuto) embed.auto = embedAuto.name;
-    one('setup', connOf(x));
-    one('talk', connOf(x));
+    one('setup', { ...connOf(x), extraBody: handExtra });
+    one('talk', { ...connOf(x), extraBody: handExtra });
     one('setupKeys', { ...connOf(keys), extraBody: a.extraBody });
     const freshModel = f.model || keys.model || a.model;
     const fresh = one('fresh', { ...connOf(a), model: freshModel,

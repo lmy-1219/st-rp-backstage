@@ -1,7 +1,7 @@
 {
   "recommended": {
     "extractor": {
-      "model": "claude-sonnet-5-5",
+      "model": "claude-sonnet-5-6",
       "priceInPerM": 2,
       "priceOutPerM": 10,
       "dailyBudgetUsd": 20,
@@ -43,7 +43,8 @@
     },
     "stages": {
       "extract": {
-        "key": "Claude"
+        "key": "Claude",
+        "effort": "low"
       },
       "keys": {
         "key": "Claude"
@@ -118,6 +119,10 @@
       2,
       10
     ],
+    "claude-sonnet-5-6": [
+      2,
+      10
+    ],
     "claude-haiku-5-5": [
       0.1,
       0.5
@@ -168,7 +173,7 @@
       "ids": [
         "extract"
       ],
-      "help": "把每条消息记成事实和谁知道。推荐 Sonnet 5.5。"
+      "help": "把每条消息记成事实和谁知道。推荐 Sonnet 5.6，思考档选 low；要先在这一格按一次“测一次思考档”，否则按型号默认档走，更贵更慢。"
     },
     {
       "id": "plan",

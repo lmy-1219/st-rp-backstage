@@ -13,7 +13,7 @@ import { messageIn, sameText } from '../extension/source-valid.mjs';
 // 办了、不办了、改了、没办成，由记账的"了结"关上；程序只替"过了好几天没人再提"的记一笔"就这么过去了"。
 // 给前台的是素材，不是待办清单：怎么对待（照办、改期、先顾别的、不去了、瞒着）由角色自己选，正文里有个交代就行；谁在意、在意多少看各人。
 // 题材无关：日子、时段从约在的原文和剧情日期来。
-import { PARTS, partOf } from './timeline.mjs';
+import { PARTS, partOf, narrationOf } from './timeline.mjs';
 import { parseAmount, amountsIn } from './money.mjs';
 import { scaleOf, cnCount, DAY } from './timescale.mjs';
 // 时间尺度（章程 G2）：按年、按月走的局，"第几天"是第几年／第几个月，"明天"那一格换成"明年""下个月"；时段是开局单写的那几段。
@@ -400,9 +400,12 @@ function sourceUsable(row, source, messages) {
 
 // 问句的语气跟着整句，按原文切分后的分句不能把问号漏掉。
 function evidenceClauses(text, quotes = null) {
-    return [...text.matchAll(/[^。；;！？!?\n]+[！？!?]?/gu)].flatMap(([sentence]) => {
+    const sentences = (text.match(/[^。；;！？!?\n]+[！？!?]?/gu) ?? []).filter(s => /[\p{L}\p{N}]/u.test(s));
+    return sentences.flatMap((sentence, at) => {
         const tail = sentence.at(-1);
-        return clausesOf(sentence).map(clause => ({
+        return clausesOf(sentence).map((clause, i, all) => ({
+            sentence: at,
+            final: i === all.length - 1,
             text: /[？?]/.test(tail) ? clause + tail : clause,
             cited: !quotes || quotes.some(quote => quote.includes(clause) || clause.includes(quote)),
         }));
@@ -483,6 +486,69 @@ function ordinaryActionFits(promise, type, evidence, names) {
     return done;
 }
 
+// 明示了结（记账已经指明办成了哪一件）默认采信。只挡原文写明的：还没做、没做完、还剩、正在做、推到以后、做的是同类另一件，
+// 以及别人做的。长回复里只认引文所在的整句，和紧接着一句里说到这件东西或这个动作（含省略宾语的“还差一半”）的话。
+// unfinished 的捕获字须是约定里的字（说的是这件事）；halfway 整句就能认。
+const unfinished = /(?:没(?:有)?|未|不曾|忘(?:了|记)?|不(?=\p{Script=Han}了)|(?<![反真])正在?|(?:明[天早晚儿日]|后天)(?=\p{Script=Han}[吧呢]?$)|(?:明[天早晚儿日]|后天|回头|改天|下[回次]|待会|等会)[^，,]*?(?<!不用|不必)再)(\p{Script=Han})|(\p{Script=Han})(?:不(?!\2)(?:好|完|成|了|出来|起来|动|上去)|了(?:一点点?|一小\p{Script=Han}|几\p{Script=Han})[呢啊]?$)/gu;
+const halfway = /还差(?![你我他她点])|^(?:还|只)剩(?:下)?[半零一二两三四五六七八九十几\d大小]+\p{Script=Han}?$|[了到](?:一)?[大小]?半$|(?:过[两几]天|改天|下[回次])(?:再说?)?吧?$|先[欠放搁缓]着|到一半|没(?:做成|弄成)|没(?:弄|顾上)[呢啊]?$/u;
+// 这就要去做：动词两个字里有一个是约定里的就算（“归还”对“还给”）
+const heading = /(?:这就|马上|我(?:先|就)?)去(?![过了])(\p{Script=Han}{1,2})/u;
+const selfDid = /^我(?:自己|亲手|亲自|已经|已|刚刚?|终于)*(\p{Script=Han})/u;
+
+function statedCloseFits(promise, evidence, quotes, agreement, ownRecord, context) {
+    const raw = rawOf(promise);
+    const names = [...agreement.doers, ...agreement.with];
+    const mine = plainOf(raw, names);
+    const keys = jsonArray(promise.keys).filter(key => key.length >= 2);
+    const undertaking = (agreement.when ? mine.replace(agreement.when, '') : mine).trim().replace(promiseLead, '');
+    const promisedArrival = afterArrival(undertaking.replace(/^(?:前往|去往|去|返回|回)/, '到'));
+    const [action] = wordsOf(undertaking);
+    const others = [...new Set((context.messages ?? []).filter(m => !m.hidden && m.speaker !== 'narrator').map(m => m.name))]
+        .filter(name => name && !names.some(party => context.same(party, name)));
+    // 说法开头（答应、说好）和人名不是要办的事
+    const about = c => !!c && !LIGHT.has(c) && undertaking.includes(c);
+    // 出现过反面说法后，算数的那一句得说得上约定的检索词
+    const subject = new Set(keys.join('') || raw);
+    // 分步的约定：别的步做完了补不回写明没做的那一步，所以说到约定里东西的未办句都算数
+    const steps = promiseEnd(promise);
+    let done = false, doubted = false, topical = false, left = false;
+    const onTopic = clause => [...clause].some(c => subject.has(c) && !LIGHT.has(c));
+    const undone = clause => [...clause.matchAll(unfinished)].some(m => about(m[1] ?? m[2]));
+    // 分句前头带着上一段的收尾括号、引号时，按去掉标点后的文字认引文；只剩标点的不算话
+    const bare = text => text.replace(/^[^\p{L}\p{N}]+/u, '');
+    const quoted = ({ text, cited }) => !!bare(text) && (cited || quotes.some(quote => quote.includes(bare(text))));
+    const at = new Set(evidence.filter(quoted).map(clause => clause.sentence));
+    for (const part of evidence) {
+        const { text: clause, sentence } = part;
+        if (!at.has(sentence) && !(at.has(sentence - 1)
+            && (onTopic(clause) || undone(clause) || halfway.test(clause) || implicitRemainder.test(clause)))) continue;
+        // 另一件：引文所在整句里同一名词换了限定语，而且同一分句还说着原约里这个词以外的事
+        const other = at.has(sentence) && contradictedTerms(promise, clause, true);
+        if (other && [...clause].some(c => !other.includes(c) && about(c))) { doubted = true; continue; }
+        if ([...heading.exec(clause)?.[1] ?? ''].some(c => !'你我他她它的了把将给'.includes(c) && raw.includes(c))) continue;
+        if (halfway.test(clause) || undone(clause) || steps && UNFINISHED.test(clause) && onTopic(clause)
+            || ongoing.test(clause) && keys.some(key => clause.includes(key))
+            || !admissibleClause(clause) && (implicitRemainder.test(clause)
+                || remaining.test(clause) && keys.some(key => clause.includes(key))
+                || unworkedQuantity.test(clause) && keys.some(key => clause.startsWith(key)))) {
+            done = topical = false;
+            doubted = left = true;
+            continue;
+        }
+        // 问句、打算、如果这类不算数（现有判词）；整句的问号只算在末分句上，前面逗号隔开的陈述照算
+        if (EXPECTED_HANDOFF.test(part.final ? clause : clause.replace(/[？?]$/, ''))) continue;
+        // 另一个人：第三人做的，或不是办事人的记录人说是自己做的
+        const body = receiptLead(clause.replace(observesAnother, ''));
+        const self = !ownRecord && selfDid.exec(body)?.[1];
+        if (self && ('把将给替帮'.includes(self) || about(self)) || others.some(name => body.includes('是' + name)
+            || body.startsWith(name) && !/^[的家]/.test(body.slice(name.length)))) { doubted = true; continue; }
+        if (!quoted(part) || stopsAtArrival(plainOf(clause, names).trim(), promisedArrival, action)) continue;
+        done = true;
+        topical ||= onTopic(clause);
+    }
+    return done && (!doubted || topical && !(left && steps));
+}
+
 const actorKey = r => typeof r?.holder === 'string' && !r.holder.startsWith('name:') && r.holder !== '?'
     ? r.holder : null;
 const recordActor = row => ({ avatar: actorKey(row), name: row.holder_name });
@@ -499,12 +565,14 @@ function actsAs(promise, record, name, { same = (a, b) => a === b, messages = []
 }
 
 // 不因为少写一个检索词判成错物。原约中的限定名与采用稿同一名词的另一限定冲突时，从严保留原约。
-function contradictedTerms(promise, clause) {
+function contradictedTerms(promise, clause, reorderable = false) {
     const words = wordsOf(clause);
-    return jsonArray(promise.keys).some(key => {
+    return jsonArray(promise.keys).find(key => {
         if (!rawOf(promise).includes(key) || clause.includes(key)) return false;
         const term = wordsOf(key);
         if (term.length < 2) return false;
+        // 检索词的各个词都在、只是换了语序的（“换土”写成“盆土换过”），说的还是它
+        if (reorderable && term.every(word => clause.includes(word))) return false;
         const last = term.at(-1);
         return words.some((word, i) => word === last && i > 0 && words[i - 1] !== term.at(-2));
     });
@@ -607,6 +675,13 @@ function readReceiptClause(text, receipt, narrated, identifiesCourier = false) {
         identifiesObject, signed: action[0] === '签收', place: /(?:在|于)(.+?)(?:当面|亲自|亲手)?$/u.exec(prefix)?.[1] ?? null };
 }
 
+// 记账时填的收件依据（T263），由 records 读出时挂在行上；只用来否决现行句式的误认。
+export const RECEIPT_CLAIM = Symbol('record receipt claim');
+
+// 只有收下者对得上代收人才否决。「我」指这一楼的发言者，只有代收人本人的楼里才是代收人。
+const deniesReceipt = (claim, receipt, ownFloor) => !!claim && (claim.实况 === '未实际发生' || claim.退还 === '是')
+    && (claim.收下者 === '我' ? ownFloor : namesReceiptParty(claim.收下者, receipt.name));
+
 function contradictsReceiptRelation(text, receipt, narrated, acceptedText) {
     const acceptedAt = text.indexOf(acceptedText);
     return evidenceClauses(text).some(({ text: clause }) => {
@@ -624,22 +699,55 @@ function contradictsReceiptRelation(text, receipt, narrated, acceptedText) {
     });
 }
 
-function receiptAction(row, message, receipt) {
-    const narrated = message.speaker === 'narrator';
+const DIALOGUE = /“[^”]*”|‘[^’]*’|"[^"\n]*"|'[^'\n]*'|＂[^＂]*＂|「[^」]*」|『[^』]*』/g;
+
+// 持有人代写别人收件时，只读这一楼的叙述。返回可以独立取证的叙述句；分不清叙述与对白就返回 null。
+function relayedSentences(message, messages) {
+    const marked = text => !!narrationOf(text.replace(DIALOGUE, '')); // 有括号或星号写法
+    if (/[“”‘’"'＂「」『』]/.test(message.text.replace(DIALOGUE, ''))) return null;
+    const bracketed = marked(message.text);
+    // 这一楼没有括号、星号时看此人此前的写法：用它们写叙述且不带引号对白的，这一楼是说出口的话。
+    // 带引号对白的楼里的括号是小说写法的插注，不算这种习惯。
+    if (!bracketed && messages.some(m => !m.hidden && m.speaker === message.speaker && m.pos < message.pos
+        && marked(m.text) && m.text.search(DIALOGUE) < 0)) return null;
+    // 成句的对白换成分界；句中引语留下空引号，不把前后两截拼成一句。
+    let narration = (bracketed ? narrationOf(message.text) : message.text)
+        .replace(DIALOGUE, quote => /[。！？!?].$/u.test(quote) ? '\n' : '“”');
+    if (bracketed) narration = narration.replace(/(?<![，,：:、\s])[）)*](?=\n|$)/g, '。').replace(/[（）()*]/g, '');
+    const sentences = (narration.match(/[^。；;！？!?\n]+[。；;！？!?]*/gu) ?? []).map(s => s.trim()).filter(Boolean);
+    return sentences.filter((_, i) => !i || /[。；;！？!?]$/.test(sentences[i - 1]));
+}
+
+const RECEIPT_STEP = /^(?:并|又)?(?:(签)(?:了|过|完)|(?:用了|盖了|开具了?|出具了?|填了|登记到))(.+)$/u;
+
+// 收件分句须在叙述里自成一句；同句前面只允许同一次交接，后面只允许办手续。
+const relayedClause = (sentences, clause, receipt) => sentences.some(sentence => {
+    const at = sentence.indexOf(clause), before = sentence.slice(0, at);
+    const after = sentence.slice(at + clause.length).replace(/[。；;！!]+$/, '').split(/[，,：:—…]+/).filter(Boolean);
+    return at >= 0 && after.every(part => RECEIPT_STEP.test(part))
+        && (!before || /[，,]$/.test(before) && before.slice(0, -1).split(/[，,]/)
+            .every(part => receiptTransferFits(receiptTransfer(part, receipt, true), receipt)));
+});
+
+function receiptAction(row, message, receipt, relayed = null) {
+    const narrated = !!relayed || message.speaker === 'narrator';
     const sources = citedSentences(row, message);
     const candidates = sources.flatMap(sentence => {
-        const evidence = evidenceClauses(sentence, row.quotes);
+        // 原文按句号切开后，句首尾可能带着括号或上一句对白的收尾引号。
+        const evidence = evidenceClauses(relayed
+            ? sentence.replace(/^[^\p{L}\p{N}]+|[”’」』"'＂）)*\s]+$/gu, '') : sentence, row.quotes);
         const parts = evidence.map(clause => clause.text);
         if (parts.some(part => !admissibleClause(part))) return [];
         return parts.flatMap((text, index) => {
             const received = readReceiptClause(text, receipt, narrated);
-            if (!received) return [];
+            if (!received || relayed && (message.text.indexOf(text) !== message.text.lastIndexOf(text)
+                || !relayedClause(relayed, text, receipt))) return [];
             const twoSteps = !received.transfer && (!received.object || received.object === receipt.object);
             const transfer = received.transfer ?? (twoSteps && receiptTransfer(parts[index - 1], receipt, narrated));
             if (!receiptTransferFits(transfer, receipt) || !evidence[index].cited && !(twoSteps && evidence[index - 1]?.cited)) return [];
             const used = [], signatures = [];
             for (const part of parts.slice(index + 1)) {
-                const operation = /^(?:并|又)?(?:(签)(?:了|过|完)|(?:用了|盖了|开具了?|出具了?|填了|登记到))(.+)$/u.exec(part);
+                const operation = RECEIPT_STEP.exec(part);
                 if (!operation) break;
                 if (operation[1]) signatures.push(operation[2]);
                 used.push(operation[2]);
@@ -649,8 +757,10 @@ function receiptAction(row, message, receipt) {
         });
     });
     const [accepted] = candidates;
+    // 代写楼的反证要连括号、引号里的话一起查，标记换成分界后才认得出主语；这一楼的“我”是发这楼的人。
+    const checked = relayed ? message.text.replace(/[（）()*“”‘’「」『』"'＂]+/g, '\n').replaceAll('我', message.name) : message.text;
     if (!accepted || candidates.some(candidate => accepted.place && candidate.place && accepted.place !== candidate.place)
-        || contradictsReceiptRelation(message.text, receipt, narrated, accepted.text)) return null;
+        || contradictsReceiptRelation(checked, receipt, narrated, accepted.text)) return null;
     return candidates.reduce((result, candidate) => ({
         ...result, signed: result.signed || candidate.signed, place: result.place ?? candidate.place,
         used: [...new Set([...result.used, ...candidate.used])],
@@ -675,19 +785,27 @@ function receiptFor(current, records, context) {
         ? row.holder === 'name:' + name
         : sameIdentity({ avatar: receipt.avatar }, recordActor(row), receiptRoster)
             && sameIdentity(recordActor(row), messageActor(message), receiptRoster);
+    // 收件人没有角色卡时，现约持有人本人楼里的叙述也能写明这次收件。
+    const holderWrote = (row, message) => receipt.avatar === 'name:' + name && !!recordActor(current).avatar
+        && !['user', 'narrator'].includes(message.speaker)
+        && sameIdentity(recordActor(current), recordActor(row), receiptRoster)
+        && sameIdentity(recordActor(row), messageActor(message), receiptRoster);
     const related = records.filter(row => row.promise && !row.superseded_by && row.promise.when === receipt.when);
     const unambiguous = related.every(row => receipt.ids.includes(row.id));
     const actual = records.filter(row => row.pos > current.pos && row.type === '做' && linkedToPromise(current, row));
     const relevant = new Set([...receipt.ids, ...records.filter(row => row.promise).map(row => row.id)]);
     const valid = actual.flatMap(row => {
         const message = byPos.get(row.pos);
-        if (!admissibleSource(row, message) || !sameSigner(row, message) || conflictingReceiptText(message.text, receipt)
+        const relay = !!message && holderWrote(row, message);
+        if (!admissibleSource(row, message) || !relay && !sameSigner(row, message) || conflictingReceiptText(message.text, receipt)
             || !(dayOf(row.pos) - dayOf(current.pos) <= 2)
             || [row.idea_ref, ...(row.record_links ?? []).map(link => link.to)]
                 .some(id => id !== current.id && relevant.has(id))) return [];
         if (sourceClauses(row, { ...context, messageOf: () => message }).some(({ text }) => !admissibleClause(text))) return [];
-        const action = receiptAction(row, message, receipt);
-        return action ? [{ row, ...action }] : [];
+        const relayed = relay ? relayedSentences(message, messages) : null;
+        const action = (!relay || relayed) && receiptAction(row, message, receipt, relayed);
+        const denied = deniesReceipt(row[RECEIPT_CLAIM], receipt, !relay && message.speaker !== 'narrator');
+        return action && !denied ? [{ row, ...action }] : [];
     });
     if (valid.length !== 1 || actual.some(row => row !== valid[0].row)) return null;
     const [handoff] = valid;
@@ -870,32 +988,35 @@ function deliveryFor(promise, agreement, terms, record, records, context, origin
 // 明示了结仍按有效原约号接入。转交须由原引证明末步；原约号和摘要不能代替交收。
 export function promiseClosureFits(promise, record, options = {}, records = []) {
     if (record.outcome != null && record.outcome !== '' && record.outcome !== '做了') return true;
-    if (!safeActual(record)) return false;
     const context = { same: (a, b) => a === b, ...options };
     const agreement = promiseOf(promise);
     const terms = agreement && restrictedDelivery(promise, context);
+    // 只有末步是交收的约定要求原话写到末步；多步里的末分句只是叙述顺序
+    const end = promiseEnd(promise), aim = end && deliveryAction(end);
+    // 记账有时把同一楼的另一项要求标在了结这条上：末步不是交收的约定，办没办成看原文，不因“待办”整条作废
+    const stated = record.todo && record.type === '了结' && record.outcome === '做了' && !terms && !aim;
+    if (!safeActual(stated ? { ...record, todo: false } : record)) return false;
     if (terms) return record.idea_ref === promise.id && !!deliveryFor(promise, agreement, terms, record, records, context);
     if (record.outcome !== '做了') return true;
     if (record.job_id == null && !jsonArray(record.quotes).length) return !record.source_unknown;
     if (!agreement || ![...agreement.doers, ...agreement.with].some(name => actsAs(promise, record, name, context))) return false;
-    const evidence = sourceClauses(record, context);
+    const evidence = sourceClauses(stated ? { ...record, todo: false } : record, context);
     const cited = evidence.filter(clause => clause.cited).map(clause => clause.text);
     const clauses = cited.filter(clause => admissibleClause(clause) && !contradictedTerms(promise, clause));
-    const end = promiseEnd(promise);
-    if (!end) {
+    if (!aim) {
         const source = context.messageOf?.(record) ?? messageIn(context.messages ?? [], record);
         const stored = typeof record.source_instance === 'string' ? JSON.parse(record.source_instance) : record.source_instance;
-        if (!stored?.sentAt && !stored?.sid && !stored?.ambiguous && source && !source.hidden
+        // 分步的约定不凭分句合格直接采信，要逐步看
+        if (!end && !stored?.sentAt && !stored?.sid && !stored?.ambiguous && source && !source.hidden
             && context.messages?.filter(m => sameText(m.fp, record.fp)).length === 1
             && sameIdentity(recordActor(record), messageActor(source)) && sourceUsable(record, source, context.messages)
             && (cited.length ? evidence.every(({ text }) => admissibleClause(text)) : !jsonArray(record.quotes).length && source.text.includes(rawOf(record)))) return true;
-        return ordinaryActionFits(promise, record.type, evidence, [...agreement.doers, ...agreement.with]);
+        return record.idea_ref === promise.id && statedCloseFits(promise, evidence, jsonArray(record.quotes), agreement,
+            agreement.doers.some(name => actsAs(promise, record, name, context)), context);
     }
     if (!clauses.length) return false;
-    const aim = deliveryAction(end);
     const done = confirmsEnd(promise, record, end, termObjects(promise), clauses);
     if (done && agreement.doers.some(name => actsAs(promise, record, name, context))) return true;
-    if (!aim) return done;
     if (receivedByParty(promise, record, aim, clauses, context)) return true;
     // 事后确认可引用普通履约原判的真实送达。代收接件是额外校验，不能借它扩大明示了结的原判。
     return clauses.some(clause => RECEIPT.test(clause) && clause.includes(aim.target))

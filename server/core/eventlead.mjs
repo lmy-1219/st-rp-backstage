@@ -8,7 +8,7 @@
 //       没写引子、用意是主线（或线是节点焦点）的：程序拼一句通用的风声（"听说某时在某处有某事"），照下一句办；
 //   三、跳时间接得住（skip.skipEvents）：一跳跳过了有日子的活动——主线的改期到跳后第一格、引子算没送到、马上照第二条再送；
 //       别的照牵头的人在镜头外发生，给回音；
-//   四、知道了却没去（引子拿出来过、活动日子过了、她没到场）：牵头的人（或谁去）在镜头外照常办了，记成他自己的一条经历，
+//   四、知道了却没去（通知实际收到、有决定机会、活动日子过了、她没到场）：牵头的人（或谁去）在镜头外照常办了，记成他自己的一条经历，
 //       再排一件很轻的找上门的回音（他自己提起、有人带话、发来照片视频），内容用活动的"没接会怎样"，没有就用题拼一句。
 // 记的几笔都挂在消息上（删回那条之前就当没发生，下次折再算）：event_lead（升级过的）、event_moves（改期）、event_echo（回音排过的）。
 // 题材无关：地方、日子、谁、题都来自规划。
@@ -22,6 +22,12 @@ import { isCard } from '../extension/sync.mjs';
 import { cardMeta } from './cast.mjs';
 import { setupKeyOfChat } from './setup-key.mjs';
 import { messageIn } from '../extension/source-valid.mjs';
+import { noticeEvidenceFor } from './notice-evidence.mjs';
+import { choseBeforeMissed } from './refusal-dependencies.mjs';
+import { confirmedDayFor } from './plan-fulfillment.mjs';
+import { leadOf } from './notice-claim.mjs';
+
+export { leadOf };
 
 const DONE = new Set(['shown', 'used']);
 const LIVE = new Set(['waiting', 'pocket']);
@@ -44,7 +50,7 @@ export function availableWays(store, chatKey, who, userName, messages = store.cu
     try { const chat = store.requireChat(chatKey), c = JSON.parse(cardMeta(k => store.getMeta?.(k), 'settled_contact', chat, who, null, store.getCast?.(setupKeyOfChat(store, chat)) ?? []).value ?? 'null'); if (c && live(c)) add(c.way); } catch {}
     return [...ways];
 }
-const bare = t => { const s = tidy(t); return s.match(/「([^」]+)」/)?.[1].trim() || s; };
+
 const read = (store, key, fallback) => { try { return JSON.parse(store.getMeta?.(key) ?? 'null') ?? fallback; } catch { return fallback; } };
 const liveAt = (at, messages = [], store = null, chatKey = null, basisDay = null) => !!at && !!messageIn(messages, at) && (store?.basisLive?.(chatKey, at.pos, basisDay) !== false);
 export const LEADS_KEY = chatKey => `event_lead:${chatKey}`;
@@ -62,13 +68,6 @@ export const mainEvent = (m, node = null) => m?.purpose === '主线' || focusLin
 export const hasDay = m => !!tidy(m?.trigger?.time) || (Number.isFinite(m?.said_day) && Number.isFinite(m?.ready_day) && m.ready_day > m.said_day);
 // 有日子的活动：到现场、写了引子（或用意是主线、线是节点焦点，哪怕没写引子）、定了是哪一格
 export const datedEvent = (m, { node = null } = {}) => !!m && entryOf(m) === '到现场' && (!!tidy(m.lead) || mainEvent(m, node)) && hasDay(m);
-// 引子那件：同一份规划里题对得上的，没有就看别的份
-export function leadOf(m, menu = []) {
-    const t = bare(m?.lead);
-    if (!t) return null;
-    const hits = menu.filter(x => x.id !== m.id && x.plan_id === m.plan_id && bare(x.title) === t);
-    return hits.length === 1 ? hits[0] : null;
-}
 const moveOf = (m, moves = []) => m?.moved ?? moves.filter(x => x.id === m?.id).at(-1) ?? null;
 // 升级过的那一笔；改期以前记的不算（改了期，引子也算没送到）
 const entryFor = (m, done = {}, moves = []) => { const e = done?.[m.id]; const mv = moveOf(m, moves); return e && !(mv && e.at?.pos < mv.at?.pos) ? e : null; };
@@ -99,14 +98,13 @@ export function leadSteps(menu = [], { today, start = null, part = null, node = 
     return out;
 }
 
-// 知道了却没去的：活动日子过了、她没到场（没拿出来过、没撤），而她知道——引子拿出来过、门上那件接过了、那一句给过了。回音排过的不再排
-export function missedEvents(menu = [], { today, node = null, done = {}, moves = [], echoed = {} } = {}) {
-    if (!Number.isFinite(today)) return [];
-    return menu.filter(m => {
-        if (!datedEvent(m, { node }) || DONE.has(m.status) || m.status === 'void' || echoed?.[m.id] || !(m.ready_day < today)) return false;
-        const lead = leadOf(m, menu), e = entryFor(m, done, moves);
-        return leadOut(lead, moveOf(m, moves)) || (e?.how === 'door' && !!lead && DONE.has(lead.status));
-    });
+function overdueEvents(menu, { today, node }) {
+    return Number.isFinite(today) ? menu.filter(m => datedEvent(m, { node }) && tidy(m.lead)
+        && ['waiting', 'pocket', 'expired'].includes(m.status) && m.ready_day < today) : [];
+}
+export function missedEvents(menu = [], { today, node = null, echoed = {}, notice = () => null } = {}) {
+    return overdueEvents(menu, { today, node })
+        .filter(m => !echoed?.[m.id] && notice(m, leadOf(m, menu))?.missed);
 }
 
 // 那一格怎么说：今天／明天／几天后，再带上触发里写的时段（天尺度才有）
@@ -162,14 +160,18 @@ const liveMap = (obj, messages, store, chatKey) => Object.fromEntries(Object.ent
 const holderOf = (roster, who) => roster.find(e => isCard(e) && sameName(e.name, who, roster.map(x => x.name)))?.avatar ?? `name:${who}`;
 
 // 他在镜头外照常办了：他那一条经历＋一件回音；活动本身收掉（过期），别再进口袋
-export function echoEvent(store, records, chatKey, m, { at, day, roster = [], userName = null, player = [], storyId = null, why = '' } = {}) {
+export function echoEvent(store, records, chatKey, m, { at, day, roster = [], userName = null, player = [], storyId = null, why = '', noticeBasis = null, skip = false } = {}) {
     const ways = availableWays(store, chatKey, echoHolder(m, player), userName, store.currentMessages?.(chatKey) ?? [], roster.map(r => r.name));
     const { holder, record, item } = echoParts(m, { userName: userName ?? '玩家', player, ways });
+    const proof = noticeBasis && { pairs: noticeBasis, day: m.ready_day, move: m.moved?.at ?? null };
+    const step = (LIVE.has(m.status) || proof) ? store.updateMenu(chatKey, m.id, { status: 'expired', by: '程序',
+        why: why || (userName ?? '玩家') + '没去：' + (holder ?? '那边') + '照常办了', basisDay: day, at, noticeBasis: proof, eventSkip: skip }) : null;
+    if (proof) at = { ...at, noticeStep: step };
+    const source = { ...at, day, menu: m.id, menuStatus: 'expired' };
     if (holder && record && records?.addDerived && storyId) records.addDerived({ storyId, fp: at.fp, type: '做', text: record.slice(0, 240), holder: holderOf(roster, holder), holderName: holder, audience: [holder], about: holder,
-        keys: [m.title, m.place].map(tidy).filter(x => x.length >= 2), known: [{ basis: { pos: at.pos, fp: at.fp, day, menu: m.id, menuStatus: 'expired' } }], matter: { menu: m.id, title: m.title ?? '', entry: '镜头外', who: holder } });
+        keys: [m.title, m.place].map(tidy).filter(x => x.length >= 2), known: [{ basis: source }], matter: { menu: m.id, title: m.title ?? '', entry: '镜头外', who: holder } });
     const plan = store.lastReadyPlan?.(chatKey);
-    if (item && plan && store.appendMenu) store.appendMenu(plan.id, [item], { chatKey, storyDay: day, at, source: { pos: at.pos, fp: at.fp, day, menu: m.id, menuStatus: 'expired' } });
-    if (LIVE.has(m.status)) store.updateMenu(chatKey, m.id, { status: 'expired', by: '程序', why: why || `${userName ?? '玩家'}没去：${holder ?? '那边'}照常办了`, basisDay: day, at });
+    if (item && plan && store.appendMenu) store.appendMenu(plan.id, [item], { chatKey, storyDay: day, at, source: { ...at, day, menu: m.id, menuStatus: 'expired' } });
     store.logEvent?.(chatKey, 'event_echo', { id: m.id, title: m.title, holder, why });
     return { holder, item };
 }
@@ -188,7 +190,7 @@ export function moveEvent(store, records, chatKey, m, { to, at, roster = [], pla
 
 // 折一次时（slot.advanceWorld，口袋走完之后）：该升级的升级，知道了却没去的给回音。menu＝套过日子（menuDays）的菜单；
 // 引子到点与回音都只按已确认的日子；挂到门上的入袋也会落库。
-export function eventStep(store, records, chatKey, { menu = [], messages = [], today, firmToday = today, start = null, part = null, here = [], roster = [], userName = null, player = [], node = null } = {}) {
+export function eventStep(store, records, chatKey, { menu = [], messages = [], today, firmToday = today, start = null, part = null, here = [], roster = [], userName = null, player = [], node = null, dayOf = null, partAt } = {}) {
     const last = messages.at(-1);
     if (!last || !menu.length) return { steps: [], echoes: [] };
     const names = roster.map(e => e.name);
@@ -205,11 +207,24 @@ export function eventStep(store, records, chatKey, { menu = [], messages = [], t
         store.logEvent?.(chatKey, 'event_lead', { id: s.event.id, title: s.event.title, how: s.how, lead: s.lead?.title ?? null });
     }
     if (steps.length) store.setMeta?.(LEADS_KEY(chatKey), JSON.stringify(done));
+    const due = overdueEvents(menu, { today: firmToday, node })
+        .filter(m => !store.eventEchoStep?.(chatKey, m.id) && !choseBeforeMissed(store, records, chatKey, m.id, at.pos));
+    if (!due.length) return { steps, echoes: [] };
+    const readNotice = store.responseMenuHistory && noticeEvidenceFor(store, records, chatKey, {
+        menu, through: at.pos, today: firmToday, dayOf: dayOf ?? confirmedDayFor(store, records, chatKey, messages), partAt, start,
+    });
+    const results = new Map(due.map(m => [m.id, readNotice ? readNotice(m, leadOf(m, menu)) : { state: '通知送达待核' }]));
+    const missed = missedEvents(due, { today: firmToday, node, notice: m => results.get(m.id) });
     const echoed = liveMap(read(store, ECHO_KEY(chatKey), {}), messages, store, chatKey);
-    const missed = missedEvents(menu, { today: firmToday, node, done, moves, echoed });
     const storyId = store.requireChat?.(chatKey)?.story_id ?? null;
+    for (const m of due) {
+        const result = results.get(m.id);
+        const why = '交付缺口：' + result.state;
+        if (!result.missed && m.why !== why) store.updateMenu(chatKey, m.id, { status: 'expired', by: '程序', why, basisDay: firmToday, at, noticeGap: true });
+    }
     for (const m of missed) {
-        echoEvent(store, records, chatKey, m, { at, day: firmToday, roster, userName, player, storyId, why: `${userName ?? '玩家'}知道了却没去：照常办了` });
+        echoEvent(store, records, chatKey, m, { at, day: firmToday, roster, userName, player, storyId,
+            why: (userName ?? '玩家') + '知道了却没去：照常办了', noticeBasis: results.get(m.id).pairs });
         echoed[m.id] = { at, basisDay: firmToday };
     }
     if (missed.length) store.setMeta?.(ECHO_KEY(chatKey), JSON.stringify(echoed));

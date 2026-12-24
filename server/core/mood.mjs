@@ -173,7 +173,7 @@ export function cueLine({ name, userName = '对方', recentUser = '' }) {
 }
 
 // 用户伸手接下的那件事（口袋）：这回一次给全了，他紧接着的下一次开口心里还带着。
-export function pocketCarry(m, { userName = '对方', speaker = null } = {}) {
+export function pocketCarry(m, { userName = '对方', speaker = null, priorIntent = null } = {}) {
     const know = m.know && (!speaker || m.who === speaker || m.who === '世界') ? m.know : null;   // 牵头的人知道的只给他自己（N-277）
-    return { key: `pocket:${m.id}`, keep: 'next', text: `刚和${userName}说起「${m.title}」这件事（${personWord(speaker ?? m.who)}实际说了多少、怎么说的，以正文为准）：${m.respond}${know ? `（当时知道的、看到的：${know}）` : ''}` };
+    return { key: `pocket:${m.id}`, keep: 'next', text: `刚和${userName}说起「${m.title}」这件事（${priorIntent ?? ''}${personWord(speaker ?? m.who)}实际说了多少、怎么说的，以正文为准）：${m.respond}${know ? `（当时知道的、看到的：${know}）` : ''}` };
 }

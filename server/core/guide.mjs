@@ -7,6 +7,7 @@
 // "新事"＝口袋件拿出来或用上了、有人叩门或进场、换了地方（叙述里写着走进、来到……）、新规划落账。
 // 记号都挂在消息上（pos＋fp）：那条消息删了、改了，记号就不算（照 scene.stillThere 的规矩）。
 import { entryOf, afterBlocked, entryProjection, nearPlace as exactPlace } from './planner.mjs';
+import { optionalWaitBlocked } from './plan-supply.mjs';
 import { leadReady, focusLine } from './eventlead.mjs';
 import { stillThere, movedTo } from './scene.mjs';
 import { latestScene, occasionOf, heartToHeart, closeCountsByMessage, tenseStrict } from './occasion.mjs';
@@ -100,7 +101,7 @@ export function signLine(m, { nearPlace = null, names = [] } = {}) {
 export function signposts({ menu = [], today, node = null, players = [], present = [], names = [], visible = [], messages = [], max = GUIDE.max.default, nearPlace = null, render = t => t } = {}) {
     if (!Number.isFinite(today)) return [];
     const picked = [], seen = new Set();
-    const ok = menu.filter(m => LIVE.has(m.status) && entryOf(m) === '到现场' && placeText(m)
+    const ok = menu.filter(m => LIVE.has(m.status) && !optionalWaitBlocked(m) && entryOf(m) === '到现场' && placeText(m)
         && !(Number.isFinite(m.ready_day) && today < m.ready_day) && !afterBlocked(m, menu, x => x.status, { visible, messages }) && goes(m, { players, present, names }))
         .sort((a, b) => rank(a, node) - rank(b, node) || a.id - b.id);
     for (const m of ok) {

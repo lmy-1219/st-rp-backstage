@@ -21,6 +21,7 @@ import { boardFor, sourceVersion, factBasis, factCurrent, factInput } from './bo
 import { capFresh, narratorHandoff, contactRequests } from './door.mjs';
 import { pendingFor } from './pending.mjs';
 import { hasPocketAccess } from './planner.mjs';
+import { candidateBlocked } from './plan-supply.mjs';
 import { timelineFor, paceFor, playModeOf, intimateSetup, intimateStopped, pocketTime, lazyBoardAt, confirmedSceneChange, pocketAvailabilityFor } from './slot.mjs';
 import { isOpenMatter, INTENT, closeIntents } from './matters.mjs';
 import { refusalState } from './refusal-dependencies.mjs';
@@ -776,7 +777,7 @@ export function wantsFor(store, records, chatKey, { messages = null, timeline = 
     const menu = store.menuOf?.(chatKey) ?? [];
     const here = board ? (board.people ?? []).filter(p => ['present', 'remote'].includes(p.status)).map(p => p.name) : present;
     const availability = pocketAvailabilityFor(store, records, chatKey, { menu, messages: rows, timeline, present: here, board });
-    for (const m of menu) if (m.status === 'pocket' && m.who && !refusalHold(m.id) && (!hasPocketAccess(m) || availability.get(m.id)?.allowed === true))
+    for (const m of menu) if (m.status === 'pocket' && m.who && !candidateBlocked(m) && !refusalHold(m.id) && (!hasPocketAccess(m) || availability.get(m.id)?.allowed === true))
         out.push({ who: m.who, kind: '口袋', text: m.title ?? '' });
     try { for (const p of pendingFor(store, records, chatKey, { present, timeline }).items) if (p.kind === '等回音' && p.status === '有回音' && p.owner) out.push({ who: p.owner, kind: '等回音', text: p.text ?? '' }); } catch {}
     for (const r of records?.openIdeas?.(chatKey) ?? []) if (r.type === '想法' && r.holder_name && lastPos - (r.pos ?? 0) <= 30) out.push({ who: r.holder_name, avatar: cardAvatar(r.holder), kind: '兴头', text: r.text ?? '' });

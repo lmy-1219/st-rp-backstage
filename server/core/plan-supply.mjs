@@ -1,3 +1,7 @@
+export const OPTIONAL_WAIT = Symbol('optionalWait');
+export const optionalWaitBlocked = item => item?.[OPTIONAL_WAIT]?.blocked;
+export const candidateBlocked = item => optionalWaitBlocked(item) || fulfillmentBlocked(item);
+
 export function evaluationState(store, chatKey) {
     try { const value = JSON.parse(store.getMeta?.(`plan_eval:${chatKey}`) ?? '{}'); return value && !Array.isArray(value) ? value : {}; }
     catch { return {}; }
@@ -16,11 +20,13 @@ export const SUPPLY_EXHAUSTED = '本依据核验未得结论且预算已尽';
 // 模型答了别的值（比如「不成立」却说不出属于哪一类）本来就不落库，读出来是未核 → 未知 → 可供。
 // 这是从严选的方向：拿不准就放行，交给现场那一眼判断；不拿一次没核成的调用把件扣下。
 // exhausted 只用来写原因（「别再问」由 verificationAgenda 的 due 管），不拦供给。
+// 可选邀约暂停（C36）同「等约定办成」一样返回否决：属于可恢复的供给限制，不是核验结论，所以不带 kind。
 export const VERIFY_VETO = { 前提没了: '核验否决：前提没了', 演过了: '核验否决：已经演过了', 办完了: '核验否决：已经办完了' };
 // 核验答的这一类是不是否决（三类只在 VERIFY_VETO 一处）。
 export function isVerifyVeto(state) { return Object.hasOwn(VERIFY_VETO, state ?? ''); }
 export function supplyVerdict(m, { exhausted = null } = {}) {
     const state = m?.verification?.state;
+    if (optionalWaitBlocked(m)) return { state: '否决', reason: optionalWaitBlocked(m) };
     if (fulfillmentBlocked(m)) return { state: '否决', reason: fulfillmentBlocked(m) };
     if (state === '还成立') return { state: '可供', reason: '核验还成立' };
     if (isVerifyVeto(state)) return { state: '否决', reason: VERIFY_VETO[state], kind: state };

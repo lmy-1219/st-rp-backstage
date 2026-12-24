@@ -31,7 +31,8 @@ export function promiseRelationOf(event, sourceIds) {
     const onlyBasis = event.起因 == null || event.起因 === '' ||
         (event.起因.记录 === id && Object.keys(event.起因).length === 1);
     const entry = event.入戏依据;
-    const ownBasis = entry == null || Array.isArray(entry.记录) && entry.记录.length === 1 && entry.记录[0] === id;
+    const ownBasis = entry == null || (Object.keys(entry).length === 1 && Object.hasOwn(entry, '记录')
+        && Array.isArray(entry.记录) && entry.记录.length === 1 && entry.记录[0] === id);
     if (kind === '只为办成' && (rows.length !== 1 || !onlyBasis || !ownBasis || event.在哪件之后)) return null;
     return { row, kind, version };
 }

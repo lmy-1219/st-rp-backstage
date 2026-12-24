@@ -24,5 +24,12 @@ export function withRecommended(raw = {}, rec = RECOMMENDED) {
         }
         return out;
     };
-    return { config: merge(raw, rec, []), added };
+    const config = merge(raw, rec, []);
+    // 记账思考档跟着推荐型号走（T264）：型号是用户自己选的（两处任一处写了），就不补思考档
+    const effortAt = added.indexOf('stages.extract.effort');
+    if (effortAt >= 0 && !(added.includes('extractor.model') && blank(raw.stages?.extract?.model))) {
+        delete config.stages.extract.effort;
+        added.splice(effortAt, 1);
+    }
+    return { config, added };
 }

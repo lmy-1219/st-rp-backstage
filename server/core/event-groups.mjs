@@ -8,7 +8,8 @@ import { resolveIdentity } from '../extension/sync.mjs';
 import { fresh, hypothetical, negative, uncertain } from './arrangement-source.mjs';
 import { arrangementEvidence, captureArrangement } from './event-arrangements.mjs';
 import { captureRetelling, originalActionQuotes } from './event-retellings.mjs';
-import { cnCount, DAY } from './timescale.mjs';
+import { cnCount, DAY, elapsedUnits } from './timescale.mjs';
+import { noteTime } from './timeline.mjs';
 
 const indefiniteActor = /有人|某人|别人|他人/;
 const missingEvidence = /^(?:还缺|尚缺|缺少|仍缺|缺了|尚需|还要补)(?:一[份张本件])?([\p{Script=Han}A-Za-z0-9-]{2,24})$/u;
@@ -22,9 +23,14 @@ const singularVoice = text => [...words.segment(text)].some(({ segment, index })
     segment === '我' && !collectiveVoice.test(text.slice(index, index + 2)));
 const amountLiteral = /^[\p{Sc}]?[\d零〇一二两三四五六七八九十百千万亿]+(?:元|块|角|分)?$/u;
 const otherEdition = /^(?:的)?(?:副本|复[制印刻]|另[一份件版])/;
-const validObject = object => /^[\p{Script=Han}A-Za-z0-9-]{3,40}$/u.test(object)
+// 两字名只收汉字。下面整词排除的泛称、手续动作、指代词和时间词常出现在记账检索词里，单凭它们认不出是哪一件东西。
+// 词表只用来排除；不在表里不等于是物件，选用时另看依据（见 rowEvidence）。
+const validObject = object => /^(?:\p{Script=Han}{2}|[\p{Script=Han}A-Za-z0-9-]{3,40})$/u.test(object)
     && !/^(?:这|那|该|某|原来那|前面那|同一|一|两|几)[只件个份张枚笔单套批卷本册]/.test(object)
     && !/^(?:交付物|样品|成品|材料|货物|东西|清单|委托|承诺|报酬|款项|这件事)$/.test(object)
+    && !/^(?:物品|物件|原件|文件|资料|消息|事情|事项|手续|任务|工作|时间|地方|地点|地址|价格|价钱|费用|尾款|定金|订金|押金|货款|工钱|酬劳|赏金|金额|账目|约定)$/.test(object)
+    && !/^(?:交付|交接|交还|归还|代收|接收|签收|收件|取件|验收|付款|改约|这里|那里|什么|大家|对方|双方|本人|现在|刚才)$/.test(object)
+    && !/^(?:周[一二三四五六日天末]|[今明昨后前当][天日晚早]|月[初中底]|年[初中底])$/.test(object)
     && !/^(?:所有|两份|多项|其余)|(?:以及|或者|和这|与这|之后|之前|的话|那些|其他)/.test(object);
 
 export function eventGroupDeclaration(item) {
@@ -72,6 +78,28 @@ function objectSpan(text, object) {
     const after = text.slice(end).replace(/^[》」』】”"]/, '');
     return otherEdition.test(after) ? null : { start, end, after };
 }
+
+// 两字名常是更长名称或别的词的一段，分词边界分不开（「信封口」会切成「信封」和「口」）。
+// 前后须是句界、标点，或能看出名称到此为止的虚词、交接动词；认不出时不算提到。三字以上照旧。
+// 后面是「的」时，只有「的」后紧跟报酬词或「事」（说的仍是这一件的报酬、这件事）才算提到；
+// 「账本的钥匙」里所说的东西是后面的词。报酬词只收明指酬劳的，价钱、价格可能是物件本身的售价，不收。
+const shortObject = object => [...object].length === 2;
+const beforeShort = /(?:^|[^\p{Script=Han}A-Za-z0-9-]|[把将的了还回下到收取拿带送交寄递]|[这那][本份个把张封只件串枚])$/u;
+const afterShort = /^(?:$|[^\p{Script=Han}A-Za-z0-9-]|[了时和与在到给我你他她已还这]|的(?=酬劳|酬金|酬谢|报酬|工钱|赏金|佣金|辛苦费|跑腿钱|跑腿费|事(?![物主故]))|当面|亲手|[交送带拿寄递][给到回还去来出]|收[下好])/u;
+function objectMention(text, object) {
+    const span = objectSpan(text, object);
+    return !span || !shortObject(object)
+        || beforeShort.test(text.slice(0, span.start)) && afterShort.test(text.slice(span.end)) ? span : null;
+}
+
+// 首次认两字名时，还要排除身份名册里的人、时间、金额和本条原引里写作去向的地点。
+const towards = /(?:(?<![拿收得接找买取])到|[在至于往向进入去])了?$/u;
+const namesThing = (key, roster, quotes) => resolveIdentity(roster, { name: key }).status === 'unmatched'
+    && !elapsedUnits(key) && !noteTime(key).part && !amountsIn(key).size
+    && !quotes.flatMap(clausesOf).some(clause => {
+        const span = objectSpan(clause, key);
+        return span && towards.test(clause.slice(0, span.start).trimEnd());
+    });
 
 // 地名须有完整的原文字面边界，靠普通检索词或共用动作词不认去向。
 const locative = /[到在至于往向进入]$/u;
@@ -229,16 +257,31 @@ function rowEvidence(row, message, people, existing, sameSourceRows, deliveryEvi
     const sameScopeMoney = sourcePeers.filter(peer => peer.type === '钱' && peer.money?.stage === '说定'
         && partyOf(peer.money.from) === withNames[0] && partyOf(peer.money.to) === actor && Number.isFinite(peer.money.amount));
     const moneyEvidenceFor = object => sameScopeMoney.flatMap(peer => objectSpan(peer.raw_text ?? peer.text, object)
-        ? peer.quotes.filter(quote => message.text.includes(quote) && objectSpan(quote, object) && amountsIn(quote).has(peer.money.amount))
+        ? peer.quotes.filter(quote => message.text.includes(quote) && objectMention(quote, object) && amountsIn(quote).has(peer.money.amount))
         : []);
     const references = new Set(referencesOf(row));
     const quoted = row.quotes.filter(quote => message.text.includes(quote));
-    const vocab = [...new Set([...existing.map(group => group.object), ...row.keys])].filter(key => validObject(key)
-        && !names.has(key) && !amountLiteral.test(key) && key !== row.promise?.when && !!objectSpan(raw, key));
+    const grouped = new Set(existing.map(group => group.object));
+    const named = [...new Set([...grouped, ...row.keys])].filter(key => validObject(key)
+        && !names.has(key) && !amountLiteral.test(key) && key !== row.promise?.when
+        && (!shortObject(key) || grouped.has(key) || namesThing(key, roster, quoted)));
+    const vocab = named.filter(key => !!objectSpan(raw, key));
     const proofs = [];
     for (const quote of quoted) for (const part of quote.split(sentences)) {
         if (!part || uncertain.test(part)) continue;
-        let objects = vocab.filter(object => objectSpan(part, object));
+        let objects = vocab.filter(object => objectMention(part, object));
+        // 两字检索词常是动作词或普通词。有报酬原引或「把它……」为据的两字名优先于没有依据的两字名；
+        // 都没有依据时，同段另有不是送达地点的长名就不认两字名。长名一律保留，仍分不清就不建组。
+        // 字边界只决定能否选中；同段另有哪些两字名按原文字面算，免得漏认一件反使另一件显得唯一。
+        const shorts = named.filter(key => shortObject(key) && part.includes(key));
+        // 同一分句还有别的两字名时，「把」分不出指哪一件。
+        const based = objects.filter(object => shortObject(object) && (moneyEvidenceFor(object).length
+            || clausesOf(part).some(clause => disposalOf(clause, object)
+                && !shorts.some(other => other !== object && clause.includes(other)))));
+        if (based.length) objects = objects.filter(object => !shortObject(object) || based.includes(object));
+        else if (objects.some(object => !shortObject(object)
+            && !clausesOf(part).some(clause => namesDestination(clause, object))))
+            objects = objects.filter(object => !shortObject(object));
         const groupObjects = objects.filter(object => existing.some(group => group.object === object));
         if (groupObjects.length && !currentPromise) objects = groupObjects;
         if (objects.length > 1 && currentPromise) {
@@ -252,14 +295,16 @@ function rowEvidence(row, message, people, existing, sameSourceRows, deliveryEvi
         }
         if (objects.length !== 1) continue;
         const [object] = objects;
-        const anchored = clausesOf(part).filter(clause => objectSpan(clause, object));
+        if (shortObject(object) && !based.includes(object)
+            && shorts.some(other => other !== object && !objectMention(part, other))) continue;
+        const anchored = clausesOf(part).filter(clause => objectMention(clause, object));
         if (anchored.length !== 1) continue;
         const [clause] = anchored, span = objectSpan(clause, object);
         const participants = partyMentions(clause.replace(object, ''), roster);
         const local = [...names].reduce((text, name) => text.replaceAll(name, ''), clause.replace(object, ''));
         const pairedNewPromise = row.money && sourcePeers.some(peer => peer.promise && partyOf(row.money.to) === actor
             && peer.promise.with.some(name => partyOf(name) === partyOf(row.money.from))
-            && peer.quotes.some(evidence => message.text.includes(evidence) && objectSpan(evidence, object) && fresh.test(evidence)));
+            && peer.quotes.some(evidence => message.text.includes(evidence) && objectMention(evidence, object) && fresh.test(evidence)));
         const proof = { object, quote, actor, fresh: fresh.test(part) || !!pairedNewPromise };
         const around = partyMentions(part.replace(object, ''), roster);
         const groups = existing.filter(group => group.object === object);
@@ -459,17 +504,17 @@ function travelEvidence(row, message, people, existing) {
     for (const sentence of message.text.split(sentences)) {
         if (uncertain.test(sentence) || hypothetical.test(sentence)) continue;
         const clauses = clausesOf(sentence).map(clause => clause.replace(/^[（(*]+|[）)*]+$/gu, ''));
-        const objects = existing.filter(group => clauses.some(clause => objectSpan(clause, group.object)));
+        const objects = existing.filter(group => clauses.some(clause => objectMention(clause, group.object)));
         if (row.type === '说') {
             if (objects.length !== 1 || objects[0].parties[0] !== actor || !eligible.includes(objects[0])) continue;
             const [group] = objects;
             if (!clausesOf(summary).some(clause => objectSpan(clause, group.object))) continue;
             const subjects = [...new Set(row.keys)].filter(key => key !== group.object && resolveIdentity(roster, { name: key }).status === 'unmatched'
-                && validObject(key) && !amountLiteral.test(key) && clausesOf(summary).some(clause => namedSpan(clause, key)));
+                && [...key].length >= 3 && validObject(key) && !amountLiteral.test(key) && clausesOf(summary).some(clause => namedSpan(clause, key)));
             for (const subject of subjects) {
                 const stated = clausesOf(summary).some(clause => travelRole(clause, subject, actorName, true)?.joined);
                 if (!stated) continue;
-                const relation = clauses.find(clause => objectSpan(clause, group.object) && cited(clause, subject)
+                const relation = clauses.find(clause => objectMention(clause, group.object) && cited(clause, subject)
                     && partiesIn(clause) && travelRole(clause, subject, actorName)?.joined);
                 if (!relation) continue;
                 const limits = clauses.filter(clause => cited(clause, clause) && restrictionOn(clause, subject));
@@ -695,6 +740,8 @@ export function captureEventGroupEvidence(row, { message, chatKey, people, exist
     const candidate = travel ?? (relevantType.has(row.type) ? rowEvidence(row, message, people, existing, sameSourceRows, deliveryEvidence) : null);
     const { actionTargets, ...basis } = candidate ?? {};
     const proof = candidate && basis;
+    // 复述里只有物件名收紧两字边界；同一查找函数还用来认人名，人名照旧。
+    const groupMention = (text, term) => (existing.some(group => group.object === term) ? objectMention : objectSpan)(text, term);
     // 顾客的原有发言、有效条件和其他已有成员仍走原归属。
     const player = people.messages.findLast(m => m.is_user && !m.hidden && m.pos <= message.pos);
     const identities = player?.name ? [...people.roster, { name: player.name, avatar: 'user' }] : people.roster;
@@ -703,7 +750,7 @@ export function captureEventGroupEvidence(row, { message, chatKey, people, exist
     const outsideParties = parties => identities.filter(person => person.name && person.avatar !== row.holder
         && !parties.includes(person.avatar)).map(person => person.name);
     const retelling = !proof && (message.is_user || resolveIdentity(identities, { avatar: row.holder }).person)
-        ? captureRetelling(row, message, existing, { objectSpan, partyNames, outsideParties, references: referencesOf(row),
+        ? captureRetelling(row, message, existing, { objectSpan: groupMention, partyNames, outsideParties, references: referencesOf(row),
             outOfScope: quote => hypothetical.test(quote) || fresh.test(quote) || /[？?]$/u.test(quote) })
         : null;
     if (retelling) return { retelling, source: snapshot(message), chatKey, signature: factSignature(row), claim: null };
