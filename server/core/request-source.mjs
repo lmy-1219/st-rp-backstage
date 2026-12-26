@@ -119,7 +119,7 @@ function adoptedRequestSource(origin, message, birth = null) {
 
 export function requestSourceContext(store, chatKey, through = Infinity, { historical = false } = {}) {
     const chat = store.requireChat(chatKey), history = store.historyOf(chatKey);
-    const currentMessages = store.currentMessages(chatKey);
+    const currentMessages = store.currentMessages(chatKey, { includePrivate: true });   // T275：这里逐条自判谁读得到
     const messages = currentMessages.filter(m => m.pos <= through);
     const byPos = new Map(messages.map(m => [m.pos, m]));
     const life = readRequestMeta(store.getRawMeta(`request_source_life:${chatKey}`), null);

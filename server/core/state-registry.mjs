@@ -237,12 +237,12 @@ export const META = [
 
 // ST 那边的东西，不在后台库里：登记在这里只为让总账 57 行都有去处；state-dump 倒不到它们（量尺在后台这一边）。
 export const EXTERNAL = [
-    { key: 'st:chatMetadata.rp_emergence', ledger: 'E1', status: 'YPY', note: '我们的窗口标记、openingMuted；ST 整份复制' },
+    { key: 'st:chatMetadata.rp_emergence', ledger: 'E1', status: 'YPY', note: '我们的窗口标记、openingMuted；ST 整份复制。sharing＝给看开关 { 收件人头像: [{ 读者, by＝发起楼编号 }] }；shareHint＝点给看后给在场者的一句（at＝点时末尾楼编号）' },
     { key: 'st:chatMetadata.contextIsolation', ledger: 'E2', status: 'YNP', note: '在场区间；分支窗接入时认领一次：先撤纠正账、再按切点折算（规则表见 extension/presence.mjs 的 BRANCH_KEY_RULES，唯一一张）' },
     { key: 'st:chatMetadata.rpeManualMuted', ledger: 'E3', status: 'YNY' },
     { key: 'st:chatMetadata.rpeExecution…', ledger: 'E4', status: 'YNY', note: 'rpeExecution rpeLeaveEvents rpeLeaveRetries rpeBoardApplied rpeCardChoices rpeMuteRecovery rpeDoorNoticed' },
     { key: 'st:chatMetadata.other', ledger: 'E5', status: 'YNY', note: '其余窗口标记（规则表 E5 一类）。T169 第 2 组：rpeBranchParentAnchors、rpeBranchLegacyAnchors、rpeBranchLedgerBackup 三个认领备份键＝遗留只读，不再写（主窗 12/05：认领由 cutFuture 和主件作答，备份没人读）；她已有的数据原样带走，代码也不读' },
-    { key: 'st:message.extra', ledger: 'E6', status: 'YYY', note: 'rp_board rp_vis rp_day rp_door rp_lore rp_fresh rpeSourceId rpeArrival rpePresence rpePresenceOpen。T168：rpeSourceId 每次同步前补号（swipe_info[i].extra 同号）；面板纠正 rp_board.people[*].rpeDecision 带 sid，挂版（编号＋版号），纠正账键「人:楼:sid:编号」，旧纠正按指纹；rpeMessageId 不再读（同文实例只认 rpeSourceId，主窗 12/05）。T169：rpePresence／rpePresenceOpen 一套读法（C2 收拢）：挂版只有一个判定 pinnedRow（编号＋指纹＋稿位），确认楼路径（derivePresence，本窗点过确认楼才用，由调用方传确认楼视图）和窗口读口（overlayManualLeaves 查 EVENT_KINDS：手动离场、手动进场挂楼只认编号，自动离场、自动准备挂版）共用；sw 可为 null（承载楼没有稿槽）。T169 第 2 组（二）：手动 /进场在 rpePresenceOpen 挂 segment-open 事件（挂楼），窗口读口同一函数叠读（进场从下一楼起，带 way）；门那条照旧开段' },
+    { key: 'st:message.extra', ledger: 'E6', status: 'YYY', note: 'rp_board rp_vis rp_day rp_door rp_lore rp_fresh rpeSourceId rpeArrival rpePresence rpePresenceOpen rp_calls（T278 另在聊天元数据 rp_emergence.buttons 记本窗按钮改名、隐藏，lastDm 记上次私信收件人）rp_follow rp_follow_stop rp_follow_seen。T277：对方追加消息记在楼上（追加的那条、打住记在当时最后一楼、小字点掉），跟着楼走。T273：rp_calls＝电话按钮记在那一楼的挂断、未接通（{type,avatar,name}），跟着楼走；T168：rpeSourceId 每次同步前补号（swipe_info[i].extra 同号）；面板纠正 rp_board.people[*].rpeDecision 带 sid，挂版（编号＋版号），纠正账键「人:楼:sid:编号」，旧纠正按指纹；rpeMessageId 不再读（同文实例只认 rpeSourceId，主窗 12/05）。T169：rpePresence／rpePresenceOpen 一套读法（C2 收拢）：挂版只有一个判定 pinnedRow（编号＋指纹＋稿位），确认楼路径（derivePresence，本窗点过确认楼才用，由调用方传确认楼视图）和窗口读口（overlayManualLeaves 查 EVENT_KINDS：手动离场、手动进场挂楼只认编号，自动离场、自动准备挂版）共用；sw 可为 null（承载楼没有稿槽）。T169 第 2 组（二）：手动 /进场在 rpePresenceOpen 挂 segment-open 事件（挂楼），窗口读口同一函数叠读（进场从下一楼起，带 way）；门那条照旧开段' },
     { key: 'st:group.disabled_members', ledger: 'E7', status: 'NNN', note: '群静音表，D-405 由扩展对齐' },
 ];
 

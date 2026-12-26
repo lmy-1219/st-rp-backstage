@@ -14,7 +14,7 @@ import { locateNoticeFloor, noticeFloor, noticeDisapproves } from './notice-sour
 import { PARSED_RESPONSE_INITIATOR, PARSED_RESPONSE_PARTS, fullResponse, publicResponse } from './response-parts.mjs';
 import { decideRecordKnowledge, recordAudienceFor, legacyMenuCopies, knowsByName, setRecordCallContexts, recordReceiptRows } from './records.mjs';
 import { callContexts } from './arrival.mjs';
-import { visibilityTag, visOf, visibleTo, wayOf } from './visibility.mjs';
+import { visibilityTag, visOf, visibleTo, wayOf, isPlayerDm, dmTo } from './visibility.mjs';
 import { measure } from './request-timing.mjs';
 import { weekOf } from './drift.mjs';
 import { messageBasis } from './source-basis.mjs';
@@ -752,7 +752,7 @@ export function openStore(file) {
                 const prior = tag !== null && q('select vis from messages where story_id = ? and fp = ?').get(chat.story_id, m.f);
                 const vis = tag === false ? invalidVisibility(prior?.vis) : tag && JSON.stringify(tag);
                 if (prior && vis !== prior.vis) changedVis ||= JSON.stringify(tag) !== JSON.stringify(storedVisibilityTag(prior.vis));
-                stored += Number(insert.run(chat.story_id, m.f, m.u ? 1 : 0, m.s, m.n ?? null, m.t, now(), m.l?.length ? JSON.stringify(m.l) : null, vis).changes);
+                stored += Number(insert.run(chat.story_id, m.f, m.u ? 1 : 0, m.s, m.n ?? null, m.x ? '' : m.t, now(), m.l?.length ? JSON.stringify(m.l) : null, vis).changes);
             }
             if (changedVis) bumpAuthorization(`story:${chat.story_id}`);
         });
@@ -1084,7 +1084,9 @@ export function openStore(file) {
             } finally { readingCalls.delete(chatKey); }
         });
     }
-    function currentMessages(chatKey, { revision, refresh } = {}) {
+    // T275：玩家发出的私信楼默认置隐藏、清空正文（库里不动）。reader（角色头像）＝取他本人的材料，发给他的那几楼给原样；
+    // includePrivate＝记账、叩门、玩家自己看的读口
+    function currentMessages(chatKey, { revision, refresh, reader = null, includePrivate = false } = {}) {
         externalVersion();
         const cache = memoStore.get('messages')?.map;
         if (refresh || (revision !== undefined && cache?.get(chatKey)?.revision !== revision)) {
@@ -1093,7 +1095,44 @@ export function openStore(file) {
         }
         const rows = memo('messages', chatKey, () => readMessages(chatKey)).rows;
         const calls = callContextsFor(chatKey);
-        return calls.size ? rows.map(message => calls.has(message.pos) ? { ...message, callContext: calls.get(message.pos) } : message) : copyArr(rows);
+        const out = calls.size ? rows.map(message => calls.has(message.pos) ? { ...message, callContext: calls.get(message.pos) } : message) : copyArr(rows);
+        // 只有玩家看得见的动作楼：谁取都是空的隐藏楼，记账也一样
+        for (let i = 0; i < out.length; i++) if (out[i].boardMark?.includes('"unseen":true')) out[i] = { ...out[i], hidden: 1, text: '' };
+        // 给看（LX02）：标记在那一楼的 rp_vis.seen 上；from＝点给看时的楼位（认不出就当早已给看），按更早的楼位取数时用
+        if (out.some(m => m.extra?.rp_vis?.seen)) {
+            const at = new Map(out.filter(m => m.sid).map(m => [m.sid, m.pos]));
+            for (let i = 0; i < out.length; i++) if (out[i].extra?.rp_vis?.seen) out[i] = { ...out[i], shownTo: Object.entries(out[i].extra.rp_vis.seen).filter(([, x]) => x.on).map(([avatar, x]) => ({ avatar, from: at.get(x.since) ?? -1 })) };
+        }
+        if (includePrivate || !out.some(isPlayerDm)) return out;
+        const who = reader && { avatar: reader, name: rosterName(chatKey, reader) };
+        return out.map(m => !isPlayerDm(m) || who && (dmTo(m, who) || m.shownTo?.some(x => x.avatar === who.avatar)) ? m : { ...m, hidden: 1, text: '', playerDm: true, storedHidden: m.hidden });
+    }
+    // 写给某位角色本人用的原文（进场简报、离开前那几句）：只留他读得到的（visibleTo）。
+    // apart＝他不在这儿（电话、消息）：现场的话隔着消息听不见，只留发给他的、他自己的、给他看过的，和他当时当面在场的
+    function heardBy(chatKey, messages, { avatar, name }, { apart = false } = {}) {
+        const roster = [...new Map([...(getCast(setupKeyOf(chatKey)) ?? []), ...(fromJson(requireChat(chatKey).members) ?? [])].map(p => [p.avatar, p])).values()];
+        const present = apart ? presenceAtFor(chatKey, messages) : null;
+        const own = m => m.speaker === avatar || dmTo(m, { avatar, name }) || visOf(m)?.toAvatar === avatar || m.shownTo?.some(x => x.avatar === avatar);
+        // 通话里的人读这通话；旁人只读得到外放的（他当时不在那间屋里也一样）。悄悄那一次的现场占位句也不给
+        const overheard = m => m.callContext?.calls.every(call => call.avatar === avatar || call.mode === '外放') ?? true;
+        const hushed = m => String(m.boardMark ?? '').includes('"quiet":true');
+        return messages.filter(m => !m.hidden && overheard(m) && !hushed(m) && visibleTo({ message: m, viewer: { avatar, name }, roster }) && (!apart || own(m) || !!present?.(avatar, m.pos)));
+    }
+    // 读者的名字：群名单，没有就看角色名册
+    function rosterName(chatKey, avatar) {
+        const members = fromJson(requireChat(chatKey).members) ?? [];
+        return members.find(m => m.avatar === avatar)?.name ?? getCast(setupKeyOf(chatKey)).find(c => c.avatar === avatar)?.name ?? null;
+    }
+    // 私信楼的指纹 → 读得到它的人（记录读口用）：收件人，加上被给看的人（from＝从哪一楼之后起）
+    function playerDmFloors(chatKey) {
+        const rows = currentMessages(chatKey, { includePrivate: true }).filter(m => isPlayerDm(m) || m.shownTo);
+        // 正文相同的几楼指纹相同（一次群发同一句）：收件人合在一起，谁是收件人谁读得到
+        const out = new Map();
+        for (const m of rows) {
+            const was = out.get(m.fp), own = isPlayerDm(m) ? [{ avatar: visOf(m).toAvatar ?? null, name: visOf(m).to ?? null }] : [];
+            out.set(m.fp, { own: was?.own || own.length ? [...(was?.own ?? []), ...own] : null, shownTo: [...(was?.shownTo ?? []), ...(m.shownTo ?? [])] });
+        }
+        return out;
     }
     function readMessages(chatKey) {
         const meta = q('select (select value from meta where key = ?) drafts, (select value from meta where key = ?) revision').get(`door_handoffs:${chatKey}`, `sync_rev:${chatKey}`);
@@ -3174,9 +3213,9 @@ export function openStore(file) {
     setRecordCallContexts(db, callContextsFor, fulfillmentClock);
     const api = { authorizationVersion, authorizationEpoch, externalVersion, changeVersion: () => changesQ.get().n, commitSlot: tx, prepareSlotRollback, declarationsOf: readDeclarations, cachedDeclarations, putDeclarations, awayTailCutRevision,
         eventEchoStep,
-        memberNameIndex, recordKnowledgeFor, arrivalsAt, menuAppearances, setPlanEchoReader, planEchoMenuVersion, commitPlanEchoConsumptions, planEchoConsumptions,
+        memberNameIndex, recordKnowledgeFor, heardBy, arrivalsAt, menuAppearances, setPlanEchoReader, planEchoMenuVersion, commitPlanEchoConsumptions, planEchoConsumptions,
         responseBasisLive: responseStillLive, samePlanResponseBasis, planResponseBasis, planResponseCutoff, planInputVersion, planDirectInput, requireLegacyPlanResponse, planAttemptInput, bindPlanAttemptInput, requirePlanAttemptInput, clearPlanRepair,
         optionalWaitMaterial, commitOptionalWaitChange,
-        deriveReader, setRefusalState, receiptRosterOf, stageReceiptOf, arrivalBasis: (chatKey, input) => arrivalBasis({ currentMessages }, chatKey, input), menuEvidenceRecords, recordEvidenceLive, setConfirmedDayOf, confirmedDayAt: (chatKey, pos) => confirmedDayOf?.(chatKey, pos) ?? null, basisLive, sourceLive, sourceReader, knockLive, knockLiveFor, sourceStateFor, getRawMeta, responseMenuHistory, setupKeyOf, setupIdMap, progressKeyOf, setAbsenceMode, planAttemptTimings, planNumber, setPlanSource, abandonPlan, savePlanPartial, planAttemptText, planRepairCandidate, intimateProgressOf, putIntimateProgress, logIntimateStop, intimateStopsOf, beginPlanAttempt, activePlanAttempt, ownsPlanAttempt, updatePlanAttempt, finishPlanAttempt, planAttempts, planningState, moveMenu, putSnapshot, snapshotOf, logEvent: log, menuLogMax, settledSince, putGiven, seeLore, loreOf, setLore, db, markFreshened, sameMessage, historyOf, inheritedMeta, playerNames, putEpisodes, episodesOf, editEpisode, putStateNotes, stateNotesOf, join, open, autoExtract, setEnabled, setOptions, putMessages, sync, syncRevision, alignCastToGroup: (storyId, members, chatKey = null) => tx(() => alignCastToGroup(storyId, members, chatKey)), currentMessages, getSlot, getSlotParts, putSlot, recentSlotIds, putCarry, carryBefore, contactOffers, putContactOffer, getCast, putCast, profileOf, putProfile, putCardText, setInterests, absences, putAbsence, markAbsenceSeen, setAbsenceStory, setAbsenceDays, getMeta, setMeta, lastPlan, lastReadyPlan, readyPlans, planById, setPlanBrief, pendingPlans, requestPlan, failPlan, submitPlan, appendMenu, menuOf, menuFulfillmentKnown, menuResponseOwner, menuResponseParts, menuHandovers, planUsageSet, planItems, updateMenu, addHandoff, handoffById, pendingHandoff, pendingHandoffs, closeHandoff, relationsOf, putRelations, setupOf, setupAt, setupDraft, startSetup, finishSetup, markSetupHandoff, failSetup, saveSetupDraft, confirmSetup, updateSetupData, discardSetupDraft, addNote, clearNotes, notesOf, status, requireChat, close: () => db.close() };
+        deriveReader, setRefusalState, receiptRosterOf, stageReceiptOf, arrivalBasis: (chatKey, input) => arrivalBasis({ currentMessages }, chatKey, input), menuEvidenceRecords, recordEvidenceLive, setConfirmedDayOf, confirmedDayAt: (chatKey, pos) => confirmedDayOf?.(chatKey, pos) ?? null, basisLive, sourceLive, sourceReader, knockLive, knockLiveFor, sourceStateFor, getRawMeta, responseMenuHistory, setupKeyOf, setupIdMap, progressKeyOf, setAbsenceMode, planAttemptTimings, planNumber, setPlanSource, abandonPlan, savePlanPartial, planAttemptText, planRepairCandidate, intimateProgressOf, putIntimateProgress, logIntimateStop, intimateStopsOf, beginPlanAttempt, activePlanAttempt, ownsPlanAttempt, updatePlanAttempt, finishPlanAttempt, planAttempts, planningState, moveMenu, putSnapshot, snapshotOf, logEvent: log, menuLogMax, settledSince, putGiven, seeLore, loreOf, setLore, db, markFreshened, sameMessage, historyOf, inheritedMeta, playerNames, putEpisodes, episodesOf, editEpisode, putStateNotes, stateNotesOf, join, open, autoExtract, setEnabled, setOptions, putMessages, sync, syncRevision, alignCastToGroup: (storyId, members, chatKey = null) => tx(() => alignCastToGroup(storyId, members, chatKey)), currentMessages, playerDmFloors, getSlot, getSlotParts, putSlot, recentSlotIds, putCarry, carryBefore, contactOffers, putContactOffer, getCast, putCast, profileOf, putProfile, putCardText, setInterests, absences, putAbsence, markAbsenceSeen, setAbsenceStory, setAbsenceDays, getMeta, setMeta, lastPlan, lastReadyPlan, readyPlans, planById, setPlanBrief, pendingPlans, requestPlan, failPlan, submitPlan, appendMenu, menuOf, menuFulfillmentKnown, menuResponseOwner, menuResponseParts, menuHandovers, planUsageSet, planItems, updateMenu, addHandoff, handoffById, pendingHandoff, pendingHandoffs, closeHandoff, relationsOf, putRelations, setupOf, setupAt, setupDraft, startSetup, finishSetup, markSetupHandoff, failSetup, saveSetupDraft, confirmSetup, updateSetupData, discardSetupDraft, addNote, clearNotes, notesOf, status, requireChat, close: () => db.close() };
     return api;
 }

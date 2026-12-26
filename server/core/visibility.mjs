@@ -5,6 +5,7 @@
 
 
 // 方式归成三种：电话、消息、上门；认不出的照原样留着
+import { sameIdentity } from './cast.mjs';
 import { visibleTo as readerCanSee, visibilityTag, visibilityWay as wayOf, callAudienceOf } from '../extension/sync.mjs';
 export { visibilityTag, wayOf, callAudienceOf };
 // 只有这两种是私密的
@@ -19,6 +20,20 @@ export function visTag(from, way, to = null, { fromAvatar = null, toAvatar = nul
 export function visOf(message) {
     return visibilityTag(message?.extra?.rp_vis);
 }
+
+// 玩家发出的私信楼（T275）。消息读口、记录读口、叩门、记账都用这一个判断。
+export const isPlayerDm = message => { const v = !!message?.is_user && visOf(message); return !!v && v.way === '消息' && !!(v.to || v.toAvatar); };
+// 给“谁走了”这类判断用：角色的来信只说发来一条消息，正文不给
+export const briefText = m => !m.is_user && visOf(m)?.way === '消息' ? '（发来一条消息）' : null;
+// 这条私信是发给他的吗：有头像按头像，只有名字按名字
+// to、who 都是 { avatar, name }；认人走现有的 sameIdentity（有头像认头像）
+export const dmReaches = (to, who) => !!who && sameIdentity({ avatar: to.avatar ?? undefined, name: to.name }, who);
+export const dmTo = (message, who) => { const v = isPlayerDm(message) && visOf(message); return !!v && dmReaches({ avatar: v.toAvatar, name: v.to }, who); };
+
+// 现场楼的占位标记（随同步放在 boardMark 里）：占位句说的那个人。认不出就当没有
+export const dmNoteIn = message => { try { const m = typeof message?.boardMark === 'string' ? JSON.parse(message.boardMark) : message?.boardMark; return m?.dmNote ?? null; } catch { return null; } };
+// 占位句里说到的是不是他（几位收件人时逐个认）
+export const dmNoted = (note, who) => !!note && (note.to ?? [note]).some(to => dmReaches(to, who));
 
 export const isPrivate = message => { const v = visOf(message); return v === false || PRIVATE.has(v?.way) || callAudienceOf(message)?.mode === '私密'; };
 

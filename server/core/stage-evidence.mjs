@@ -23,7 +23,7 @@ function stageSource(history, messages, chatKey, ref, through) {
 export function stageEvidenceReader(check) {
     if (!check?.at || !check.store.historyOf) return () => false;
     const { store, chatKey, at } = check;
-    const messages = new Map(store.currentMessages(chatKey).map(m => [m.pos, m]));
+    const messages = new Map(store.currentMessages(chatKey, { includePrivate: true }).map(m => [m.pos, m]));
     check.offered = [];
     return (row, parts, rendered, addNumber = false) => {
         if (!Number.isSafeInteger(row?.id) || row.id <= 0 || row.pos > at.pos || row.source_basis || row.guess || row.fabricated) return false;
@@ -112,7 +112,7 @@ export function requireStageVerdict(store, chatKey, verdict, through) {
 
 export function stageProofLive(store, chatKey, evidence, through) {
     const history = store.historyOf(chatKey);
-    const messages = new Map(store.currentMessages(chatKey).map(m => [m.pos, m]));
+    const messages = new Map(store.currentMessages(chatKey, { includePrivate: true }).map(m => [m.pos, m]));
     return evidence.every(ref => {
         const message = stageSource(history, messages, chatKey, ref, through);
         if (!message) return false;

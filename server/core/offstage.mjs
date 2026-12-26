@@ -14,6 +14,8 @@ import { personOf } from './relations.mjs';
 import { rankByOverlap } from './recall.mjs';
 import { knowsByName, validOffstageExchange } from './records.mjs';
 import { activeRoster, isCard } from '../extension/sync.mjs';
+import { setupKeyOfChat } from './setup-key.mjs';
+import { sameText } from '../extension/source-valid.mjs';
 import { cardMeta, messageIsPerson, resolveIdentity, sameIdentity } from './cast.mjs';
 
 const CAMERA_NAME = '旁白';
@@ -72,18 +74,61 @@ export function offstageFacts({ visible = [], since = 0, roster = [], rel = null
 // ② 送到他那儿的：记成他碰上的一件事（只他知道，这几天他开口都带着，有了着落记账"了结"）
 // 托人转告、带话的：话还在转告的人手上，不算送到（等转告的那条再说）
 const RELAY = /转告|带话|带句话|捎句话|捎话|传话|替[^，。]{0,6}告诉|让[^，。]{0,8}告诉|帮[^，。]{0,6}问/;
+// "到谁手上"那一列：原来只是名字；联系经过（T271）存成 { who, kind, knows }。
+function reachesOf(value) {
+    if (!value) return [];
+    try {
+        const contact = JSON.parse(value);
+        if (contact?.who && contact.knows) return [contact, ...(contact.also ? [{ who: contact.also, kind: null }] : [])];
+    } catch {}
+    return [{ who: value, kind: null }];
+}
 export function reachDeliveries({ visible = [], since = 0, roster = [] } = {}) {
     const carded = cardedOf(roster);
     const names = roster.map(e => e.name);
-    const out = [];
-    for (const r of visible) {
-        if (!(r.id > since) || !r.reach || RELAY.test(r.text)) continue;
-        const e = carded.find(x => sameName(x.name, r.reach, names));
+    const out = [], once = new Map();   // 值：给过他这一句的那几条带联系经过的记录号
+    for (const r of visible) for (const { who, kind, knows } of reachesOf(r.reach)) {
+        // 没联系上、他回过话：只给他自己那边知道的那一句，不照抄原记录（原记录常带来意）
+        if (!(r.id > since) || !kind && RELAY.test(r.text)) continue;
+        const e = carded.find(x => sameName(x.name, who, names));
         if (!e || knowsByName(r, e.name, (a, b) => sameName(a, b, names))) continue;
-        out.push({ source: r.id, fp: r.fp, type: '做', text: `${e.name}这边收到了（送到${personWord(e.name)}那儿、带给${personWord(e.name)}的）：${tidy(r.text)}`.slice(0, 220), holder: e.avatar, holderName: e.name, audience: [e.name], about: e.name, keys: r.keys ?? [],
-            matter: { kind: '收到', title: clip(tidy(r.text), 24), entry: '镜头外', who: e.name }, links: [{ to: r.id, kind: TOLD_LINK }] });
+        // 同一条消息、同一个人、同一类只出一条；这条记录已给过他那一句的，换个称呼也不再照抄原话给他
+        const own = JSON.stringify([r.id, e.avatar]), key = kind ? JSON.stringify([r.fp, e.avatar, kind]) : own;
+        if (once.has(key)) { if (kind) once.set(own, once.get(key)).get(key).push(r.id); continue; }
+        const from = kind ? [r.id] : [];
+        if (kind) once.set(key, from).set(own, from);
+        const body = tidy(kind ? knows : r.text);
+        out.push({ from, source: r.id, fp: r.fp, type: '做', text: kind ? body : `${e.name}这边收到了（送到${personWord(e.name)}那儿、带给${personWord(e.name)}的）：${body}`.slice(0, 220), holder: e.avatar, holderName: e.name, audience: [e.name], about: e.name, keys: kind ? [] : r.keys ?? [],
+            // 这两类不接原记录的链接：读记录时"这件事"一类的指代会顺着链接把原记录（带来意）接在后面
+            matter: { kind: kind ?? '收到', title: clip(body, 24), entry: '镜头外', who: e.name }, links: kind ? [] : [{ to: r.id, kind: TOLD_LINK }] });
     }
     return out;
+}
+
+// T273：电话按钮点了「未接通」的楼（同步带来的 missedCall 标记）
+export function missedCalls(messages = []) {
+    return messages.filter(m => !m.hidden && m.boardMark?.includes('missedCall')).flatMap(m => {
+        let list; try { list = JSON.parse(m.boardMark).missedCall; } catch {}
+        return (Array.isArray(list) ? list : []).filter(x => x?.avatar).map(x => ({ avatar: x.avatar, pos: m.pos, fp: m.fp }));
+    });
+}
+// 由程序记给对方本人，形状和去重同总结记下的「没联系上」；挂在那一楼上，楼删了就看不见
+export function recordMissedCalls(store, records, chatKey) {
+    const messages = store.currentMessages(chatKey), calls = missedCalls(messages);
+    if (!calls.length) return 0;
+    const chat = store.requireChat(chatKey), roster = store.getCast(setupKeyOfChat(store, chat)) ?? [];
+    const userName = [...messages].reverse().find(m => m.is_user)?.name ?? '玩家';
+    const all = records.visible(chatKey, { all: true });
+    let made = 0;
+    for (const call of calls) {
+        const who = roster.find(p => p.avatar === call.avatar)?.name;
+        if (!who || all.some(r => sameText(r.fp, call.fp) && (r.holder === call.avatar || knowsByName(r, who)) && r.matter?.kind === '没联系上')) continue;
+        const text = `${userName}给${who}打过电话，${who}没接到。`;
+        records.addDerived({ storyId: chat.story_id, fp: call.fp, type: '做', text, holder: call.avatar, holderName: who, audience: [who], about: who,
+            matter: { kind: '没联系上', title: text, entry: '镜头外', who } });
+        made++;
+    }
+    return made;
 }
 
 // ④ 约定或安排牵扯到不在场的有卡人：先挑出有可能该知会的人，再让模型判哪部分会告诉他。

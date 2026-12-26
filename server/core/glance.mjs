@@ -3,6 +3,7 @@
 // 以前各调一次、串着等（试玩里每次 40 秒上下）；这里并成一次调用：两份规矩各自原样，答案合成一个 JSON 的两格。
 // 第三眼（第十节"谁走了"兜底）：自动离场程序拿不准的那几位，顺着这一次问；两眼都不用看时单独小问一次。
 // 只有一眼要看时照旧单独调（main.runState／runScene），解析失败的那一格照单独调失败处理。面板能关（glance.enabled）。题材无关。
+import { briefText } from './visibility.mjs';
 import { STATE_SYSTEM, parseState } from './state.mjs';
 import { SCENE_SYSTEM, parseScene } from './scene.mjs';
 import { claimRequestRound, commitRequests, prepareRequests } from './request-evidence.mjs';
@@ -82,7 +83,7 @@ export function leftPrompt({ doubts = [], messages = [], userName = '玩家', re
     return [
         '【要复核的几位】', ...doubts.map(d => '· '+d.who+'（'+(d.status==='remote'?'远程':'当面')+'；叫法：'+(d.aliases??[d.who]).join('、')+'；起疑条：'+d.at+'）：'+d.why+(d.pendingAt!=null?'；已核被打发未动〔'+d.pendingAt+'〕：'+(d.pendingQuote??''): '')),
         '', '【从上次判过以后】（'+userName+'是玩家的角色）',
-        ...material.map(m=>'〔'+m.pos+'〕'+(m.is_user?userName:(m.name??m.speaker))+'：'+clip(m.text)),
+        ...material.map(m=>'〔'+m.pos+'〕'+(m.is_user?userName:(m.name??m.speaker))+'：'+clip(briefText(m) ?? m.text)),
     ].join('\n');
 }
 

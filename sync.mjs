@@ -186,7 +186,7 @@ export function buildSequence(chat, fallbackAvatar = null, generating = null, ro
     const window = sequenceWindow(chat);
     const { end } = window;
     let pending = window.pending;
-    for (const message of chat.slice(0, end)) {
+    for (const message of liveShares(chat).slice(0, end)) {
         const speaker = speakerOf(message, fallbackAvatar);
         const f = fingerprintMessage(message, speaker);
         const { w, swipes, pending: revisionPending } = sequenceRevision(message, speaker, f, generating, chat[end - 1]);
@@ -210,6 +210,14 @@ export function buildSequence(chat, fallbackAvatar = null, generating = null, ro
         const audiences = (Array.isArray(message.extra?.rp_call_audience) ? message.extra.rp_call_audience : [])
             .filter(a => sameText(a?.fp, f) && typeof a.avatar === 'string' && CALL_AUDIENCES.includes(a.mode));
         if (audiences.length) b = { ...b, callAudience: audiences };
+        // T273：点了「未接通」的那一楼，交给后台补记给对方本人
+        const missed = callsOn(message).filter(m => m.type === 'missed');
+        if (missed.length) b = { ...b, missedCall: missed.map(m => ({ avatar: m.avatar })) };
+        // T275：现场楼上的占位句指向哪个收件人
+        // 只有玩家看得见的动作楼：正文不带给后台（记账、场记、规划都读不到）
+        if (message.extra?.rp_dm_unseen) b = { ...b, unseen: true };
+        const note = dmNoteOf(message);
+        if (note) b = { ...b, dmNote: { avatar: note.avatar, name: note.name, ...(note.to ? { to: note.to } : {}), ...(note.quiet ? { quiet: true } : {}) } };
         // i：这一楼的编号（T168；重号由后台主件查重，这里原样带）
         const i = typeof message.extra?.rpeSourceId === 'string' && message.extra.rpeSourceId.trim() ? message.extra.rpeSourceId : null;
         seq.push({
@@ -221,10 +229,185 @@ export function buildSequence(chat, fallbackAvatar = null, generating = null, ro
         // l：生成这条时酒馆真触发的世界书（扩展记在 extra.rp_lore 上）
         const l = Array.isArray(message.extra?.rp_lore) ? message.extra.rp_lore.filter(k => typeof k === 'string') : [];
         if (!bodies.has(f)) bodies.set(f, { f, u: !!message.is_user, s: speaker, n: message.name ?? null,
-            t: String(message.mes ?? ''), ...(l.length ? { l } : {}), ...(v ? { v } : {}) });
+            t: String(message.mes ?? ''), ...(l.length ? { l } : {}), ...(v ? { v } : {}), ...(message.extra?.rp_dm_unseen ? { x: 1 } : {}) });   // x：只有玩家看得见的动作，后台不存正文
     }
     if (seq.length) seq[0].visVersion = 1; // 序列首楼标协议版本，同一包重送时沿用。
     return { seq, bodies, pending, doorHandoffs: doorHandoffs(chat.slice(0, end), fallbackAvatar, roster) };
+}
+
+// T275：一次发送的两条。私信楼 extra.rp_vis＋rp_dm={ id, … }；现场楼 extra.rp_dm_note={ id, avatar, name }（占位句是程序写的）
+export const dmNoteOf = message => { const n = message?.is_user ? message.extra?.rp_dm_note : null; return n?.name ? n : null; };
+// 现场楼那一句（程序写的）：names 收件人，shown 这次给谁看了，quiet 悄悄（旁人只看见小动作）
+export const dmNoteText = (names, { shown = [], quiet = false } = {}) => quiet ? '有点心不在焉，手上有小动作。'
+    : `给${[names].flat().join('、')}${[names].flat().length > 1 ? '各' : ''}发了条消息${shown.length ? `，拿给${shown.join('、')}看了` : ''}。`;
+// 点旧消息给看时给在场人的一句：who 正要接话的角色，names 给看给了谁
+export const showNotice = (names, who, userName = '玩家', peerName = '对方') => names.includes(who) ? `（${userName}刚把和${peerName}的消息拿给你看了。）` : `（${userName}只把和${peerName}的消息给${names.join('、')}看了，没给你看。）`;
+
+// 玩家发出的私信楼
+export const isDmRow = m => !!m?.is_user && !!m.extra?.rp_dm;
+export function dmNotice(chat, through, avatar, userName = '玩家', present = () => false) {
+    const names = [];
+    for (let at = Math.min(through, chat.length - 1); at >= 0 && chat[at]; at--) {
+        const row = chat[at];
+        if (row.is_system) continue;
+        if (!row.is_user) break;
+        if (dmNoteOf(row) || !isDmRow(row)) break;
+        const to = row.extra.rp_vis;
+        if (to.toAvatar === avatar || !present(avatar, at) || to.seen?.[avatar]?.on) return '';
+        if (!to.quiet) names.unshift(to.to);
+    }
+    return names.length ? `${userName}刚给${names.join('、')}${names.length > 1 ? '各' : ''}发了条消息，内容没给你看。` : '';
+}
+
+// 回信（LX05）。一切记在私信楼的 extra.rp_dm 上：{ id, roll（掷到回／没回，false＝没回）, asked（点过“让他现在回”）, done（点过“已经回了”） }
+// 不另存“回过没有”：私信楼之后有他的回复楼，或某一楼的代回行报了他，就算回过。全按楼上现有内容算，改稿、左滑、删楼自己跟着变
+const LINE = /^【代回｜([^【】\r\n]{1,120})】$/;
+export const proxyMark = line => { const m = typeof line === 'string' && LINE.exec(line.trim()); return m ? m[1].split(/[、,，]/).map(x => x.trim()).filter(x => x && x !== '无') : null; };
+// 从末尾最多看两行，和状态行各读各的；返回 { names, text（去掉代回行的正文） }
+export function takeProxyLine(text) {
+    const lines = String(text ?? '').trimEnd().split('\n');
+    for (let at = lines.length - 1; at >= Math.max(0, lines.length - 2); at--) {
+        if (lines[at].trim().startsWith('【代回')) return { names: proxyMark(lines[at]), text: [...lines.slice(0, at), ...lines.slice(at + 1)].join('\n').trimEnd() };
+    }
+    return null;
+}
+// 代回记在那条回复的这一稿上（换稿从 extra 里取当前稿号的那份）
+const proxyOf = m => m?.extra?.rp_proxy?.[m.swipe_id ?? 0] ?? null;
+export function captureProxy(message) {
+    if (!message || message.is_user || message.is_system) return false;
+    const found = takeProxyLine(message.mes);
+    if (!found) return false;
+    const swipe = message.swipe_id ?? 0;
+    message.mes = found.text;
+    if (Array.isArray(message.swipes)) message.swipes[swipe] = found.text;
+    if (found.names) message.extra = { ...message.extra, rp_proxy: { ...message.extra?.rp_proxy, [swipe]: found.names } };
+    return true;
+}
+const replyFrom = (m, to) => !m.is_user && !m.is_system && (m.original_avatar ?? '') === to.toAvatar;
+/**
+ * 还在等回信的收件人：[{ avatar, name, at（最后一条私信的楼）, row, asked, done, roll, unsure }]。同一人的几条并成一项（只回一次）。
+ * unsure＝掷到过回以外的情形：等回信的几轮里在场角色写了话却没报代回行（状态栏开着时代回行是要报的）
+ */
+export function waitingReplies(chat, { expectProxy = false } = {}) {
+    const open = new Map();
+    for (const [at, m] of (chat ?? []).entries()) {
+        if (isDmRow(m)) {
+            const { toAvatar: avatar, to: name } = m.extra.rp_vis ?? {};
+            if (avatar) open.set(avatar, { avatar, name, at, row: m, roll: m.extra.rp_dm.roll, asked: !!m.extra.rp_dm.asked, done: !!m.extra.rp_dm.done, unsure: false, quiet: !!m.extra.rp_vis.quiet });
+            continue;
+        }
+        if (m.is_user || m.is_system) continue;
+        for (const [avatar, item] of open) {
+            if (replyFrom(m, { toAvatar: avatar }) && (m.extra?.rp_vis?.way === '消息' || m.extra?.rp_dm_reply)) { open.delete(avatar); continue; }
+            const names = proxyOf(m);
+            if (names?.includes(item.name)) open.delete(avatar);
+            else if (expectProxy && item.roll === true && !names && !replyFrom(m, { toAvatar: avatar })) item.unsure = true;
+        }
+    }
+    return [...open.values()].filter(x => !x.done);
+}
+// 掷一次：enabled=false 就是每次都回
+export const rollReply = (percent, random = Math.random) => random() * 100 < (Number.isFinite(percent) ? percent : 50);
+// 这一回该叫谁回信：掷到回的、或点了“让他现在回”的。代回情况不明的不自动叫
+export const dueReplies = list => list.filter(x => x.asked || x.roll === true && !x.unsure);
+export const PROXY_PROMPT = names => `${names.join('、')}在等回信。如果你这一段里替谁写了给{{user}}的回信，在状态行前面单独多写一行：【代回｜名字】；没有替人写就写【代回｜无】。`;
+
+// 等回应的一套计数（T277；未接通回找、对方追加消息共用）：隔满 12 条或过一个时段算一次
+export const WAIT_MSGS = 12, MAX_TRIES = 3;
+export function partsBetween(a, b, parts) {
+    const days = (b?.day ?? 0) - (a?.day ?? 0);
+    const i = parts.indexOf(a?.part), j = parts.indexOf(b?.part);
+    return days * (parts.length || 1) + (i >= 0 && j >= 0 ? j - i : 0);   // 一格里不分时段的（小时尺度）：一格算一段
+}
+export const waitedEnough = (fromPos, lastPos, gap = 0) => lastPos - fromPos >= WAIT_MSGS || gap >= 1;
+// 对方发来消息、玩家还没回的：[{ avatar, name, at（他最后一条）, count（这一串里他发了几条）, quiet, stopped, seen }]
+// 全按楼上现有内容算：发给他私信、接通过电话就清掉；改稿、左滑、删楼自己跟着变
+export function followThreads(chat) {
+    const open = new Map(), quiet = new Set();
+    for (const [at, m] of (chat ?? []).entries()) {
+        const v = m.extra?.rp_vis;
+        if (isDmRow(m)) {
+            if (v?.toAvatar) { open.delete(v.toAvatar); if (v.quiet) quiet.add(v.toAvatar); else quiet.delete(v.toAvatar); }
+            continue;
+        }
+        for (const e of m.extra?.rpePresenceOpen ?? []) if (e?.way === '电话') open.delete(e.avatar);
+        const avatar = v?.fromAvatar ?? m.original_avatar;
+        if (!m.is_user && !m.is_system && v?.way === '消息' && !v.toAvatar && avatar) {
+            const old = open.get(avatar);
+            open.set(avatar, { avatar, name: v.from ?? m.name, at, count: (old?.count ?? 0) + 1, quiet: quiet.has(avatar), stopped: !!old?.stopped, seen: !!m.extra.rp_follow_seen });
+        }
+        for (const stopped of m.extra?.rp_follow_stop ?? []) { const x = open.get(stopped); if (x) x.stopped = true; }
+    }
+    return [...open.values()];
+}
+// 这一轮该谁追加：玩家最后一句以后还没人追加过；没打住、不满三次、等够了的里面等得最久的
+export function followNext(chat, gap = () => 0, skip = () => false) {
+    const round = (chat ?? []).findLastIndex(m => m.is_user);
+    if ((chat ?? []).slice(round + 1).some(m => m.extra?.rp_follow || m.extra?.rp_follow_stop)) return null;
+    return followThreads(chat).filter(x => !x.stopped && x.count <= MAX_TRIES && !skip(x) && waitedEnough(x.at, chat.length - 1, gap(x)))
+        .sort((a, b) => a.at - b.at)[0] ?? null;
+}
+export const followStop = text => /^[\s"“”「」]*【不发】[\s。"“”「」]*$/.test(String(text ?? ''));
+// from、to：{ day, part }；读不到剧情时间＝null
+export function followSpan(from, to, scale) {
+    if (!from || !to || !Number.isFinite(to.day - from.day)) return null;
+    const days = to.day - from.day;
+    if (scale?.unit && scale.unit !== '天') return days > 0 ? `${days}${scale.word}` : '好一会儿';
+    if (days <= 0) return from.part === to.part ? '好一会儿' : '半天';
+    return days === 1 ? '从昨天起' : days === 2 ? '从前天起' : `${days}天`;
+}
+export const followPrompt = ({ userName = '对方', span = null, last = '' }) => `（${userName}${span ? `已经${span}没有回复你了` : '有一阵子没有回复你了'}。你上次发的是：「${String(last).slice(0, 200)}」。你可以再发一条消息：催一句、关心一下、说别的，都按你自己的性子来；也可以就此打住。决定打住就只回复【不发】。）`;
+
+// T278 拟稿：只用 generateRaw——不带任何角色卡、场记、状态板提示词，也不过生成拦截器。材料在这儿拼齐
+// 聊天只给正文和玩家与这位收件人的往来；别人的私信、隐藏楼不给
+export function draftRequest({ chat, peer, name, userName = '对方', persona = '', outside = '', hint = '', preset = '' }) {
+    const lines = (chat ?? []).filter(m => !m.is_system && !m.extra?.rp_dm_unseen && (m.extra?.rp_vis?.way !== '消息' || (m.is_user ? m.extra.rp_vis.toAvatar : m.extra.rp_vis.fromAvatar) === peer))
+        .slice(-20).map(m => `${m.extra?.rp_vis?.way === '消息' ? `（${m.is_user ? '发给' + name : name + '发来'}的消息）` : ''}${m.name}：${String(m.mes ?? '').slice(0, 600)}`);
+    return {
+        systemPrompt: (preset ? `${preset}\n\n以下是这一次的要求，和上面冲突时以这里为准。\n` : '') + `你替${userName}拟一条发给${name}的手机消息。只写消息正文，短，像随手打的字；不写动作、旁白、引号和称呼自己的前缀。${userName}明说了不提的事不要写进去。`,
+        prompt: [persona ? `【${userName}是谁】\n${String(persona).slice(0, 1500)}` : '', lines.length ? `【最近的经过】\n${lines.join('\n')}` : '',
+            outside.trim() ? `【${userName}这会儿在现场写的（不会发给${name}）】\n${outside.trim()}` : '', hint.trim() ? `【想说的意思】\n${hint.trim()}` : '',
+            `现在写${userName}发给${name}的这一条消息。`].filter(Boolean).join('\n\n'),
+    };
+}
+// 预设里启用着的文字提示词（聊天补全的 global 顺序）。会展开成某张角色卡内容的宏、写着本扩展宏（场记、状态板）的条目整条跳过；结构不认得＝空
+const NOT_FOR_DRAFT = /\{\{\s*(?:char|description|personality|scenario|mesExamples|charPrompt|charInstruction|charJailbreak|charDepthPrompt|creatorNotes|group|rpe_)/i;
+export const PRESET_MAX = 4000;
+export function presetText(settings, substitute = s => s) {
+    const order = Array.isArray(settings?.prompt_order) ? settings.prompt_order.find(x => x?.character_id === 100001)?.order : null;
+    if (!Array.isArray(order) || !Array.isArray(settings.prompts)) return '';
+    return order.filter(x => x?.enabled).map(x => settings.prompts.find(p => p?.identifier === x.identifier))
+        .filter(p => p && !p.marker && typeof p.content === 'string' && !NOT_FOR_DRAFT.test(p.content))
+        .map(p => substitute(p.content).trim()).filter(Boolean).join('\n\n').slice(0, PRESET_MAX);
+}
+// 模型输出里的状态行、代回行、开头的「消息：」、整段外面的引号去掉
+export function cleanDraft(text) {
+    let out = String(text ?? '').trim();
+    out = (takeProxyLine(out)?.text ?? out).trim();
+    const at = out.lastIndexOf('\n') + 1;
+    if (statusMark(out.slice(at).trim())) out = out.slice(0, at).trim();
+    out = out.replace(/^(消息|短信|发给[^：:\n]{0,12})[：:]\s*/, '').trim();
+    const quoted = /^(?:“([^“”]*)”|「([^「」]*)」|"([^"]*)")$/.exec(out);
+    return (quoted ? quoted[1] ?? quoted[2] ?? quoted[3] : out).trim();
+}
+
+// T273：电话按钮记在那一楼上的经过（extra.rp_calls：{ type: hangup|missed, avatar, name }）
+export const callsOn = message => (Array.isArray(message?.extra?.rp_calls) ? message.extra.rp_calls : []).filter(m => m?.avatar && m.name);
+// 给接话的在场角色的一句：挂断、未接通都只给标记以后第一位接话的在场角色（那条重新生成时还给）
+// present(avatar, at)：第 at 楼他是不是当面在场（调用方用 presenceAt 答）。标记以后又拨过、接过电话的，这一句作废
+export function callNotice(chat, through, avatar, userName = '玩家', present = () => false) {
+    for (let at = Math.min(through, chat.length - 1); at >= 0; at--) {
+        const mark = callsOn(chat[at]).at(-1);
+        if (!mark) continue;
+        if (mark.avatar === avatar || chat.slice(at).some(m => m.extra?.rpePresenceOpen?.some(e => e?.way === '电话'))) return '';
+        if (!present(avatar, at) || !present(avatar, through + 1)) return '';
+        // 旁白按卡上的标记认（speakerOf 答 narrator），不按名字
+        const answered = chat.slice(at + 1, through + 1).some(m => !m.is_user && !m.is_system
+            && !['narrator', mark.avatar].includes(speakerOf(m)) && present(speakerOf(m), at));
+        if (answered) return '';
+        return mark.type === 'hangup' ? `（${userName}刚挂断了和${mark.name}的电话。）` : `（${userName}刚才给${mark.name}打电话，没人接。）`;
+    }
+    return '';
 }
 
 // 按大致字节数分批上传，避免单次请求太大。
@@ -243,13 +426,15 @@ export function batches(items, maxChars = 400_000) {
 // 只送最近几轮（质量窗 9/29，用户：每轮送进提示词的聊天固定为多少轮，让素材、召回、对话示例和系统提示压过历史消息）：
 // ST 按上下文长度把历史塞满，塞不下的对话示例先被挤掉（实测 32k 里历史占了三十来轮、两万三千字，示例时有时无）。
 // historyRounds＝N 时只留最后 N 个"用户开口"起的消息；0＝不管（默认）。在别的扩展（群聊隔离）裁完之后再裁（manifest 的 loading_order 排在它后面）。
-export function keepRecentRounds(chat, rounds) {
+export function keepRecentRounds(chat, rounds, keep = null) {
     if (!(rounds > 0) || !Array.isArray(chat)) return 0;
     let seen = 0;
     for (let i = chat.length - 1; i >= 0; i--) {
         if (!chat[i]?.is_user || ++seen < rounds) continue;
-        if (i > 0) chat.splice(0, i);
-        return i;
+        // keep：写给开口人的那几条（原楼序）留着；只留最新的一批，够他接话
+        const kept = keep ? chat.slice(0, i).filter(keep).slice(-SHOW_LAST) : [];
+        if (i > 0) chat.splice(0, i, ...kept);
+        return i - kept.length;
     }
     return 0;
 }
@@ -468,8 +653,56 @@ export function visibilityTag(value) {
     const sender = name(from?.name ?? from), recipient = name(to?.name ?? to);
     const fromAvatar = name(value.fromAvatar ?? from?.avatar), toAvatar = name(value.toAvatar ?? to?.avatar);
     if (way !== '上门' && way !== '消息' && way !== '电话') return false;
-    return { from: sender, way, ...(recipient ? { to: recipient } : {}),
+    const seen = seenTag(value.seen);
+    return { from: sender, way, ...(seen ? { seen } : {}), ...(value.quiet === true ? { quiet: true } : {}), ...(recipient ? { to: recipient } : {}),
         ...(fromAvatar ? { fromAvatar } : {}), ...(toAvatar ? { toAvatar } : {}) };
+}
+
+// 给看（LX02）：读得到哪条，记在那一条自己身上：seen＝{ 头像: { name, on, since } }。on false＝遮住；since＝点给看时最后一条玩家楼的编号
+function seenTag(value) {
+    const list = Object.entries(value && typeof value === 'object' ? value : {}).filter(([avatar, x]) => avatar && typeof x?.on === 'boolean')
+        .map(([avatar, x]) => [avatar, { name: typeof x.name === 'string' ? x.name : null, on: x.on, ...(typeof x.since === 'string' && x.since ? { since: x.since } : {}), ...(typeof x.by === 'string' && x.by ? { by: x.by } : {}) }]);
+    return list.length ? Object.fromEntries(list) : null;
+}
+export const SHOW_LAST = 6;   // 给看时默认带上的最近往来条数
+// 这一楼是哪位角色和玩家之间的私信往来（头像）；不是给 null
+export const dmPeerOf = m => m?.extra?.rp_vis?.way === '消息' ? (m.is_user ? m.extra.rp_vis.toAvatar : m.extra.rp_vis.fromAvatar ?? m.original_avatar) ?? null : null;
+// 悄悄发的那一次，和回它的回信
+export const quietLine = (chat, m) => !!m.extra?.rp_vis?.quiet || !!m.extra?.rp_dm_reply && chat.some(x => x.extra?.rp_vis?.quiet && x.extra.rp_dm?.id === m.extra.rp_dm_reply);
+// 写一位读者在一条上的记录；各稿一起写，换回旧稿也不变
+export function setSeen(m, avatar, entry) {
+    for (const extra of new Set([m.extra, ...(m.swipe_info ?? []).map(i => i?.extra)])) if (extra?.rp_vis) extra.rp_vis = { ...extra.rp_vis, seen: { ...extra.rp_vis.seen, [avatar]: entry } };
+}
+// 给看：最近几条里还没有他记录的写上，悄悄的写遮住，已有的不动；fresh＝这次要落的几条，一律给
+export function giveShare(chat, peer, viewer, { since, newId, by = since, fresh = [] }) {
+    const all = [...chat, ...fresh.filter(m => !chat.includes(m))];
+    for (const m of all.filter(m => !m.is_system && dmPeerOf(m) === peer).slice(-SHOW_LAST)) {
+        m.extra.rpeSourceId ??= newId();
+        if (fresh.includes(m) || !m.extra.rp_vis.seen?.[viewer.avatar]) setSeen(m, viewer.avatar, { name: viewer.name, on: fresh.includes(m) || !quietLine(all, m), since, by });
+    }
+}
+// 开关开着时新落的往来：读者当面在场、不是悄悄的那一次，就给他写上
+export function markSeen(chat, row, sharing, present, newId) {
+    const peer = dmPeerOf(row);
+    if (!peer || quietLine(chat, row)) return;
+    for (const v of sharing?.[peer] ?? []) if (!row.extra.rp_vis.seen?.[v.avatar] && present(v.avatar) && (!v.by || chat.some(m => m.extra?.rpeSourceId === v.by))) { row.extra.rpeSourceId ??= newId(); setSeen(row, v.avatar, { name: v.name, on: true, ...(v.by ? { by: v.by } : {}) }); }
+}
+// 发起给看的那一楼删掉了，那次给看不算（读 seen 之前按整份聊天过一遍；只改返回的副本）
+export function liveShare(m, ids) {
+    const seen = m?.extra?.rp_vis?.seen;
+    if (!seen || !Object.values(seen).some(x => x.by && !ids.has(x.by))) return m;
+    return { ...m, extra: { ...m.extra, rp_vis: { ...m.extra.rp_vis, seen: Object.fromEntries(Object.entries(seen).filter(([, x]) => !x.by || ids.has(x.by))) } } };
+}
+export function liveShares(chat) {
+    const ids = new Set((chat ?? []).map(m => m?.extra?.rpeSourceId).filter(Boolean));
+    return (chat ?? []).map(m => liveShare(m, ids));
+}
+// 左滑换稿后 ST 换掉 extra：这一楼的私信记号连同给看记录从别的稿上补回
+export function keepSeen(m) {
+    const old = (m?.swipe_info ?? []).map(i => i?.extra).findLast(x => x?.rp_vis?.seen);
+    if (!old || !m.extra || m.extra.rp_vis?.seen) return false;
+    m.extra.rp_vis = { ...(m.extra.rp_vis ?? old.rp_vis), seen: old.rp_vis.seen };
+    return true;
 }
 
 export const isSelfLabel = (name, userName) => ['user','玩家','旁白','narrator'].includes(name) || name === userName;
@@ -489,11 +722,16 @@ export function callAudienceOf(message, context = message?.callContext) {
 // 电话的听法由当前楼的通话区间派生；其余私标仍按原来的收发身份判。
 export function visibleTo(message, viewer, userName = null, roster = [], context = message?.callContext) {
     const v = visibilityTag(message?.extra?.rp_vis);
+    if (message?.extra?.rp_dm_unseen) return false;   // 只有玩家看得见的动作：取消了隐藏也一样
+    if (v && typeof viewer === 'object' && v.seen?.[viewer?.avatar]?.on) return true;
     const call = callAudienceOf(message, context);
     if (!call && (v === null || v.way === '上门')) return true;
     if (!viewer) return true;
     const name = typeof viewer === 'object' ? viewer.name : viewer;
     const explicit = typeof viewer === 'object' ? viewer.avatar : null;
+    // 旁白和在场旁听的人一个标准（D-487）：走到这里的只剩私密内容，只有外放的通话听得见。
+    // 只有名字时，跟玩家同名的按玩家算。
+    if (explicit === 'narrator' || !explicit && name !== userName && ['旁白', 'narrator'].includes(name)) return call?.mode === '外放';
     if (!explicit && isSelfLabel(name, userName)) return true;
     if (v === false) return false;
     const unique = n => {
@@ -509,10 +747,11 @@ export function visibleTo(message, viewer, userName = null, roster = [], context
     return viewerAvatar === from || viewerAvatar === (v.toAvatar ?? unique(v.to));
 }
 // 发出去的那份聊天按开口的人筛（就地改数组：ST 拿的就是这个数组）；返回拿掉了几条
-export function filterVisible(chat, viewer, userName = null, roster = [], onUnmatched = null, contextOf = null) {
+export function filterVisible(chat, viewer, userName = null, roster = [], onUnmatched = null, contextOf = null, full = chat) {
     if (!Array.isArray(chat) || !viewer) return 0;
     let n = 0, warned = false;
-    for (let i = chat.length - 1; i >= 0; i--) if (!visibleTo(chat[i], viewer, userName, roster, contextOf?.(chat[i]))) {
+    const ids = chat.some(m => m?.extra?.rp_vis?.seen) ? new Set(full.map(m => m?.extra?.rpeSourceId).filter(Boolean)) : null;
+    for (let i = chat.length - 1; i >= 0; i--) if (!visibleTo(ids ? liveShare(chat[i], ids) : chat[i], viewer, userName, roster, contextOf?.(chat[i]))) {
         const message = chat[i], v = message?.extra?.rp_vis;
         const ambiguous = name => name && roster.filter(p => p.name === name).length > 1;
         if (!warned && onUnmatched && (ambiguous(typeof viewer === 'string' ? viewer : null)
@@ -531,6 +770,13 @@ export function knockHtml(waiting, escape = s => String(s ?? '')) {
     const yes = waiting.way === '上门' ? `让${escape(waiting.who)}进来` : `接${escape(waiting.who)}的${waiting.way === '电话' ? '电话' : '消息'}`;
     const b = (answer, text) => `<button type="button" class="menu_button rpe-knock-answer" data-who="${escape(waiting.who)}" data-avatar="${escape(waiting.avatar ?? '')}" data-answer="${answer}">${text}</button>`;
     return `<div class="rpe-door-title">${escape(waiting.who)}${way}，候着</div><div class="rpe-door-list"><div class="rpe-door-item rpe-door-lit"><span class="rpe-door-who">你回不回都行；打字回${escape(waiting.who)}也算</span>${b('接', yes)}${b('不理', '不理')}</div></div>`;
+}
+
+// T273：来电先弹提示，对方还没开口。样式、位置同候着那一行
+export function ringHtml(ringing, escape = s => String(s ?? '')) {
+    if (!ringing?.who) return '';
+    const b = (answer, text) => `<button type="button" class="menu_button rpe-knock-answer" data-who="${escape(ringing.who)}" data-avatar="${escape(ringing.avatar ?? '')}" data-answer="${answer}">${text}</button>`;
+    return `<div class="rpe-door-title">${escape(ringing.who)}来电</div><div class="rpe-door-list"><div class="rpe-door-item rpe-door-lit"><span class="rpe-door-who">接了对方先开口；不接，对方知道你没接</span>${b('接', '接')}${b('不接', '不接')}${b('转消息', '转消息')}</div></div>`;
 }
 
 // 「接下来」路标卡（T074）：浮在输入框上方，不是聊天消息。只画界面，不替玩家发字——点一条只把那句填进输入框（括号包着，玩家能改）。
@@ -641,11 +887,11 @@ export function createPersonaWatch({ current, onChange, setTimer = setTimeout, c
 }
 
 // 后台未明确回答关闭时，不显示旧门。solo（单聊，T070）：自动进离场开没开都画门（不带进场按钮），单聊里不叩门
-export function autoDoorHtml({on=null,unavailable=false,buttons=true,waiting=null,items=[],lit=null,solo=false},escape) {
+export function autoDoorHtml({on=null,unavailable=false,buttons=true,waiting=null,ringing=null,items=[],lit=null,solo=false},escape) {
     if(solo) return doorHtml(items,lit,escape,{solo:true});
     if(unavailable) return '<div style="color:gray">后台连不上，进离场先停着</div>';
     if(on===null) return '';
-    return on ? (buttons ? knockHtml(waiting,escape) : '') : doorHtml(items,lit,escape);
+    return on ? (ringing ? ringHtml(ringing,escape) : buttons ? knockHtml(waiting,escape) : '') : doorHtml(items,lit,escape);
 }
 // 单聊门上的提示（T070）：同一窗口同一人同一件事只弹一次。件＝source.type:source.id，没有就用 label
 export function doorNoticeKey(item) {
@@ -800,6 +1046,7 @@ export function observeManualLeaveCommand(c, { enabled = () => true, onLeave, sp
 
 // 在场账：读现状、分类、写入并核验。
 import { windowAnchors, unclaimedBranch, presenceAt, presentAt } from './presence.mjs';
+import { manualLeavesIn } from './presence-events.mjs';
 import { sameFloor, sameText } from './source-valid.mjs';
 // T158：分支窗还没认领（后台首次同步确认切点之前）时，进离场不落盘：先认领、后写
 const needClaim=c=>{if(typeof unclaimedBranch==='function'&&unclaimedBranch(c))throw Error('分支窗还在接入，稍等一下再试');};
@@ -848,13 +1095,13 @@ export function classify({kind,segments=[],at,disabled=false,resident=false,sour
 }
 async function saved(c,avatar,check){await c.saveMetadata();if(!check(presenceRecord(c,avatar)))throw Error('隔离区间保存后核实失败');}
 // way：远程联系（消息／电话）进场时写进这一段（T165：进场记录要影响在不在，得经这个写入口落到区间上）；当面不写
-export async function openSegment(c,{avatar,name,at,resident=false,onOpen,way=null}={}){
+export async function openSegment(c,{avatar,name,at,resident=false,onOpen,way=null,dialed=false}={}){
     needClaim(c);
     if(!Array.isArray(c?.chat)||!Number.isInteger(at)||at<0||at>c.chat.length)throw Error('进场条号无效');
     const r=presenceRecord(c,avatar),v=classify({kind:'open',segments:(r&&windowSegments(c,avatar))||r?.segments||[],at,resident});
     if(v.status==='correction')throw Error(v.reason);
     if(v.status==='achieved')return v;
-    const seg={from:at,fromDate:at?String(c.chat[at-1]?.send_date??''):'',to:null,toDate:'',...(['消息','电话'].includes(way)?{way}:{})};
+    const seg={from:at,fromDate:at?String(c.chat[at-1]?.send_date??''):'',to:null,toDate:'',...(['消息','电话'].includes(way)?{way}:{}),...(dialed?{dialed}:{}),...(dialed==='private'?{audience:'私密'}:{})};
     const target=presenceRecord(c,avatar,name,true);target.name=name;target.segments.push(seg);
     try { onOpen?.(target, seg, c.chat[at - 1]); }
     catch { /* 观察失败不影响旧开段保存。 */ }
@@ -953,6 +1200,20 @@ export function frozenBoardAvatars(metadata) {
     return new Set(Object.values(metadata?.rpeBoardApplied ?? {}).filter(r => r.review).map(r => r.avatar));
 }
 export const boardRemoteWay = value => value?.status === '远程' && ['电话', '消息'].includes(value.way) ? value.way : null;
+// T272：这个人最近一条手动选择（rp_board 标记，谁写的都一样）是不是还属于眼下这一段参与。场面表、远程名单、回复补标记都问这里；它不答在不在场。
+// mark { pos }；here＝presenceAt 在眼下那条的结果；segmentAt(i)＝第 i 条盖住他的区间；cameBetween(a, b)＝标记以后到本段起点之间又进过场没有。
+// 「在场／远程」沿首尾相接的在场区间往回认（启用新记法时区间在那一楼断开）；离场有空隙就停。
+export function markCovers(mark, status, here, segmentAt, cameBetween = () => false) {
+    let from = here.since ?? 0;
+    if (['在场', '远程'].includes(status) && here.segment && mark.pos < from && !cameBetween(mark.pos, from)) {
+        while (from > mark.pos) {
+            const previous = segmentAt(from - 1);
+            if (!previous) break;
+            from = previous.from;
+        }
+    }
+    return mark.pos >= from;
+}
 const uniqueBoardDecision = (value, message, chat) => !value?.rpeDecision || !!value.rpeDecision.id
     && !chat.some(row => row !== message && Object.values(row.extra?.rp_board?.people ?? {}).some(v => v?.rpeDecision?.id === value.rpeDecision.id));
 
@@ -983,6 +1244,16 @@ export function readBoardMarks(c, { boardCast, chatKey }, group, fallback, posit
     }
     return wanted;
 }
+// T272：收到回复时，这个人本段最近一次手动选的「在场／远程」（没有、或那是上一段的选择＝null）。anchors、presence 是主件的参数
+export function choiceHere(c, state, group, avatar, fallback, at, { anchors, presence = {} }) {
+    const choice = boardOverlayInput(c, state, group, fallback)?.findLast(m => m.avatar === avatar);
+    if (!['在场', '远程'].includes(choice?.status)) return null;
+    const here = presenceAt(anchors, avatar, at, presence);
+    // 前端拿不到进场记录：当面回来的新段不带方式，改用消息上的离场记录判断中间有没有离开过（首尾相接时两段中间没有空隙）
+    return here.segment && markCovers(choice, choice.status, here, i => presenceAt(anchors, avatar, i, presence).segment,
+        (after, upto) => manualLeavesIn(c.chat).some(e => e.avatar === avatar && e.action === 'leave' && e.at >= after && e.at < upto)) ? choice : null;
+}
+
 // T169 ①：窗口读口叠面板纠正的钩子内容（index.js 注册给 presence.mjs 的 registerBoardOverlay）。旧账里卡在「待核对」的那条照旧不叠（旧档只读，同 boardDecision）。
 // imported：取佐证的函数，只有在场、远程标记才取（截短在场段用）。
 export function boardOverlayInput(c, state, group, fallback, { imported = null, firstSnapshot = null } = {}) {

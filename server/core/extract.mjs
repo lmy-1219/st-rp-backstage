@@ -9,7 +9,7 @@ import { KINDS as PROMISE_KINDS, OUTCOMES } from './promises.mjs';
 import { LINK_KINDS, similar } from './records.mjs';
 import { rankByOverlap } from './recall.mjs';
 import { LIFE_KINDS } from './life.mjs';
-import { callAudienceOf, isPrivate, visOf, visibleTo } from './visibility.mjs';
+import { callAudienceOf, isPlayerDm, isPrivate, visOf, visibleTo } from './visibility.mjs';
 import { sourceMessage } from './source-basis.mjs';
 import { eventGroupDeclaration } from './event-groups.mjs';
 import { presentIn } from './landing.mjs';
@@ -25,6 +25,13 @@ export { repairQuotes, parseOutput } from './extract-output.mjs';
 export const TYPES = ['说', '心里', '做', '想法', '改变', '时间', '了结', '钱', '关系', '协议', '归属', '立场', '余波'];
 const ARRANGEMENT_INSTRUCTION = '某条「说」另记一个已经谈妥的新约时，同时核对玩家本人是否确实同意这一项。若本次给出了旧约和玩家答复，在该条新约上写「改约确认」：{"原约":当次给出的旧约数字编号,"答复楼":玩家消息号,"判定":"明确同意/未同意/待核","原句":"包含语气和同句上下文的玩家完整原句","条件":"该原句中本次改变的连续原文"}。按完整答复判断；拿不准填待核。前文引文仅供这一格核实，不能给前文另记普通记录。';
 const DELIVERY_INSTRUCTION = '某条「做」记到交付且能指出本楼发生的动作时，在该条加「交付依据」：{"判定":"本人交付/他人交付/待核","施事":"原文中完整动作者","动作":"本楼连续原动作分句","对象":"原文中的完整物件","去向":"原文中的实际去向"}。动作分句保留身份、动作、对象及去向。按实际动作判断，拿不准填待核。';
+// 联系经过（T271）：补的是"到谁手上"管不到的两类。措辞未经真模型复验。
+// 原记录常带来意，不能照抄给本人，所以另要一句他自己知道得到的话。
+const CONTACT_INSTRUCTION = `【联系经过】
+不在场的人以后要记得自己身上的事。"到谁手上"照原样填；另有两种情况，在那一条上加"联系经过"：有人联系他，他没接到或没回；他人不在这儿，但这条消息里写到他回了话、回了信或答应了什么（消息弹出来、有人念给大家听、转述他刚回的内容都算）——这是他自己说过的话，在场的只有别人，不记这一格他就忘了自己答应过什么。
+有人声称他早就答应、猜他会答应、假设他回了什么，都不算他回过话。
+格式：{"谁":"角色丙","哪类":"没联系上/他回过话","他那边知道":"…"}
+"他那边知道"用名字写成完整的一句，只写他自己知道的：谁联系过他、他没接到，大约什么时候；或者他自己回了、答应了什么内容，不写别人听完的评价和打算。也别写对方为什么找他——写进去，他就知道了他不该知道的事。`;
 // 收件依据（T263）：措辞经真模型试填和复验。改动前先复验。
 const RECEIPT_INSTRUCTION = `【收件依据】
 系统靠记账判断：说好由某人收下的东西，这个人到底收到了没有。错记成"收到了"，一件还没交割的事会被当成办完；错记成"没发生"或漏填，玩家明明交了东西还会一直被催。照实判断，拿不准填"待核"。
@@ -176,7 +183,7 @@ export function estimateCost(windows, { priceInPerM, priceOutPerM }) {
 function block(m, clean, presence, far = new Map()) {
     const by = way => [...far].filter(([, w]) => w === way).map(([n]) => n);
     const phone = by('电话'), msg = by('消息');
-    return `[消息 ${m.pos}] 说话人：${m.displayName}｜在场：${presence.join('、') || '不明'}${phone.length ? `｜隔着电话：${phone.join('、')}` : ''}${msg.length ? `｜隔着消息：${msg.join('、')}` : ''}\n${clean(m.text)}`;
+    return `[消息 ${m.pos}] 说话人：${m.displayName}｜在场：${presence.join('、') || '不明'}${phone.length ? `｜隔着电话：${phone.join('、')}` : ''}${msg.length ? `｜隔着消息：${msg.join('、')}` : ''}${isPlayerDm(m) ? `｜这条是发给${visOf(m).to ?? '对方'}的私信，内容只能记在这一条名下` : ''}\n${clean(m.text)}`;
 }
 
 // 势力账的三种记录各自要的格（质量窗 Q-8）；缺了就拦下，理由写清。
@@ -304,6 +311,12 @@ export function replyWindow(positions, fps, messages, originals = null) {
 }
 const replyPosOf = m => m.replyPos ?? m.pos;
 
+// 联系经过（T271）：三项齐全、类别认得才要；不合格整格不要。
+function contactOf(value) {
+    if (!evidenceObject(value, ['谁', '哪类', '他那边知道']) || !['没联系上', '他回过话'].includes(value.哪类.trim())) return null;
+    return { who: value.谁.trim().slice(0, 40), kind: value.哪类.trim(), knows: value.他那边知道.trim().slice(0, 160) };
+}
+
 // 「做」上的收件依据（T263）：五项齐全、两项取值认得才带走；不合格只丢这一格，记录照收。
 function receiptClaimOf(value) {
     const fields = ['收下者', '动作', '对象', '实况', '退还'];
@@ -390,6 +403,14 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
         record._n = nOf.get(raw);
         const receiptClaim = record.type === '做' ? receiptClaimOf(item?.['收件依据']) : null;
         if (receiptClaim) record.receiptClaim = receiptClaim;
+        // 联系经过和"到谁手上"共用 reach 这一列：名字照旧是字符串，这两类是带类别的对象。
+        // 模型给了这一格，同一个人的名字就不再当"送到了"照抄原记录——格子不合格时也一样。
+        // 猜的不算；没联系上还得是真发生过的（他回话里答应的事本来就在将来）。
+        const claimed = contactOf(item?.['联系经过']);
+        const contact = claimed && !record.guess && !(claimed.kind === '没联系上' && (record.tense === '将来' || record.fabricated)) ? claimed : null;
+        // 同一条里另有别人收到了东西：名字跟着放在 also，那一份照旧送到。
+        if (contact) record.reach = JSON.stringify(record.reach && record.reach !== contact.who ? { ...contact, also: record.reach } : contact);
+        else if (record.reach && record.reach === String(item?.['联系经过']?.谁 ?? '').trim()) record.reach = null;
         const reject = reason => rejected.push({ record, reason });
         const declaration = declaresRefusal(item);
         const claimedAction = bindRefusal && declaration && m ? exactAction(record, m, clean(m.text)) : null;
@@ -427,6 +448,7 @@ export function verify(items, { window, clean, presenceOf, remoteOf = () => [], 
         const bystanders = (Array.isArray(item?.旁听) && !call && (channel?.way === '电话' || !isPrivate(m)) ? item.旁听 : [])
             .filter(x => typeof x === 'string' && x.trim()).map(x => x.trim().slice(0, 20)).slice(0, 8);
         record.audience = [...new Set([...record.audience, ...(m.speaker === 'narrator' && record.holderName && record.holderName !== m.displayName ? [record.holderName] : []), ...bystanders])];
+        if (isPlayerDm(m)) record.audience = [...new Set([m.displayName, channel.to].filter(Boolean))];   // 现场的人不算知情
         if (bystanders.length && channel?.way === '电话') record.known.push({ channel, bystanders });
         if (['说', '做'].includes(record.type) && !isPrivate(m)) {
             let faces = []; try { faces = facePresentOf(m.pos); } catch {}
@@ -683,12 +705,13 @@ export function knownFor(known, { window, clean, max = 6, len = 360, brief = 40,
 export const NEAR_RECENT = 40;
 export function openItemsFor({ records, chatKey, window, clean, people = null, speakers = null, user = null }) {
     const lastPos = window.at(-1)?.pos ?? 0;
-    const vis = records.visible(chatKey);
+    const all = { includePrivate: true };   // T275：记账要对得上私信里记过的事
+    const vis = records.visible(chatKey, all);
     const tag = (rows, t) => rows.map(r => ({ ...r, tag: typeof t === 'function' ? t(r) : t }));
     const done = new Set(vis.filter(r => r.type === '了结').map(r => r.idea_ref));
     const refusedPromises = vis.filter(r => r.promise && r.closed_by?.kind === '推掉' && !done.has(r.id));
-    const ideas = tag([...records.openIdeas(chatKey), ...refusedPromises], r => (r.unfinished ? '没讲完' : r.promise ? `约定${r.promise.when ? `：${r.promise.when}` : ''}` : '想法'));
-    const todos = tag(records.openTodos(chatKey, { lastPos }), r => r.todo_kind === 'action' ? '要办，还无结果' : (/[？?]/.test(r.quotes?.join('') ?? '') || /问/.test(r.text) ? '问了没答' : '要求，还没答复'));
+    const ideas = tag([...records.openIdeas(chatKey, all), ...refusedPromises], r => (r.unfinished ? '没讲完' : r.promise ? `约定${r.promise.when ? `：${r.promise.when}` : ''}` : '想法'));
+    const todos = tag(records.openTodos(chatKey, { lastPos, ...all }), r => r.todo_kind === 'action' ? '要办，还无结果' : (/[？?]/.test(r.quotes?.join('') ?? '') || /问/.test(r.text) ? '问了没答' : '要求，还没答复'));
     const rules = tag(vis.filter(r => r.standing), '规矩');
     const lasting = tag(vis.filter(r => r.type === '改变' && ['直到被改变', '永久'].includes(r.duration)).slice(-10), '一直算数的改变');
     // 这几天还没过去的（伤没好透、药劲没过）：也给它看，状况结束了好"改掉"（用户 10/7：受伤的状态一直挂着会形成棘轮）
@@ -756,13 +779,14 @@ function arrangementSources(window, context, clean, openItems) {
 export function prepareWindow({ store = null, records, config, chat, window, context, names, onlyTypes = null, pocket = [], known = [], remoteOf = () => [], facePresentOf = () => [], presence = {}, refusalSnapshot = undefined, arrangementSnapshot = undefined, noticeSnapshot = undefined }) {
     const clean = stripper(config.strip);
     const presenceOf = windowPresence(chat, names, remoteOf, presence);
-    const openIdeas = records.openIdeas(chat.key);
+    const all = { includePrivate: true };
+    const openIdeas = records.openIdeas(chat.key, all);
     const speakers = [...new Set(window.map(m => m.displayName).filter(Boolean))];
     const people = [...new Set([...speakers, ...window.flatMap(m => presenceOf(m)), ...window.flatMap(m => [...remoteWays(remoteOf(m.pos)).keys()])])];
     const openItems = openItemsFor({ records, chatKey: chat.key, window, clean, people, speakers, user: names.user });
     const lastPos = window.at(-1)?.pos ?? 0;
-    const recent = records.visible(chat.key).filter(r => lastPos - r.pos <= 60);
-    const deals = factionLedger(records.visible(chat.key)).deals.filter(d => !['了了', '破裂'].includes(d.stage));
+    const recent = records.visible(chat.key, all).filter(r => lastPos - r.pos <= 60);
+    const deals = factionLedger(records.visible(chat.key, all)).deals.filter(d => !['了了', '破裂'].includes(d.stage));
     const givenKnown = onlyTypes ? [] : knownFor(known, { window, clean });
     const baseUser = buildUserPrompt({ window, context, openIdeas, openItems, known: givenKnown, clean, presenceOf, remoteOf, onlyTypes, pocket: onlyTypes ? [] : pocket, deals });
     const baseSystem = windowSystem(config, chat.key);
@@ -775,7 +799,7 @@ export function prepareWindow({ store = null, records, config, chat, window, con
         : store && !onlyTypes ? captureNoticeClaims(store, chat.key, pocket, window, context, clean) : null;
     const evidenceUser = arrangement ? '\n\n【可核改约的玩家楼】' + arrangement.sources.map(source => source.pos).join('、') : '';
     const evidenceInstructions = store && !onlyTypes ? [DELIVERY_INSTRUCTION, ...(arrangement ? [ARRANGEMENT_INSTRUCTION] : []),
-        ...(notice ? [NOTICE_CLAIM_SYSTEM] : []), RECEIPT_INSTRUCTION] : [];
+        ...(notice ? [NOTICE_CLAIM_SYSTEM] : []), RECEIPT_INSTRUCTION, CONTACT_INSTRUCTION] : [];
     const eventSystem = evidenceInstructions.length ? [system, ...evidenceInstructions].join('\n\n') : system;
     const conditionItems = new Map(pocket.filter(m => String(m.showCondition ?? '').trim()).map(m => [m.id,
         { condition: m.showCondition, source: m.sourceAt ? { ...m.sourceAt } : null }]));
@@ -863,8 +887,8 @@ function eventCaptureClaims(items, arrangement) {
 export function applyReply({ store = null, records, config, chat, window, prepared, jobId, raw, usage = null, onlyTypes = null, receiveRequests = false, verificationOnlyPos = null }) {
     let decoded;
     try { decoded = decodeOutput(raw); } catch (error) { error.invalidReply = true; throw error; }
-    // 格式修补过的回包，收件依据整批不采用。
-    if (decoded.repaired) for (const item of decoded.items) if (item && typeof item === 'object') delete item.收件依据;
+    // 格式修补过的回包，收件依据和联系经过整批不采用。
+    if (decoded.repaired) for (const item of decoded.items) if (item && typeof item === 'object') { delete item.收件依据; delete item.联系经过; }
     // 核实行独立核对，不能进普通记录、露面、作废，也不能填过空答守卫。
     const { requestIndexes, answers: requestAnswers } = inspectRequestRows(decoded.body, decoded.items, { receive: receiveRequests && !decoded.repaired });
     // 「本段N」仍按模型原数组的行序，和露面、作废一样保留跳过的行号。

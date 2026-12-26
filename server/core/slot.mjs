@@ -24,7 +24,7 @@ import { registerPromptDefaults, promptText, promptOptionsFor, DEFAULT_TIER, DEF
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { selectMaterial, renderPlain, finish, relativeDay, expiredTodo, placeRecall, faceRecall, rankByOverlap } from './recall.mjs';
-import { callAudienceOf, isPrivate, visibleTo, visOf } from './visibility.mjs';
+import { callAudienceOf, isPrivate, visibleTo, visOf, dmTo } from './visibility.mjs';
 import { declarationGroupsOf, memberReaderKind, TRACE_ONLY } from './store.mjs';
 import { renderNarrative } from './assemble.mjs';
 import { matchPrices, priceLines, talksMoney, talksJobs, tiersNamed, tierPrice, standingLines, scopeOf, planPriceLines, matchHousing, housingLines } from './pricing.mjs';
@@ -72,7 +72,7 @@ export { settledBy } from './promises.mjs';
 import { scaleOf, DAY } from './timescale.mjs';
 import { paceOf, paceNote } from './tempo.mjs';
 import { promiseOf, promiseProgress, promiseRefusalView, timingStageOf, promiseLines, relatedTo, retime, partyOf, LAPSED, promiseOutcomes, dueOf, HANDOFF, HANDED_OVER, EXPECTED_HANDOFF, termObjects } from './promises.mjs';
-import { offstageFacts, reachDeliveries, informCandidates, asksAway, askIdentityOptions, readOffstageReply, replyLines } from './offstage.mjs';
+import { offstageFacts, reachDeliveries, informCandidates, asksAway, askIdentityOptions, readOffstageReply, replyLines, missedCalls } from './offstage.mjs';
 import { matchFacts, factLines, planFactLines } from './facts.mjs';
 import { driftItems, longGive, activeLong } from './drift.mjs';
 import { episodeLines, asksPast, EPISODE_CHARS } from './episodes.mjs';
@@ -337,7 +337,7 @@ function recallKeyFor(store, records, chatKey, speaker, recentUser, rev, timeKey
     const basis = recallBasisFor(store, records, chatKey, messages, bases);
     for (const entry of ahead.values()) {
         const d = entry.draft;
-        if (!d || d.store !== store || d.chatKey !== chatKey || d.speaker !== speaker || d.rev !== rev
+        if (!d || d.store !== (store.baseStore ?? store) || d.chatKey !== chatKey || d.speaker !== speaker || d.rev !== rev
             || d.input !== input || !d.access.valid() || d.text !== String(recentUser ?? '').trim() || Date.now() - entry.at > AHEAD_TTL_MS
             || messages.length !== d.messages.length + 1 || !last?.is_user || !last.sent_at
             || String(last.text ?? '').trim() !== d.text || basis?.version !== d.basis?.version
@@ -377,13 +377,18 @@ function memberList(store, chatKey) {
 }
 
 function turnSources(store, chatKey, speaker, anchor) {
-    const messages = store.currentMessages(chatKey);
+    const messages = store.currentMessages(chatKey, { includePrivate: true });   // T275：下面按开口的人筛；前端送来的私信原话也靠它认出来清掉
     const match = /^(\d+):(.+)$/.exec(anchor ?? '');
     const end = match ? Number(match[1]) - 1 : Infinity;
     const upto = anchor === 'start' ? [] : messages.filter(m => m.pos <= end);
     const confirmed = !anchor || upto.at(-1)?.pos === end && sameText(upto.at(-1)?.fp, match?.[2]);
     const roster = [...new Map([...(store.getCast?.(setupKeyFor(store, chatKey)) ?? []), ...memberList(store, chatKey)].map(m => [m.avatar, m])).values()];
-    const sees = message => !message.hidden && visibleTo({ message, viewer: speaker === CAMERA ? CAMERA : { avatar: speaker }, roster });
+    // T276：给看从点的那一刻起算——按更早的那一楼组场记时，当时还没给看
+    const asOf = message => {
+        const late = new Set(message.shownTo?.filter(x => x.from > end).map(x => x.avatar));
+        return late.size ? { ...message, extra: { ...message.extra, rp_vis: { ...message.extra.rp_vis, seen: Object.fromEntries(Object.entries(message.extra.rp_vis.seen).filter(([a]) => !late.has(a))) } } } : message;
+    };
+    const sees = message => !message.hidden && visibleTo({ message: asOf(message), viewer: speaker === CAMERA ? CAMERA : { avatar: speaker }, roster });
     return { messages, end, upto, confirmed, roster, sees };
 }
 
@@ -749,6 +754,11 @@ function captureAccess(store, chatKey, scope = {}) {
 }
 function slotComposer(prepare, finish) {
     return async (store, records, args, opts = {}, valid = null, deliver = null) => {
+        if (args.speaker !== CAMERA) {
+            const own = readerView(store, records, args.chatKey, args.speaker, args.speakerName);
+            if (own.store !== store) opts = { ...opts, recallCache: {} };
+            ({ store, records } = own);
+        }
         if (valid) return prepare(store, records, args, opts, valid, deliver, finish);
         const capture = () => captureAccess(store, args.chatKey, { reader: args.speaker });
         const result = await prepare(store, records, args, opts, capture().valid, out => ({ out, access: capture() }), finish);
@@ -2775,8 +2785,13 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
             const first = store.getMeta?.(key) == null;
             const since = first ? Math.max(0, ...all.filter(r => r.pos < lastPos - 20).map(r => r.id)) : Number(store.getMeta?.(key) ?? 0) || 0;
             const player = [userName, ...(rel && userName ? (p => (p ? [p.名, ...p.又名] : []))(personOf(rel, userName, rosterNames)) : [])].filter(Boolean);
-            const made = [...offstageFacts({ visible: all, since, roster, rel, player, userName }), ...reachDeliveries({ visible: all, since, roster })];
-            for (const d of made) if (!all.some(r => sameText(r.fp, d.fp) && r.holder_name === d.holderName && r.text === d.text)) records.addDerived({ storyId, ...d });
+            const reached = reachDeliveries({ visible: all, since, roster });
+            // 带着他的联系经过的那条记录，原话常带来意，不再当"别处交代的事"抄给他（T271）
+            const made = [...offstageFacts({ visible: all, since, roster, rel, player, userName })
+                .filter(d => !reached.some(x => x.holder === d.holder && x.from.includes(d.source))), ...reached];
+            // 没接到、他回过话以前补过的不再补，措辞不同也算一条（T271）；送到的东西照旧按原文分开记
+            for (const d of made) if (!all.some(r => sameText(r.fp, d.fp) && r.holder_name === d.holderName
+                && (r.text === d.text || d.matter && d.matter.kind !== '收到' && r.matter?.kind === d.matter.kind))) records.addDerived({ storyId, ...d });
             const maxId = Math.max(since, ...all.map(r => r.id));
             if (first || maxId > since) store.setMeta?.(key, String(maxId));
             // 第一次把仍开着的旧约定也看一遍；往后按记录号前进。同一条、同一人只问一次。
@@ -2882,7 +2897,15 @@ function advanceWorld(store, records, chatKey, { planner = null, situation = nul
             try { anchors = JSON.parse(store.requireChat(chatKey).anchors ?? 'null'); } catch {}
             try { arrivals = JSON.parse((store.getRawMeta ?? store.getMeta)?.(`arrivals:${chatKey}`) ?? '[]') ?? []; } catch {}
             const entered = (who, pos, item) => enteredSince(pos, { who, avatar: item?.avatar ?? null, messages, anchors, arrivals, knockLive: store.knockLiveFor?.(chatKey), confirmFloor: confirmFloorOf(store, chatKey) });
-            const { next, due } = stepWaits({ prev, door, messages, rowAt, entered, parts: time.parts });
+            // T273：未接通的那一通，隔够了他回找一次；沿用同一套等待计数，已经在门上等着的人不另算
+            const roster = store.getCast?.(setupKeyFor(store, chatKey)) ?? [];
+            const missed = missedCalls(messages).flatMap(call => {
+                const who = roster.find(p => p.avatar === call.avatar)?.name;
+                const reached = messages.some(m => m.pos > call.pos && dmTo(m, { avatar: call.avatar, name: who }));
+                return who && !reached && !door.some(i => i.avatar === call.avatar) ? [{ who, avatar: call.avatar, at: call.pos, source: { type: 'contact' }, dialed: true, maxTries: 1 }] : [];
+            });
+            const waits = [...door, ...new Map(missed.map(x => [x.who, x])).values()];
+            const { next, due } = stepWaits({ prev, door: waits, messages, rowAt, entered, parts: time.parts });
             if (JSON.stringify(next) !== JSON.stringify(prev)) store.setMeta?.(`door_wait:${chatKey}`, JSON.stringify(next));
             for (const d of due) {
                 const at = d.at;
@@ -2916,6 +2939,7 @@ function planningWorld(store, records, chatKey, context) {
     });
 }
 export function planningInput(store, records, chatKey, { present = null, board = null, promised = null, today = null, dayOf = null, through = null } = {}) {
+    records = allRecords(records, chatKey);
     ({ store, records } = planningView(store, records, chatKey, through));
     const context = storyContext(store, records, chatKey, { present });
     const last = store.lastReadyPlan(chatKey), messages = context.messages;
@@ -4748,6 +4772,24 @@ export function menuFor(store, chatKey, { records = null, isCarded = () => false
 
 // 这个窗口此刻的剧情状况（剧情日、谁在场、名册与亲疏、不在场的人）：规划、查账、笔记都用。
 // 规划材料共用一个截止视图；其余库状态仍按当前值读取。
+// T275：取某个角色本人的材料时用——他收到的私信楼和记在那几楼上的记录照常给他，别人的不给。camera、旁白不是收件人
+export function readerView(store, records, chatKey, avatar, name = null) {
+    if (!avatar || !store.playerDmFloors?.(chatKey).size) return { store, records };
+    const own = (key, options) => key === chatKey ? { ...options, reader: { avatar, name } } : options;
+    return {
+        store: Object.assign(Object.create(store), { baseStore: store, currentMessages: (key, options) => store.currentMessages(key, key === chatKey ? { ...options, reader: avatar } : options) }),
+        records: records && Object.assign(Object.create(records), {
+            visible: (key, options) => records.visible(key, own(key, options)),
+            openIdeas: (key, options) => records.openIdeas(key, own(key, options)),
+            openTodos: (key, options) => records.openTodos(key, own(key, options)),
+        }),
+    };
+}
+// 规划是后台不是角色：经记录知道私信里谈成的事（记录带知情人），原文不给。玩家自己提问也用它
+export const allRecords = (records, chatKey) => records && Object.assign(Object.create(records), {
+    visible: (key, options) => records.visible(key, key === chatKey ? { ...options, includePrivate: true } : options),
+    openIdeas: (key, options) => records.openIdeas(key, key === chatKey ? { ...options, includePrivate: true } : options),
+});
 export function planningView(store, records, chatKey, through = null) {
     if (through == null) return { store, records };
     const within = row => row.pos <= through;
@@ -4767,7 +4809,7 @@ export function planningView(store, records, chatKey, through = null) {
         }),
         records: Object.assign(Object.create(records), {
             visible: (key, opts) => records.visible(key, key === chatKey ? { ...opts, through } : opts).filter(r => key !== chatKey || within(r)),
-            openIdeas: key => records.openIdeas(key, key === chatKey ? { through } : {}).filter(r => key !== chatKey || within(r)),
+            openIdeas: (key, opts) => records.openIdeas(key, key === chatKey ? { ...opts, through } : {}).filter(r => key !== chatKey || within(r)),
             openTodos: (key, opts) => records.openTodos(key, key === chatKey ? { ...opts, through } : opts),
         }),
     };
@@ -4951,7 +4993,7 @@ function rhythmFor(store, chatKey, plan, { timeline, dayOf }) {
 export function planBrief(store, records, chatKey, { present = null, reason = null, rerollOf = null, verdict = null, thread = null, stageVerdict = null, factionNet = null, sit = null, prices = null, facts = null, prep = [], budget = BRIEF_CHARS, seeds = [], through = null, onResponseBasis = null } = {}) {
     const sourceStore = store, sourceRecords = records;
     const pulseOptions = promptOptionsFor(store, chatKey);
-    ({ store, records } = planningView(store, records, chatKey, through));
+    ({ store, records } = planningView(store, allRecords(records, chatKey), chatKey, through));
     const s = storyContext(store, records, chatKey, { present, withOrdinal: false });
     let planningBoard = null;
     try { planningBoard = boardFor(store, records, chatKey, { present: s.present, timeline: timelineFor(store, records, chatKey, s.messages) }); } catch {}
@@ -5097,7 +5139,7 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
         impulses: (() => { try { return JSON.parse(store.getMeta?.(`impulses:${chatKey}`) ?? '[]').slice(-6); } catch { return []; } })(),
         away: (store.absences?.(chatKey) ?? []).filter(a => a.story_status === 'ready' && a.from_pos != null && a.from_pos >= (last?.anchor_pos ?? -1)).flatMap(a => awayBrief(a.story, a.days)),
         // 前台最后几条原文（T-23 实测：卡和书都没写多少的局，账本里只有"说"，规划者看不到谁开店、谁是来客，把两个人的身份整个弄反了）。
-        scene: s.messages.slice(-SCENE_MESSAGES).map(m => `[${m.name ?? m.speaker}] ${String(m.text).replace(/<#[0-9.]+#>/g, '').replace(/\s+/g, ' ').trim().slice(0, SCENE_CHARS)}`),
+        scene: s.messages.filter(m => !m.playerDm).slice(-SCENE_MESSAGES).map(m => `[${m.name ?? m.speaker}] ${String(m.text).replace(/<#[0-9.]+#>/g, '').replace(/\s+/g, ' ').trim().slice(0, SCENE_CHARS)}`),
     };
     let intimateIds = [], historyStageVerdicts = [];
     const brief = withOptionalWait(store.optionalWaitMaterial?.(chatKey, cutoff) ?? [], budget, room => squeezeBrief(store, chatKey, { ...s, visible: supply }, base, { budget: room, last, lastNode, menu,
@@ -5402,7 +5444,9 @@ export function driveMaterial(store, records, chatKey, { seeds = [], prices = nu
         if (!r) continue;
         const due = p.when ?? dueOf(r.money?.every || r.text, { saidDay: s.dayOf(r.pos), timeScale: s.ts });
         if (!due || !Number.isFinite(due.day)) continue;
-        add('事', `record:${r.id}`, owner(r), `${r.text}；时间：${r.promise?.when || r.money?.every || s.when({ pos: r.pos })}`, { pos: r.pos, links: linksOf(r) });
+        // T275：记在私信楼上的事，收件人也知情（别的记录照旧只标持有人）
+        const dmAt = store.playerDmFloors?.(chatKey).get(r.fp)?.own;   // 几位收件人时逐个记上
+        add('事', `record:${r.id}`, dmAt ? [...new Set([...owner(r), ...dmAt.map(to => to.name ?? s.roster.find(p => p.avatar === to.avatar)?.name)])] : owner(r), `${r.text}；时间：${r.promise?.when || r.money?.every || s.when({ pos: r.pos })}`, { pos: r.pos, links: linksOf(r) });
     }
     availability ??= pocketAvailabilityFor(store, records, chatKey, { menu, messages: s.messages, timeline: s.timeline, present: s.present });
     const complete = m => !m.after_title || menu.some(p => p.id !== m.id && p.plan_id === m.plan_id && p.title === m.after_title && ['shown', 'used'].includes(p.status));
@@ -5481,7 +5525,7 @@ export function sceneMaterial(store, records, chatKey, sources = {}) {
         menu: menu.filter(m => !refusalHold(m.id) && !optionalWaitBlocked(m) && !goalOf(m) && (m.status === 'waiting' ? !['waiting', 'unverified'].includes(availability.get(m.id)?.entry)
             : m.status === 'pocket' && availability.get(m.id)?.allowed !== false))
             .sort((a, b) => Number(focusLine(b, node)) - Number(focusLine(a, node))).slice(0, 12),
-        lastScene: s.messages.slice(-SCENE_MESSAGES).map(m => `[${m.name ?? m.speaker}] ${String(m.text).replace(/<#[0-9.]+#>/g, '').replace(/\s+/g, ' ').trim().slice(0, SCENE_CHARS)}`),
+        lastScene: s.messages.filter(m => !m.playerDm).slice(-SCENE_MESSAGES).map(m => `[${m.name ?? m.speaker}] ${String(m.text).replace(/<#[0-9.]+#>/g, '').replace(/\s+/g, ' ').trim().slice(0, SCENE_CHARS)}`),
         messages: s.messages,
     };
 }
@@ -5572,6 +5616,7 @@ async function prefetchOthers(store, records, { assembler, keyMaker }, { chatKey
         && (!picked || picked.has(m.avatar) || picked.has(m.name)));
     const boardAt = lazyBoardAt(store, records, chatKey);
     await Promise.all(others.map(async m => {
+        const view = readerView(store, records, chatKey, m.avatar, m.name);
         const { recent, recentUser: said, through } = turnInput(store, chatKey, m.avatar, anchor, recentUser, supplied, !!draftBasis);
         const input = JSON.stringify([recent, present]);
         const key = recallKeyFor(store, records, chatKey, m.avatar, said, rev, timeKey, recallCache, input);
@@ -5581,7 +5626,7 @@ async function prefetchOthers(store, records, { assembler, keyMaker }, { chatKey
         const queryKeys = await queryKeysFor(store, keyMaker, { chatKey, recent, recentUser: said, through: draft?.basis.pos ?? through, present });
         if (!access.valid() || ahead.has(key)) return;
         const name = m.name || m.avatar;
-        const { material, messageText } = materialFor(store, records, { chatKey, speaker: m.avatar, name, anchor, recent, recentUser: said, present, queryKeys, pool: true, boardAt });
+        const { material, messageText } = materialFor(view.store, view.records, { chatKey, speaker: m.avatar, name, anchor, recent, recentUser: said, present, queryKeys, pool: true, boardAt });
         if (!material.hits.length || !material.pool.length) return;
         once(key,
             () => whileAuthorized(access.valid, () => assembler({ chatKey, speaker: m.avatar, anchor: 'ahead', name, present, recent, recentUser: said, material, messageText }, access.valid))).catch(() => {});

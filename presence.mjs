@@ -97,9 +97,9 @@ export function openingSpeakers(messages, speaker) {
  * 在不在场问主件：presence 是 presenceAt 的参数（opening、solo），avatar 是这张卡。给了 presence（本窗已接入）时，
  * 没有区间又不是开场开过口、单聊那位的＝不在场，什么都看不见。不给 presence（没接入的窗，系统不管，N-40）时没记录就原样不动。 */
 export function cutByPresence(chat, rec, { full = [], dateOf = m => String(m?.send_date ?? ''), storyTimeAt: timeAt = () => null,
-    protectedView = null, avatar = null, presence = null } = {}) {
+    protectedView = null, avatar = null, presence = null, granted = null } = {}) {
     if (protectedView) {
-        const { visible, privateTo, through, ceiling, thirdParty, origins } = protectedView;
+        const { visible, privateTo, through, ceiling, thirdParty, origins, granted = () => false } = protectedView;
         const byRow = new Map(full.flatMap((row, pos) => row.is_system ? [] : [[row, pos]]));
         const original = [...byRow.keys()];
         const byExtra = Map.groupBy(original.filter(row => row.extra), row => row.extra);
@@ -114,7 +114,8 @@ export function cutByPresence(chat, rec, { full = [], dateOf = m => String(m?.se
             if (at == null || at > through || source.hidden || rec.closed || !row.mes || !visible(source)) continue;
             const offset = source.mes.indexOf(row.mes);
             if (offset < 0 || source.mes.lastIndexOf(row.mes) !== offset) continue;
-            const grant = !thirdParty && rec.ranges.some(r => r.grant && r.from <= at && at < r.to);
+            const shown = !thirdParty && granted(source);   // 玩家给他看的（T276）：从给看那一刻起读得到，不论他当时在不在
+            const grant = shown || !thirdParty && rec.ranges.some(r => r.grant && r.from <= at && at < r.to);
             if (!grant && !allowed.get(source)?.some(old => old.mes.includes(row.mes))) continue;
             const keep = (piece, start) => {
                 const end = start + piece.mes.length;
@@ -122,7 +123,7 @@ export function cutByPresence(chat, rec, { full = [], dateOf = m => String(m?.se
                 sent[at].push([start, end]);
                 rows.push(piece); origins.set(piece, at);
             };
-            if (!pending.has(at) && (!rec.blocks(at) || privateTo(source))) keep(row, offset);
+            if (shown || !pending.has(at) && (!rec.blocks(at) || privateTo(source))) keep(row, offset);
             else for (const { range: [from, to] } of pieces.get(at) ?? []) {
                 const start = Math.max(from, offset), end = Math.min(to, offset + row.mes.length);
                 if (start < end) keep({ ...row, mes: source.mes.slice(start, end) }, start);
@@ -184,7 +185,7 @@ export function cutByPresence(chat, rec, { full = [], dateOf = m => String(m?.se
                 end = e.byDate ? Math.min(e.at + 1, chat.length) : Math.min(toCore(seg.to), chat.length);
             }
             // 刚进场还没有新消息时，开放段仍可用边距形成最小窗口。
-            if (end > start || seg.to == null) raw.push({ start, end, segFrom: seg.from, segTo: seg.to });
+            if (end > start || seg.to == null) raw.push({ start, end, segFrom: seg.from, segTo: seg.to, lead: seg.dialed ? 0 : keep });
         }
         raw.sort((a, b) => a.start - b.start);
         const merged = [];
@@ -196,7 +197,7 @@ export function cutByPresence(chat, rec, { full = [], dateOf = m => String(m?.se
         }
         merged.forEach((span, i) => {
             const floor = i === 0 ? 0 : merged[i - 1].end;
-            span.start = Math.max(floor, span.start - keep);
+            span.start = Math.max(floor, span.start - span.lead);
         });
         if (!merged.length) return closed();
         if (merged.length === 1 && merged[0].start === 0 && merged[0].end === chat.length) return null;
@@ -215,6 +216,14 @@ export function cutByPresence(chat, rec, { full = [], dateOf = m => String(m?.se
             }
             out.push(...chat.slice(span.start, span.end));
         });
+        // 玩家给他看的楼（T276）：不在他在场的区间里也留着，回到原来的先后
+        if (granted) {
+            const keep = new Set(out), order = new Map(chat.map((m, i) => [m, i]));
+            for (const row of chat) if (!keep.has(row) && granted(row)) {
+                const next = out.findIndex(m => order.get(m) > order.get(row));
+                out.splice(next < 0 ? out.length : next, 0, row);
+            }
+        }
         chat.splice(0, chat.length, ...out);
         return { before, after: chat.length, spans: merged.length };
     } catch {

@@ -8,7 +8,7 @@ import { arrivalState, emptySegment } from './landing.mjs';
 import { assertKnockReader } from './store.mjs';
 import { scaleOf, DAY } from './timescale.mjs';
 import { resolveIdentity } from './cast.mjs';
-import { isCard, activeRoster, boardRemoteWay, CALL_AUDIENCES } from '../extension/sync.mjs';
+import { isCard, activeRoster, boardRemoteWay, markCovers, CALL_AUDIENCES, partsBetween } from '../extension/sync.mjs';
 import { presenceAt, presenceSegments } from '../extension/presence.mjs';
 import { messageIn, sameText } from '../extension/source-valid.mjs';
 
@@ -41,14 +41,14 @@ export const sentText = (who, userName, sent) => `${who}刚给${userName}${sent?
 
 // away：他上一回离场以后（{ span 过了多久, leaving 离开时那两句, matters 他手上还开着的事, home 他眼下住哪 }）；第一次进场没有
 // way：口袋、去向里写明了的怎么来（发来消息、打来电话、上门）；away.plan：他离场时记下的去向（D-169）；sent：旁白刚替他递出去的那条
-export function arrivalPrompt({ who, userName = '玩家', reason = '', tie = '', place = '', messages = [], away = null, way = '', mode = 'come', sent = null }) {
+export function arrivalPrompt({ who, userName = '玩家', reason = '', tie = '', place = '', messages = [], away = null, way = '', mode = 'come', sent = null, dialed = false }) {
     return [
         `【到场的人】${who}`,
         `【在场的玩家角色】${userName}`,
         tie ? `【${who}和${userName}】${tie}` : '',
         place ? `【这会儿在哪】${place}` : '',
         reason ? `【后台给的由头】${reason}` : `【后台给的由头】（没有可核的来由；来由留空）`,
-        mode === 'go' ? renderPronouns("【是谁找谁】玩家去找〔当事人〕（〔当事人〕在那儿，玩家到了）。", { person: who }) : mode === 'remote' ? `【怎么联系】${personWord(who)}${/电话/.test(way) ? '打电话' : '发消息'}来，人不过来。` : '',
+        mode === 'go' ? renderPronouns("【是谁找谁】玩家去找〔当事人〕（〔当事人〕在那儿，玩家到了）。", { person: who }) : mode === 'remote' && dialed ? `【怎么联系】这通电话是${userName}打给${who}的，${personWord(who)}接起来，还不知道来意；人不过来。` : mode === 'remote' ? `【怎么联系】${personWord(who)}${/电话/.test(way) ? '打电话' : '发消息'}来，人不过来。` : '',
         way ? `【怎么来】${way}` : '',
         ...(sent?.surface ? [`【${personWord(who)}刚${sentVerb(sent)}】${sent.surface}${sent.respond ? `——${sent.respond}` : ''}`,
             `（这条是旁白刚替${personWord(who)}递出去的，是${personWord(who)}自己${sentVerb(sent)}的。这一条${personWord(who)}接着这件往下写，别重发一遍；来由就照这件写。）`] : []),
@@ -84,12 +84,13 @@ export const groundedArrivalReason = (got, source) => source ? got?.why || sourc
 
 // 他进场后头一回、头两回开口的那一格里带上
 const PHONE = /电话|消息|来电/;
-export function arrivedLines({ who, how = '', why = '', saw = '', meanwhile = '', where = '', now = '', userName = '对方', sent = null, earlier = null }) {
+export function arrivedLines({ who, how = '', why = '', saw = '', meanwhile = '', where = '', now = '', userName = '对方', sent = null, earlier = null, dialed = false }) {
     const phone = PHONE.test(how);
     return [
-        ...(phone ? [remoteLine({ who, how, where, now, userName })] : []),
+        ...(phone ? [remoteLine({ who, how, where, now, userName, dialed })] : []),
         ...(meanwhile ? [`离开这段时间${who}：${meanwhile}`] : []),
-        `${who}刚${phone ? '接通' : '到这儿'}${how ? `（${how}）` : ''}${why ? `：${why}` : ''}`,
+        dialed ? `${who}接到了${userName}打来的电话：对方还没说话，${personWord(who)}不知道来意，由${personWord(who)}先开口。${why ? `${personWord(who)}自己这边：${why}` : ''}`
+            : `${who}刚${phone ? '接通' : '到这儿'}${how ? `（${how}）` : ''}${why ? `：${why}` : ''}`,
         // 没人接又来找的（main.settleAway 记的 earlier）：头一回那条说的是什么，这回是接着它来的
         ...(earlier?.surface ? [`${who}先前${earlier.way === '电话' ? '打过一回电话' : '发过一条'}，${userName}一直没回：${earlier.surface}${earlier.respond ? `（${personWord(who)}那回要说的：${earlier.respond}）` : ''}。这回是接着那件来的，那件还没说开。`] : []),
         // 旁白刚替他递出去的那条（场记章程 B1）：他自己发的、打的，接着这件说，不重发
@@ -111,7 +112,7 @@ export function playerThereLines({ who, userName = '对方', place = '', now = [
     return [`（${userName}此刻实际：${seen.join('；')}。这是镜头知道的，不是${who}知道的——${who}看见${userName}、听${userName}说了才算知道；${userName}走到${who}跟前了，${who}就看见了。别照${who}上回的印象替${userName}写在别处。）`];
 }
 // now：他接通以后那几条里写到的他那头的位置（此刻的样子读出来的），有就带上——他在他那头走动，不在镜头这间屋里（用户 10/8）
-export const remoteLine = ({ who, how = '', where = '', now = '', userName = '对方' }) => `（${who}人不在这儿${where || now ? `，此刻在${[now ? String(where).replace(/^在/, '').split(/[，,；;]/)[0] : String(where).replace(/^在/, ''), now].filter(Boolean).join('，')}（以这个为准，${personWord(who)}那头和${userName}这儿不是一处）` : '，还在别处'}。${personWord(who)}是${/消息|短讯|短信/.test(how) ? '发消息' : '打电话'}来的：${/消息|短讯|短信/.test(how) ? renderPronouns("这一条只写〔当事人〕发过来的消息——屏幕上的几行字", { person: who }) : renderPronouns("这一条只写电话里〔当事人〕说的话、〔当事人〕那头听得见的动静", { person: who })}；别写${personWord(who)}回到这儿、走进门。${personWord(who)}说过回来时要怎样的，等${personWord(who)}真回来再说；要过来，得等${personWord(who)}真到了门口。${thereLine(how, userName, who)}）`;
+export const remoteLine = ({ who, how = '', where = '', now = '', userName = '对方', dialed = false }) => `（${who}人不在这儿${where || now ? `，此刻在${[now ? String(where).replace(/^在/, '').split(/[，,；;]/)[0] : String(where).replace(/^在/, ''), now].filter(Boolean).join('，')}（以这个为准，${personWord(who)}那头和${userName}这儿不是一处）` : '，还在别处'}。${dialed ? `这通电话是${userName}打给${who}的` : `${personWord(who)}是${/消息|短讯|短信/.test(how) ? '发消息' : '打电话'}来的`}：${/消息|短讯|短信/.test(how) ? renderPronouns("这一条只写〔当事人〕发过来的消息——屏幕上的几行字", { person: who }) : renderPronouns("这一条只写电话里〔当事人〕说的话、〔当事人〕那头听得见的动静", { person: who })}；别写${personWord(who)}回到这儿、走进门。${personWord(who)}说过回来时要怎样的，等${personWord(who)}真回来再说；要过来，得等${personWord(who)}真到了门口。${thereLine(how, userName, who)}）`;
 
 // 他上一回离场在哪条：上下文隔离记的在场区间里，封上了的、在这一次进场之前的最后一段的末尾（第一次进场没有）。
 // 零长度的封段（拉进来判不在场、当场封上，T070；拉进来又移出、一句没说）不算离场（用户 10/15）
@@ -152,11 +153,7 @@ export function parseLeave(text) {
     } catch { return null; }
 }
 // 两个时刻之间隔了几个时段（{ day, part }；时段不认得就只按天算）
-export function partsBetween(a, b, parts) {
-    const days = (b?.day ?? 0) - (a?.day ?? 0);
-    const i = parts.indexOf(a?.part), j = parts.indexOf(b?.part);
-    return days * (parts.length || 1) + (i >= 0 && j >= 0 ? j - i : 0);   // 一格里不分时段的（小时尺度）：一格算一段
-}
+export { partsBetween };
 // 他这会儿走到哪一步了（plan＝去向；left、now＝离开那条和眼下的 { day, part }；since＝离开以后过了几条）：
 // early 同一个时段里——不主动拉他回来（用户 10/6 定的；他自己说了"一会儿就回"的，隔几条可以回）；
 // out 在外头办事——只能发消息、打电话来；due 办得差不多了——可以回来，说了回来的由旁白带他回来。
@@ -226,14 +223,17 @@ function remoteBoardMark(message) {
     } catch { return null; }
 }
 
+// 这条进场记录在远程方式的判断里还认不认（场面表判“后来又当面进场”用同一个）：带来源凭据的照 arrivalState 核，旧记录只对指纹
+export const arrivalStands = (e, list, entries, anchors, knockLive, floor) => e.source_basis || e.recs?.length || e.menus?.length
+    ? (arrivalState(e, list ?? [], entries, anchors, knockLive, 'prepare', floor) === 'live')
+    : !list || !!messageIn(list, { pos: Number(e.at) - 1, fp: e.fp });
+
 export function readRemoteAt({ arrivals = [], anchors = null, members = [], messages = null, userName = null, notes = [], knockLive = null, confirmFloor = null } = {}) {
     assertKnockReader(knockLive, remoteWayAt);
     const entries = (Array.isArray(arrivals) ? arrivals : Object.values(arrivals ?? {})).filter(e => e && Number.isFinite(Number(e.at)));
     const list = messages ? [...messages].sort((a, b) => (a.pos ?? 0) - (b.pos ?? 0)) : null;
     // T150f：确认楼起的进场记录不再有资格说"他在场"（faced 照旧用带确认楼的核），但"他是隔着电话、消息来的"只记在它上面，开区间的那条（openers）要照常核，否则远程方式丢了
-    const fpOk = (e, floor = confirmFloor) => e.source_basis || e.recs?.length || e.menus?.length
-        ? (arrivalState(e, list ?? [], entries, anchors, knockLive, 'prepare', floor) === 'live')
-        : !list || !!messageIn(list, { pos: Number(e.at) - 1, fp: e.fp });
+    const fpOk = (e, floor = confirmFloor) => arrivalStands(e, list, entries, anchors, knockLive, floor);
     const user = userName ?? (list ? [...list].reverse().find(m => m.is_user && m.name)?.name ?? null : null);
     const marks = (list ?? []).map(remoteBoardMark).filter(Boolean);
     const dates = list?.some(m => m.sent_at != null) ? list.reduce((o, m) => { o[m.pos] = m.sent_at == null ? null : String(m.sent_at); return o; }, []) : null;
@@ -258,11 +258,11 @@ export function readRemoteAt({ arrivals = [], anchors = null, members = [], mess
             const sealed = confirmFloor != null && since >= Number(confirmFloor);
             const openers = mine.filter(e => Number(e.at) === since && isRemote(e.how) && approved(e, sealed ? null : confirmFloor));
             // 新区间自己带了方式的（segment.way）以新区间为准，没带才看进场记录
-            const segWay = seg.way === '电话' || sealed && ['远程', '消息', '当面'].includes(seg.way) ? seg.way : null;
+            const segWay = seg.dialed || seg.answered || seg.way === '电话' || sealed && ['远程', '消息', '当面'].includes(seg.way) ? seg.way : null;
             const opened = segWay ? segWay !== '当面' : openers.length > 0;
             way = segWay === '电话' ? '电话' : segWay === '消息' ? '消息' : openers.some(e => /电话|来电/.test(e.how ?? '')) ? '电话' : '消息';
             const faced = mine.some(e => Number(e.at) > since && Number(e.at) <= pos && !isRemote(e.how) && approved(e, confirmFloor));
-            const met = opened && !faced && !!list && metInPerson(list.filter(m => m.pos >= since && m.pos <= pos), { who: member.name, userName: user, since, notes: liveNotes.filter(n => n.pos <= pos) });
+            const met = opened && !faced && !!list && metInPerson(list.filter(m => m.pos >= since && m.pos <= pos), { who: member.name, userName: user, since, others: activeRoster(members).map(p => p.name), notes: liveNotes.filter(n => n.pos <= pos) });
             remote = opened && !faced && !met;
         }
         const markValue = ({ people }) => {
@@ -274,17 +274,9 @@ export function readRemoteAt({ arrivals = [], anchors = null, members = [], mess
         const mark = marks.findLast(k => k.row <= pos && markValue(k) != null);
         const value = mark && markValue(mark);
         const status = value && typeof value === 'object' ? value.status : value;
-        // 沿在场区间向前核对连续性。重新进场或中间有离场空隙时，以新区间为准。
-        let from = here.since ?? 0;
-        if (['在场', '远程'].includes(status) && seg && mark.pos < from
-            && !mine.some(e => Number(e.at) > mark.pos && Number(e.at) <= from && approved(e, null))) {
-            while (from > mark.pos) {
-                const previous = presenceAt(anchors, member.avatar, from - 1, { dates }).segment;
-                if (!previous) break;
-                from = previous.from;
-            }
-        }
-        if (mark && mark.pos >= from) {
+        // 沿在场区间向前核对连续性。重新进场或中间有离场空隙时，以新区间为准（markCovers，和场面表同一处）。
+        if (mark && markCovers(mark, status, here, at => presenceAt(anchors, member.avatar, at, { dates }).segment,
+            (after, upto) => mine.some(e => Number(e.at) > after && Number(e.at) <= upto && approved(e, null)))) {
             if (['在场', '远程', '外头', '不在'].includes(status)) remote = status === '远程';
             way = boardRemoteWay(value) ?? way;
         }
@@ -380,7 +372,7 @@ export function callContexts(messages, { presence = {}, ...opts } = {}) {
         for (const { name, avatar, since } of phones) {
             const old = active.get(avatar);
             const mark = Array.isArray(marks) ? marks.find(x => x?.avatar === avatar && sameText(x.fp, m.fp)) : null;
-            let mode = old?.since === since ? old.mode : '只听这头';
+            let mode = old?.since === since ? old.mode : presenceAt(opts.anchors, avatar, since, { dates }).segment?.audience ?? '只听这头';
             let source = old?.since === since ? old.source : null;
             if (!m.hidden && CALL_AUDIENCES.includes(mark?.mode)) {
                 mode = mark.mode;

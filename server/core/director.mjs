@@ -12,6 +12,7 @@ import { resolveIdentity } from './cast.mjs';
 import { sameName } from './setup.mjs';
 import { normalizeRelations, personOf } from './relations.mjs';
 import { paceName, MID } from './tempo.mjs';
+import { dmNoteIn, dmNoted } from './visibility.mjs';
 
 const CAMERA = 'narrator';
 const CAMERA_NAME = '旁白';
@@ -171,8 +172,11 @@ function decideTurn(input = {}) {
     if (r?.player) return { queue: [], why: `${reply.name}那条问了${userName ?? '玩家'}，停下等玩家` };
     // 这句对谁说
     const lastSpeaker = messages.slice(0, userAt).findLast(m => !m.is_user && !isNarrator(m))?.name ?? null;
+    // T275：占位句里的收件人不算点名（他在现场另算：照常可以接现场的话）
+    const noted = dmNoteIn(messages[userAt]);
+    const callable = folks.filter(p => !dmNoted(noted, p) || here.includes(p.name)).map(p => p.name);
     // 先在有效名册识别明确点名，再核资格，避免过滤掉目标后误当成对上一位的承接。
-    const explicit = addressee(line, folks.map(p => p.name), null, { rel, names, userName });
+    const explicit = addressee(line, callable, null, { rel, names, userName });
     const eligible = [...here, ...phone, ...texting];
     const to = explicit.who ? explicit : addressee(line, eligible, lastSpeaker, { rel, names, userName });
     const recall = addressee(line, justLeft, null, { rel, names, userName });

@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { requestTrace, withTrace, traceView, measure } from './request-timing.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { playModeOf, playStop, planPersonaOf, awaitingPlanPersona, confirmPlanPersona, buildSlot, prefetchDraft, composeSlot, closenessTable, storyContext, planBrief, requestPlanNow, relationsNow, noteAbsence, firstToSpeak, absenceModeOf, timelineFor, timeStateFor, menuDays, scaleFor, renderEntry, clockFor, cameraCardPrompt, uptoAnchor, advance, intimatePlanOptions, stopIntimate, intimateStopped } from './slot.mjs';
+import { playModeOf, playStop, planPersonaOf, awaitingPlanPersona, confirmPlanPersona, buildSlot, prefetchDraft, composeSlot, closenessTable, allRecords, storyContext, planBrief, requestPlanNow, relationsNow, noteAbsence, firstToSpeak, absenceModeOf, timelineFor, timeStateFor, menuDays, scaleFor, renderEntry, clockFor, cameraCardPrompt, uptoAnchor, advance, intimatePlanOptions, stopIntimate, intimateStopped } from './slot.mjs';
 import { labelsOf, sinceWord, dateIn, dayNumber, timelineLabel } from './timeline.mjs';
 import { validMark, validSwipeEvidence, planFailure } from './store.mjs';
 import { visibilityTag, activeRoster, inUse } from '../extension/sync.mjs';
@@ -50,6 +50,7 @@ import { recordRequestChoice, requestChoicesFor, requestChoiceSourcesBeforeSync,
 import { numberedRequestSourcesBeforeSync, trackRequestSources } from './request-source.mjs';
 import { renderPronouns, playerContext } from './pronoun.mjs';
 import { setupKeyFor, setupKeyOfChat, metaSetupKey, progressKeyOfChat } from './setup-key.mjs';
+import { recordMissedCalls } from './offstage.mjs';
 
 export const VERSION = '0.3.0';
 const BODY_LIMIT = 16 * 1024 * 1024;
@@ -93,7 +94,7 @@ function readMessages(messages) {
         const l = Array.isArray(m.l) ? m.l.filter(k => typeof k === 'string' && k.length <= 300).slice(0, 60) : null;
         // v：谁看得见（extra.rp_vis，{ from, way, to? }；visibility.mjs）
         const v = visibilityTag(m.v);
-        return { f: m.f, u: !!m.u, s: m.s, n: typeof m.n === 'string' ? m.n : null, t: m.t, ...(l?.length ? { l } : {}), ...(v !== null ? { v } : {}) };
+        return { f: m.f, u: !!m.u, s: m.s, n: typeof m.n === 'string' ? m.n : null, t: m.t, ...(l?.length ? { l } : {}), ...(v !== null ? { v } : {}), ...(m.x ? { x: 1 } : {}) };
     });
 }
 
@@ -293,6 +294,8 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             if (result.committed) syncDoorHandoffs(store, records, chatKey, b.doorHandoffs);
             // 开局单"人物开场状态"里要记成记录的那几类（约定、欠账、名声、手头的事）落到第一条消息上；开局单没变就不动（opening.mjs）
             if (result.committed && records) try { ensureOpening(store, records, b.chatKey); } catch {}
+            // T273：点了「未接通」的楼，补记给对方本人（断联时记在楼上，恢复后随同步补）
+            if (result.committed && records) try { recordMissedCalls(store, records, chatKey); } catch (error) { log('missed_call_record_failed', { chatKey, message: error.message }); }
             // 只接实际保存消息的精确回执；不搬动共享记录。
             const arrivalsBound = result.committed ? bindArrivalReceipts(store, records, chatKey, b.arrivalReceipts) : 0;
             // 删回去了：重算的和那条当时的快照比，对不上的面板上亮一行（rewind.mjs）
@@ -350,7 +353,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
                 return records.correctEvent(chatKey, { action, version, groupId, recordId, field, ...(action === 'correct' ? { value } : {}) });
             }
             // 面板上连被改掉的一起给（带 superseded_by／closed_by，划线显示）
-            return { records: records.visible(chatKey, { status: b.rejected ? 'rejected' : 'ok', type: str(b.type, 'type', { optional: true }), all: true }) };
+            return { records: records.visible(chatKey, { status: b.rejected ? 'rejected' : 'ok', type: str(b.type, 'type', { optional: true }), all: true, includePrivate: true }) };
         },
         'POST /v1/content': b => {
             const chatKey = str(b.chatKey, 'chatKey'), setupKey = setupKeyFor(store, chatKey);
@@ -546,7 +549,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             if (typeof b.cancel === 'string') return { ok: cancelArrival(store, str(b.chatKey, 'chatKey'), b.cancel) };
             const arrive = settings().arrive;
             if (!arrive) bad('arrive_unavailable');
-            return arrive({ chatKey: str(b.chatKey, 'chatKey'), who: str(b.who, 'who', { max: 80 }), mode: ['go','come','remote'].includes(b.mode) ? b.mode : 'come', way: typeof b.way === 'string' ? b.way : '', avatar: typeof b.avatar === 'string' ? b.avatar.slice(0, 200) : null, prepare: b.prepare === true });
+            return arrive({ chatKey: str(b.chatKey, 'chatKey'), who: str(b.who, 'who', { max: 80 }), mode: ['go','come','remote'].includes(b.mode) ? b.mode : 'come', way: typeof b.way === 'string' ? b.way : '', avatar: typeof b.avatar === 'string' ? b.avatar.slice(0, 200) : null, prepare: b.prepare === true, dialed: b.dialed === true });
         },
         // 离场（D-169）：照他走前那几句记下去向（要去办的事、大概多久、怎么回来），回来的时机照它（调一次便宜模型）
         'POST /v1/leave': async b => {
@@ -637,10 +640,10 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             const storyId = setupKeyFor(store, chatKey);
             const cast = store.getCast?.(storyId) ?? [];
             const identity = { roster: cast.map(e => e.name), cast, relation: normalizeRelations(store.relationsOf?.(storyId)), history: store.historyOf?.(chatKey) };
-            const ledger = buildLedger(records.visible(chatKey), { named: namedParties(cast, userName), messages, ...identity });
+            const ledger = buildLedger(records.visible(chatKey, { includePrivate: true }), { named: namedParties(cast, userName), messages, ...identity });
             const row = r => ({ pos: r.pos, text: r.text, ...r.money, left: r.left ?? null });
             const currency = withPack(chatKey).economy.table?.currency ?? '';
-            const left = balances(records.visible(chatKey), { start: store.setupOf?.(setupKeyFor(store, chatKey))?.data?.钱 ?? [], people: [userName], messages, ...identity }).map(x => balanceText(x, currency)).filter(Boolean);
+            const left = balances(records.visible(chatKey, { includePrivate: true }), { start: store.setupOf?.(setupKeyFor(store, chatKey))?.data?.钱 ?? [], people: [userName], messages, ...identity }).map(x => balanceText(x, currency)).filter(Boolean);
             return { currency, left, debts: ledger.debts.map(row), deals: ledger.deals.map(row), quotes: ledger.quotes.map(row), moves: ledger.moves.map(row) };
         },
         'POST /v1/presence-check': b => {
@@ -847,7 +850,7 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
         'POST /v1/ask': b => {
             const chatKey = str(b.chatKey, 'chatKey');
             const q = str(b.q, 'q', { optional: true, max: 500 }) ?? '';
-            const s = storyContext(store, records, chatKey);
+            const s = storyContext(store, allRecords(records, chatKey), chatKey);
             const line = r => `${s.when(r)} · ${r.holder_name ?? r.holder}：${r.text}（第 ${r.pos} 条）`;
             let clock = null;
             try { clock = clockFor(store, records, chatKey); } catch {}

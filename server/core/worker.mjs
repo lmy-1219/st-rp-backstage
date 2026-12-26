@@ -34,7 +34,7 @@ export function createWorker({ store, records, getConfig, clientFactory = create
     const lastError = new Map();   // 记账出错提示按窗口记（N-441/D-260）：A 出错不影响 B 的 plan().lastError
     const startedAt = new Date().toISOString();   // 失败次数只算这次启动以后的：改了代码重启后给坏段落一次新机会
 
-    const messagesFor = (chatKey, options) => store.currentMessages(chatKey, options).map(m => ({ ...m, displayName: m.name || m.speaker }));
+    const messagesFor = (chatKey, options) => store.currentMessages(chatKey, { ...options, includePrivate: true }).map(m => ({ ...m, displayName: m.name || m.speaker }));
     function userName(messages) {
         for (let i = messages.length - 1; i >= 0; i--) if (messages[i].is_user && messages[i].name) return messages[i].name;
         return null;
@@ -87,7 +87,7 @@ export function createWorker({ store, records, getConfig, clientFactory = create
         // 露面都要有证明：候选版本、来源和本楼都还对得上才落 shown；只按袋号的不再认
         const candidates = pocketOf(chatKey);
         for (const s of shown) {
-            const messages = store.currentMessages(chatKey), p = s.conditionProof;
+            const messages = store.currentMessages(chatKey, { includePrivate: true }), p = s.conditionProof;
             const item = candidates.find(m => m.id === s.id);
             if (!shownMenuProofLive(item, { ...s, status: 'shown' }, p, messages)) { unshown.push({ id: s.id, pos: s.pos, fp: s.fp, why: '露面证明和当前候选对不上' }); continue; }
             store.updateMenu(chatKey, s.id, { status: 'shown', at: { pos: s.pos, fp: s.fp }, conditionProof: p });
@@ -101,7 +101,7 @@ export function createWorker({ store, records, getConfig, clientFactory = create
     const noteFaces = chat => {
         if (!store.getCast) return;
         const messages = store.currentMessages(chat.key);
-        const faces = addFaces(store, setupKeyOfChat(store, chat), facesFromRecords(records.visible(chat.key), { roster: store.getCast(setupKeyOfChat(store, chat)), userName: userName(messages) }));
+        const faces = addFaces(store, setupKeyOfChat(store, chat), facesFromRecords(records.visible(chat.key, { includePrivate: true }), { roster: store.getCast(setupKeyOfChat(store, chat)), userName: userName(messages) }));
         if (faces.length) log(`new faces in ${chat.key}: ${faces.join('、')}`);
     };
 

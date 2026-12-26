@@ -7,6 +7,7 @@
 //（作废的叩门开的那段区间不算在场；场面表的读口由主窗接）。记录存哪、何时叩、扩展怎么叫他是主窗 1b、1c 的事。
 // 认不出是不是在回他的那几句（asks）交给便宜模型，判了写回记录的 verdicts（"条号:指纹" → true/false），状态机先看它。题材无关。
 import { arrivalState } from './landing.mjs';
+import { sameText } from '../extension/source-valid.mjs';
 import { assertKnockReader } from './store.mjs';
 import { sameIdentity, messageIsPerson } from './cast.mjs';
 import { partsBetween } from './arrival.mjs';
@@ -91,11 +92,16 @@ export function knockState(knock, { messages = [], knocks = [], userName = null,
     const at = num(knock?.at);
     const base = { at, message: null, decided: null, unanswered: 0, asks: [] };
     if (!knock?.who || at == null) return { ...base, state: '没发生', why: '记录不全' };
-    const mine = knocks.filter(k => sameKnocker(k, knock, roster));
+    if (knock.ringing) return ringState(knock, base, { messages, userName, roster, relations, rowAt, parts, maxTurns });
+    const mine = knocks.filter(k => !k.ringing && sameKnocker(k, knock, roster));
     if (!(arrivalState(knock, messages, mine.length ? mine : [knock], null, sourceLive) === 'live')) return { ...base, state: '没发生', why: '挂的那条没了，或者他那条换成了别人在说' };
     const msg = knockMessage(knock, messages, mine.length ? mine : [knock]);
     if (!msg) return { ...base, state: '候着', why: '他那条还在写' };
     const message = { pos: msg.pos, fp: msg.fp };
+    // T273：点了「接」的来电已经接通，之后玩家回不回都不作废
+    if (knock.answered) return { ...base, state: '进场', why: '接了电话', message, decided: message };
+    // LX04：发消息来的，送到就算这次来访结束——不候着、不作废、不挡别人、不记“没人理”
+    if (wayOf(knock.way) === '消息') return { ...base, state: '进场', why: '消息送到了', message, decided: message };
     const names = roster.map(e => (typeof e === 'string' ? e : e?.name)).filter(Boolean);
     const rel = relations ? normalizeRelations(relations) : null;
     const calls = callsOf(knock.who, { rel, names });
@@ -132,22 +138,43 @@ export function knockState(knock, { messages = [], knocks = [], userName = null,
     return { ...base, state: '候着', why: unanswered ? `玩家 ${unanswered} 句没回，还候着` : held ? '场合不合适，他候着' : '等玩家回', message, unanswered, asks, held };
 }
 
+// T273：响铃——他还没有消息。只认响铃时的前一条还在；别人说话不算撤销；正文认出接了就算接，两句没理、换了时段算没接
+function ringState(knock, base, { messages, userName, roster, relations, rowAt, parts, maxTurns }) {
+    const sorted = [...messages].sort((a, b) => a.pos - b.pos), before = sorted.find(m => m.pos === base.at - 1);
+    if (!sameText(before?.fp, knock.fp)) return { ...base, state: '没发生', why: '响铃那一条没了' };
+    const names = roster.map(e => (typeof e === 'string' ? e : e?.name)).filter(Boolean), rel = relations ? normalizeRelations(relations) : null;
+    const calls = callsOf(knock.who, { rel, names }), user = userName ?? messages.find(m => m.is_user && m.name)?.name ?? null;
+    const others = names.filter(n => n !== knock.who && n !== CAMERA_NAME && n !== user).flatMap(n => callsOf(n, { rel, names })).filter(c => !calls.includes(c));
+    // 响铃算叩过一次门：时段次数和间隔照现有算法数它
+    base = { ...base, message: { pos: before.pos, fp: before.fp } };
+    const closed = knock.lapsed ? '作废' : knock.forced;
+    if (closed) return { ...base, state: closed, why: '已经定了', decided: knock.lapsed ?? knock.forcedAt };
+    let unanswered = 0;
+    for (const m of sorted.filter(x => x.pos >= base.at)) {
+        const done = (state, why) => ({ ...base, state, why, decided: { pos: m.pos, fp: m.fp }, unanswered });
+        if (m.is_user && respondedTo(m.text, knock.who, calls, { way: '电话', others, userName: user }).responded) return done('进场', '正文里接了');
+        if (rowAt && partsBetween(rowAt(base.at - 1), rowAt(m.pos), parts) >= 1) return done('作废', '换了时段');
+        if (m.is_user && ++unanswered >= maxTurns) return done('作废', `玩家 ${unanswered} 句没回`);
+    }
+    return { ...base, state: '候着', why: '响铃中', unanswered };
+}
+
 /**
  * 这会儿能不能叩门（都是程序，不花钱）：一次只一个；一个时段内再叩门要先换场；
  * 空当——玩家这句只是承接、刚换了时段、旁白刚写完一段；玩家正和在场的人一来一回紧着说，先等。
  * opts：knockState 的那些，再加 pace、present、periodAt（确认时段）、sceneChangedSince、gap、perPart；summoned 跳过间隔和时段次数
  */
-export function knockTiming({ messages = [], knocks = [], pace = null, present = null, gap = null, perPart = null, periodAt = null, sceneChangedSince = null, occasion = true, summoned = false, requested = false, ...rest } = {}) {
+export function knockTiming({ messages = [], knocks = [], pace = null, present = null, gap = null, perPart = null, periodAt = null, sceneChangedSince = null, occasion = true, summoned = false, requested = false, text = false, ...rest } = {}) {
     const last = messages.at(-1);
     if (!last) return { ok: false, why: '还没有消息' };
     // 场合（occasion.mjs）：正写着亲密戏、正打着——外头的人先别来
     const now = occasion !== false ? occasionStrict(messages, { roster: rest.roster, relations: rest.relations, userName: rest.userName, names: present ?? [], scene: present ?? undefined }) : null;
-    if (now) return { ok: false, why: `场合不合适：${OCCASION_WHY[now]}` };
+    if (now && !text) return { ok: false, why: `场合不合适：${OCCASION_WHY[now]}` };
     const p = paceName(pace && typeof pace === 'object' ? pace.name : pace) ?? MID;
     const opts = { messages, knocks, ...rest };
     const states = knocks.map(k => ({ k, s: knockState(k, opts) }));
     const waiting = states.find(x => x.s.state === '候着');
-    if (waiting) return { ok: false, why: `${waiting.k.who}还候着，一次只一个` };
+    if (waiting && !text) return { ok: false, why: `${waiting.k.who}还候着，一次只一个` };
     const live = states.filter(x => x.s.message).map(x => ({ at: num(x.k.at), playedAt: x.s.message.pos }));
     if (!summoned && live.length) {
         const lastAt = Math.max(...live.map(x => x.at));
@@ -163,6 +190,7 @@ export function knockTiming({ messages = [], knocks = [], pace = null, present =
         }
     }
     if (requested) return { ok: true, why: '玩家已经主动联系' };
+    if (text) return { ok: true, why: '发条消息不用等空当' };
     const rowAt = rest.rowAt ?? null, parts = rest.parts ?? PARTS;
     const prev = messages.at(-2);
     if (rowAt && prev && partsBetween(rowAt(prev.pos), rowAt(last.pos), parts) >= 1) return { ok: true, why: '刚换了时段' };
@@ -181,7 +209,7 @@ export function knockSegmentState(segment, { who = null, avatar = null, knocks =
     const from = num(segment?.from);
     if (from == null) return null;
     const me = { who, avatar };
-    const mine = knocks.filter(k => k && sameKnocker(k, me, rest.roster) && num(k.at) === from);
+    const mine = knocks.filter(k => k && !k.ringing && sameKnocker(k, me, rest.roster) && num(k.at) === from);
     if (!mine.length) return null;
     const states = mine.map(k => knockState(k, { knocks, ...rest }).state);
     return states.find(s => s === '进场') ?? states.find(s => s === '候着') ?? states.find(s => s === '作废') ?? '没发生';

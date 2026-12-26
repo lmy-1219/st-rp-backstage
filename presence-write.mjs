@@ -227,8 +227,9 @@ export function writeSegmentOpen(capture, { result, roster, generating, publicat
 
 // T169 第 2 组（二）：手动 /进场只在当时最后一楼挂一条 segment-open 事件（挂楼，D-418 补），不碰存下来的区间。
 // 复用门那条的捕获和核验，只是不要开段结果（standalone）。读法见 presence-events.mjs 的 overlayManualLeaves（进场从下一楼起在）。
-export function writeEnterEvent({ chat, avatar, way }, { roster, generating, newId }) {
-    const at = chat.length - 1, opKey = newId();
+export function writeEnterEvent({ chat, avatar, way, dialed = false }, { roster, generating, newId }) {
+    // dialed：电话按钮拨出的。记在 opKey 前缀上，读时投影成区间的 dialed（T273）
+    const at = chat.length - 1, opKey = dialed ? `dial:${dialed === 'private' ? 'private:' : ''}${newId()}` : newId();
     const capture = captureSegmentOpen({ chat, avatar, opKey, way }, null, { from: at + 1 }, chat[at], { generating, newId });
     if (capture.status) return capture;
     const result = writeSegmentOpen({ ...capture, standalone: true }, { roster, generating });

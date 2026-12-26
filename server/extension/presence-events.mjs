@@ -321,7 +321,7 @@ export function manualLeavesIn(chat, prep = null) {
             const last = versions.reduce((a, b) => (b.version > a.version ? b : a)), answer = kind.answer?.(last, prep);
             const from = answer && !answer.pinned ? answer.at : last.action === kind.action && kind.tie(m, last.carrier) ? kind.from(last, at, prep) : null;
             if (Number.isInteger(from) && from >= 0 && from <= list.length) out.push({ at: from - 1, avatar: last.avatar, date: String(list[from - 1]?.send_date ?? ''),
-                action: kind.action, ...(['电话', '消息'].includes(last.way) ? { way: last.way } : {}) });
+                action: kind.action, ...(['电话', '消息'].includes(last.way) ? { way: last.way } : {}), ...(String(last.opKey ?? '').startsWith('dial:') ? { dialed: true } : {}), ...(String(last.opKey ?? '').includes('|answered|') ? { answered: true } : {}), ...(String(last.opKey ?? '').startsWith('dial:private:') ? { audience: '私密' } : {}) });
         }
     });
     return out.sort((a, b) => a.at - b.at || (a.action === 'leave' ? -1 : 1) - (b.action === 'leave' ? -1 : 1));
@@ -331,7 +331,7 @@ export function overlayManualLeaves(anchors, chat, prep = null) {
     if (!events.length || !object(anchors)) return anchors;
     const dates = chat.map(m => String(m?.send_date ?? '')), out = { ...anchors };
     const where = (date, n) => { const i = date ? dates.indexOf(String(date)) : -1; return i >= 0 ? i + 1 : n; };
-    for (const { at, avatar, date, action, way } of events) {
+    for (const { at, avatar, date, action, way, dialed, answered, audience } of events) {
         const rec = out[avatar];
         if (action === 'enter') {
             if (rec != null && (!object(rec) || !Array.isArray(rec.segments))) continue;
@@ -341,7 +341,7 @@ export function overlayManualLeaves(anchors, chat, prep = null) {
             if (spans.some(([from, to]) => from <= e && (to == null || to > e))) continue;   // 他在下一楼已经在场
             const next = Math.min(...spans.map(([from]) => from).filter(from => from > e));   // 后面存下来的边界更晚，听它的
             const end = Number.isFinite(next) ? { to: next, toDate: dates[next - 1] } : { to: null, toDate: '' };
-            out[avatar] = { ...(rec ?? { segments: [], brief: '', keepBefore: 1 }), segments: [...segs, { from: e, fromDate: date, ...end, ...(way ? { way } : {}) }].sort((a, b) => (a?.from ?? 0) - (b?.from ?? 0)) };
+            out[avatar] = { ...(rec ?? { segments: [], brief: '', keepBefore: 1 }), segments: [...segs, { from: e, fromDate: date, ...end, ...(way ? { way } : {}), ...(dialed ? { dialed } : {}), ...(answered ? { answered } : {}), ...(audience ? { audience } : {}) }].sort((a, b) => (a?.from ?? 0) - (b?.from ?? 0)) };
             continue;
         }
         if (!object(rec) || !Array.isArray(rec.segments)) continue;

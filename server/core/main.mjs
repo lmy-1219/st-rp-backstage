@@ -50,7 +50,7 @@ import { createTurnBudget, TURN_WAIT_MS } from './turn-budget.mjs';
 import { awayPlansOf } from './opening.mjs';
 import { unansweredLine, promisesFor, pullOf, placeNow } from './waiting.mjs';
 import { doorFor, narratorHandoff, doorHandoffLive, fallbackPick } from './door.mjs';
-import { knockNow, knockCandidate, beginKnock, knockAdvance, answerKnock, turnFor, autoLeave, markLeft, waitingKnock, pendingKnock, knocksOf, sourceStep, recentLapsed, leaveDoubts, answerLeaves, cameDoubts, answerCame, takePendingLeft, acknowledgeLeaves, KNOCK_JUDGE_SYSTEM, knockJudgePrompt, parseKnockJudge } from './auto.mjs';   // 自动进离场与调度（D-201）
+import { knockNow, knockCandidate, beginKnock, knockAdvance, answerKnock, turnFor, autoLeave, markLeft, waitingKnock, pendingKnock, ringKnock, ringingKnock, takeRing, dropPendingKnock, knocksOf, sourceStep, recentLapsed, leaveDoubts, answerLeaves, cameDoubts, answerCame, takePendingLeft, acknowledgeLeaves, KNOCK_JUDGE_SYSTEM, knockJudgePrompt, parseKnockJudge } from './auto.mjs';   // 自动进离场与调度（D-201）
 import { pendingFor } from './pending.mjs';
 import { beatBrief, planningInput, startPlanningBeat, completePlanningBeat, receivePlanningCheck, planningCheckBasis, planBrief, planningView, nodeCheckLines, nodeCheckTaken, writeNodeVerdict, stageReceiptBasis, awayMaterial, storyContext, sceneMaterial, advanceImpulse, prepMaterial, situationMaterial, prefetchFor, intimatePlanOptions, intimateSetup } from './slot.mjs';
 import { AWAY_SYSTEM, AWAY_REVISE_SYSTEM, parseAway, awayPrompt, revisePrompt, pinNames, actualDaysOf } from './away.mjs';
@@ -130,6 +130,7 @@ const confirmedPoint = (chatKey, pos) => {
 };
 store.setConfirmedDayOf((chatKey, pos) => confirmedDays(chatKey)(pos), confirmedDays, confirmedPoint);
 records.setSourceLive(store.sourceLive, store.sourceReader, store.setupKeyOf);
+records.setPrivateFloors(store.playerDmFloors);
 const situation = openSituation(store.db);
 // 配置每次用时现读：用户改了钥匙或预算不用重启后台。
 const getConfig = () => { const config = loadConfig(home); return { ...config, promptOptionsForChat: chatKey => promptOptionsFor(store, chatKey, config) }; };
@@ -995,7 +996,7 @@ async function leaveNow({ chat, chatKey, who, avatar, msgs, last, how = null }) 
         const started = Date.now();
         try {
             const r = await createModelClient({ ...s, maxOutputTokens: 1500 }).complete({ system: renderPronouns(LEAVE_SYSTEM, { ...playerContext(store, chatKey), person: who }),
-                user: leavePrompt({ who, userName, messages: msgs.slice(-4).map(m => ({ name: m.speaker === 'narrator' ? '旁白' : (m.name ?? m.speaker), text: clean(m.text).slice(-1200) })) }) });
+                user: leavePrompt({ who, userName, messages: (avatar ? store.heardBy?.(chatKey, msgs, { avatar, name: who }) ?? msgs : msgs).slice(-4).map(m => ({ name: m.speaker === 'narrator' ? '旁白' : (m.name ?? m.speaker), text: clean(m.text).slice(-1200) })) }) });
             const costUsd = ((r.usage?.input ?? 0) * s.priceInPerM + (r.usage?.output ?? 0) * s.priceOutPerM) / 1e6;
             records.logAssemble({ chatKey, speaker: '(离场)', model: s.model, servedModel: r.servedModel, status: 'done', usage: r.usage, costUsd, ms: Date.now() - started, raw: r.text });
             plan = parseLeave(r.text);
@@ -1068,6 +1069,8 @@ async function settleAway({ chatKey, who, avatar = null, reason = '换时段', u
 }
 async function settleOnce({ chat, chatKey, messages, last, tl, who, avatar, unanswered, fallback = null, reason = '换时段' }) {
     const skip = (why, out) => { log(`settle ${chatKey} ${who}（${reason}）没跑：${why}`); return out; };
+    const his = { reader: { avatar, name: who } };   // T275：他本人的材料
+    messages = store.currentMessages(chatKey, { reader: avatar }).filter(m => m.pos <= last.pos);
     const timeBasis = timeBasisFor(store, records, chatKey, messages);
     // 开局单里开场不在场的那份去向也算（opening.mjs）：结算写回时一起存下，之后就是记下的去向
     const plans = awayPlansOf(store, chatKey, { messages });
@@ -1096,7 +1099,7 @@ async function settleOnce({ chat, chatKey, messages, last, tl, who, avatar, unan
     const span = times.away;
     const worldTime = times.world;
     const clean = stripper(getConfig().strip);
-    const leaving = neverHere || left == null ? '' : messages.filter(m => m.pos >= left - 2 && m.pos < left && !m.hidden).map(m => `${m.speaker === 'narrator' ? '旁白' : (m.name ?? m.speaker)}：${clean(m.text).slice(-300)}`).join(' ／ ');
+    const leaving = neverHere || left == null ? '' : (store.heardBy?.(chatKey, messages.filter(m => m.pos >= left - 2 && m.pos < left), { avatar, name: who }) ?? messages.filter(m => m.pos >= left - 2 && m.pos < left && !m.hidden)).map(m => `${m.speaker === 'narrator' ? '旁白' : (m.name ?? m.speaker)}：${clean(m.text).slice(-300)}`).join(' ／ ');
     // 读卡写的"兴趣和习惯"（不是整张卡的原文）
     const profile = store.profileOf?.(avatar)?.text ?? '';
     const userName = [...messages].reverse().find(m => m.is_user)?.name ?? '玩家';
@@ -1143,7 +1146,7 @@ async function settleOnce({ chat, chatKey, messages, last, tl, who, avatar, unan
             addSettle({ storyId: chat.story_id, fp, type: '做', text: `${who}这段时间：${e.note}`, holder: avatar ?? `name:${who}`, holderName: who, audience: [who], about: who });
             for (const [key, p] of Object.entries(plans)) if (p?.who === who) p.errands = (p.errands ?? []).map(x => (x?.text ?? x) === e.text ? { text: e.text, done: e.result, note: e.note, settled: source } : x);
         }
-        if (got.home && homeChanged(lifeSheet(records.visible(chatKey).filter(r => knowsByName(r, who)), { same: (a, b) => sameName(a, b, roster) }).people.find(p => sameName(p.name, who, roster))?.home ?? '', [leaving, ...errands.map(e => e.text)])) addSettle({ storyId: chat.story_id, fp, type: '改变', text: `${who}换了住处：${got.home}`, holder: avatar ?? `name:${who}`, holderName: who, audience: [who], about: who, life: { who, kind: '住处', now: got.home, gone: '' }, duration: '直到被改变' });
+        if (got.home && homeChanged(lifeSheet(records.visible(chatKey, his).filter(r => knowsByName(r, who)), { same: (a, b) => sameName(a, b, roster) }).people.find(p => sameName(p.name, who, roster))?.home ?? '', [leaving, ...errands.map(e => e.text)])) addSettle({ storyId: chat.story_id, fp, type: '改变', text: `${who}换了住处：${got.home}`, holder: avatar ?? `name:${who}`, holderName: who, audience: [who], about: who, life: { who, kind: '住处', now: got.home, gone: '' }, duration: '直到被改变' });
         if (got.mind) addSettle({ storyId: chat.story_id, fp, type: '心里', text: `${who}这段时间心里：${got.mind}`, holder: avatar ?? `name:${who}`, holderName: who, audience: [who], about: who });
         for (const w of got.waits) {
             const item = waits.find(x => x.text === w.text); if (!item) continue;
@@ -1221,7 +1224,7 @@ async function askAway({ chatKey, pos, fp, asker, askerAvatar, target, targetAva
     };
     if (!validOffstageExchange({ askerAvatar, targetAvatar, way }) || !sourceMatches(chat, messages, roster)) return { ok: true, skipped: true };
     const through = messages.at(-1)?.pos ?? pos;
-    const visible = records.visible(chatKey, { through });
+    const visible = records.visible(chatKey, { through, reader: { avatar: targetAvatar, name: target } });
     const head = `${asker}（${way}）问${target}：`;
     const alreadyAsked = rows => rows.some(r => r.holder === askerAvatar && history.sameText(r.fp, fp) && String(r.text).startsWith(head));
     if (alreadyAsked(visible)) return { ok: true, skipped: true, idempotent: true };
@@ -1314,7 +1317,7 @@ function rejoined(chat, { avatar, who, len }) {
 }
 
 // anchor（叩门，auto.mjs）：他那条已经落在 anchor.at 上了，进场挂在它前一条（fp）上、他从那条起在场；knock＝候着（上门的去向先不清，玩家回应了再清）
-async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'come', way = '', anchor = null, knock = false, handoff = null, signal = null, current = null }) {
+async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'come', way = '', anchor = null, knock = false, handoff = null, signal = null, current = null, dialed = false }) {
     const refused = why => ({ ok: false, why, ...(knock ? { review: true } : {}) });
     const chat = store.requireChat(chatKey);
     const identities = activeRoster(store.getCast(setupKeyOfChat(store, chat)));
@@ -1327,7 +1330,8 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
     const handoffValid = () => !handoff || (handoff.avatar === avatar && (!handoff.way || handoffWay(handoff) === way)
         && ({ 消息: 'remote', 电话: 'remote', 上门: 'come', 去找他: 'go' }[way] ?? mode) === mode && doorHandoffLive(store, chatKey, handoff));
     if (!handoffValid()) return refused('原旁白交接已撤回或换稿');
-    const all = store.currentMessages(chatKey);
+    const his = { reader: { avatar, name: who } };   // T275：他本人的材料，发给他的私信照给
+    const all = store.currentMessages(chatKey, { reader: avatar });
     const msgs = anchor ? all.filter(m => m.pos < Number(anchor.at)) : all;
     const tip = msgs.at(-1);
     if (anchor && (!tip || !store.historyOf(chatKey).sameText(tip.fp, anchor.fp))) return refused('叩门挂的那条没了');
@@ -1351,7 +1355,7 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
     // 先理好的那份认人、认那一条、也认方式（"你去找他"和"他过来"理出来的不一样）
     // 叩门提前理的那份（knock）：隔了几条也认——怎么来的、为什么来、看得见什么几条之内不会变，省得时机到了再等几十秒
     const briefNear = brief?.knock && Number.isFinite(Number(brief.pos)) && (tip?.pos ?? 0) >= Number(brief.pos) && (tip?.pos ?? 0) - Number(brief.pos) <= 6;
-    if (brief && !((brief.avatar ? brief.avatar === avatar : identities.filter(e=>e.name===brief.who).length===1 && brief.who===who) && (brief.mode ?? 'come') === mode && (brief.way??'')===way && (!brief.origin||brief.origin===origin) && (!brief.sourceVersion||brief.sourceVersion===version) && (sameText(brief.fp, briefTip?.fp) || !brief.fp && !briefTip?.fp || briefNear))) brief = null;
+    if (brief && !(!!brief.dialed === dialed && (brief.avatar ? brief.avatar === avatar : identities.filter(e=>e.name===brief.who).length===1 && brief.who===who) && (brief.mode ?? 'come') === mode && (brief.way??'')===way && (!brief.origin||brief.origin===origin) && (!brief.sourceVersion||brief.sourceVersion===version) && (sameText(brief.fp, briefTip?.fp) || !brief.fp && !briefTip?.fp || briefNear))) brief = null;
     if (prepare && (brief || arriving.has(key))) return { ok: true, prepared: true };
     if (!knock && !prepare && !brief && arriving.has(key)) { await arriving.get(key).catch(() => {}); return arrive({ chatKey, who, avatar, mode, way, anchor, knock, handoff }); }
     let offer = null;
@@ -1391,8 +1395,8 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
         if (left != null && playModeOf(store,chatKey,getConfig()) === 'full') {
             const tlNow = timelineFor(store, records, chatKey, msgs);
             const rows = new Map(tlNow.rows.map(r => [r.pos, r]));
-            const visible = records.visible(chatKey).filter(r => knowsByName(r, who));
-            const openIds = new Set(records.openIdeas(chatKey).map(r => r.id));
+            const visible = records.visible(chatKey, his).filter(r => knowsByName(r, who));
+            const openIds = new Set(records.openIdeas(chatKey, his).map(r => r.id));
             const matters = [...visible.filter(r => r.holder_name === who && openIds.has(r.id)).slice(-4).map(r => r.text),
                 ...store.menuOf(chatKey).filter(m => (m.goer === who || m.who === who) && m.errand && (m.status === 'waiting' || m.status === 'pocket')).map(m => m.errand)].slice(0, 6);
             const home = lifeSheet(visible, { same: (a, b) => sameName(a, b, roster) }).people.find(p => sameName(p.name, who, roster))?.home ?? '';
@@ -1405,14 +1409,14 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
             // 结算替他记下的（住处、心里、放下了什么）当事实给；去办的那几件 away.plan 上已经带着结果，不重复
             const settled = visible.filter(r => r.holder_name === who && ['改变', '心里'].includes(r.type) && r.pos >= left).map(r => r.text).filter(Boolean).slice(-6);
             away = { from: left, span: awaySpan(rows.get(left - 1) ?? rows.get(left), rows.get(msgs.at(-1)?.pos), tlNow.scale), stage: boardPerson?.stage ?? null, home, plan, contact, settled,
-                leaving: msgs.filter(m => m.pos >= left - 2 && m.pos < left && !m.hidden).map(m => `${m.speaker === 'narrator' ? '旁白' : (m.name ?? m.speaker)}：${clean(m.text).slice(-300)}`).join(' ／ '), matters };
+                leaving: store.heardBy(chatKey, msgs.filter(m => m.pos >= left - 2 && m.pos < left), { avatar, name: who }).map(m => `${m.speaker === 'narrator' ? '旁白' : (m.name ?? m.speaker)}：${clean(m.text).slice(-300)}`).join(' ／ '), matters };
         }
     } catch {}
     const cfg = getConfig(), s = cfg.stages.scene;
     let got = brief?.got ?? null;
     const think = async deadline => {
         const user = arrivalPrompt({ who, userName, reason: offer?.from === 'settle' && mode !== 'go' ? `他这回来是为了说：${offer?.why ?? ''}` : (offer?.why ?? ''), tie: String(tie).slice(0, 200), place, away, way: offer?.way ?? '',
-            mode, sent: offer?.sent ?? null, messages: briefMessages.slice(-8).filter(m => !m.hidden).map(m => ({ name: m.speaker === 'narrator' ? '旁白' : (m.name ?? m.speaker), text: clean(m.text).slice(-1200) })) });
+            mode, dialed, sent: offer?.sent ?? null, messages: store.heardBy(chatKey, briefMessages, { avatar, name: who }, { apart: mode === 'remote' }).slice(-8).map(m => ({ name: m.speaker === 'narrator' ? '旁白' : (m.name ?? m.speaker), text: clean(m.text).slice(-1200) })) });
         const started = Date.now();
         try {
             const prompt = { system: renderPronouns(ARRIVAL_SYSTEM, { ...playerContext(store, chatKey), person: who }), user };
@@ -1455,7 +1459,7 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
         // 无简报时只接本次核过的来源，同一角色门上的别项不借来作由头。
         if (!offer?.source || offer.source.type !== playerKnock.source?.type || offer.source.id !== playerKnock.source?.id) offer = null;
     } else if (working) {
-        store.setMeta(`arrival_brief:${chatKey}`, JSON.stringify({ who, avatar, fp: briefTip?.fp ?? '', mode, way, origin, handoff, sourceVersion:version, got, ...(knock ? { knock: true, pos: tip?.pos ?? 0 } : {}) }));
+        store.setMeta(`arrival_brief:${chatKey}`, JSON.stringify({ who, avatar, fp: briefTip?.fp ?? '', mode, way, origin, handoff, sourceVersion:version, got, ...(dialed ? { dialed } : {}), ...(knock ? { knock: true, pos: tip?.pos ?? 0 } : {}) }));
     }
     if (prepare) { log(`arrive ${chatKey} ${who}: prepared ${got ? 'brief' : 'no brief'}`); return { ok: true, prepared: true }; }
     const at = (msgs.at(-1)?.pos ?? -1) + 1;   // 他从下一条起在场（叩门的：就是他那条）
@@ -1475,7 +1479,7 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
         const request = linked.playerRequest;
         source_basis.playerRequest = { pos: request.at, fp: request.fp, sw: request.sw ?? null, sentAt: request.sentAt ?? null };
     }
-    const arr = { source_basis, who, avatar, at, fp: tip?.fp ?? null, basisDay, sourceStep: step, how: offeredHow || got?.how || '', why: groundedArrivalReason(got, groundedWhy), saw: got?.saw ?? '', meanwhile: away && !fullySettled ? got?.meanwhile ?? '' : '', where: got?.where ?? '', from: offer?.from ?? 'user',
+    const arr = { source_basis, who, avatar, at, fp: tip?.fp ?? null, basisDay, sourceStep: step, how: offeredHow || got?.how || '', why: groundedArrivalReason(got, groundedWhy), saw: got?.saw ?? '', meanwhile: away && !fullySettled ? got?.meanwhile ?? '' : '', where: got?.where ?? '', from: offer?.from ?? 'user', ...(dialed ? { dialed } : {}),
         // 他刚发过、打过的那条（场记章程 B1）：他头两回开口那一格带上（arrivedLines），接着这件说、不重发
         ...(offer?.sent?.surface ? { sent: { way: offer.sent.way, surface: offer.sent.surface, respond: offer.sent.respond ?? '' } } : {}),
         // 没人接又来找的：头一回那条（没递到玩家眼前，或者玩家没理）
@@ -1987,7 +1991,7 @@ async function freshMessage({ chatKey, speaker, text, before = null, lore = null
     const previous = his.slice(-PREVIOUS), usual = his.slice(-PREVIOUS - 30, -PREVIOUS);   // 更早的：他一贯的说法、这个世界的叫法
     // 他上一次开口之后、别人说的（至多两条）：别顺着别人的比喻往下说
     const lastMine = messages.map(m => m.speaker === speaker && m.text !== text).lastIndexOf(true);
-    const others = messages.slice(lastMine + 1).filter(m => !m.is_user && m.speaker !== speaker && m.text !== text).slice(-2).map(m => ({ name: m.name ?? m.speaker, text: m.text }));
+    const others = (store.heardBy?.(chatKey, messages.slice(lastMine + 1), { avatar: speaker, name }) ?? messages.slice(lastMine + 1)).filter(m => !m.is_user && m.speaker !== speaker && m.text !== text).slice(-2).map(m => ({ name: m.name ?? m.speaker, text: m.text }));
     const exclude = [...store.getCast(setupKeyOfChat(store, chat)).map(e => e.name), ...messages.filter(m => m.is_user).map(m => m.name)].filter(Boolean);
     // 拿对方原话起头的台词（用户 9/29）也请模型换：当成程序找到的，括起来（段首的上面已经去掉了，剩下段中间的）
     const spans = [...staleSpans(pre.text, previous, { exclude, echo, usual }), ...echoOpenings(pre.text, echo).map(span => ({ span, count: 0, echo: true }))];
@@ -1999,7 +2003,7 @@ async function freshMessage({ chatKey, speaker, text, before = null, lore = null
         const roster = store.getCast(setupKeyOfChat(store, chat)).map(e => e.name);
         const facts = (staleBackstory(setupData, records.visible(chatKey), [...messages].reverse().find(m => m.is_user)?.name)?.前史 ?? []).filter(x => x.常驻 && !x.过时 && (!x.谁知道?.length || knownIn(x.谁知道, name, (a, b) => sameName(a, b, roster)))).map(x => x.事);
         // 核对硬事实的材料（N-279）：这条之前的十来条、这一轮真触发的世界书、此刻的样子
-        const context = messages.filter(m => m.text !== text).slice(-12).map(m => ({ name: m.name ?? (m.is_user ? '玩家' : m.speaker), text: m.text }));
+        const context = (store.heardBy?.(chatKey, messages, { avatar: speaker, name }) ?? messages).filter(m => m.text !== text).slice(-12).map(m => ({ name: m.name ?? (m.is_user ? '玩家' : m.speaker), text: m.text }));
         const fired = new Set(lore ?? []);
         const loreTexts = fired.size ? (store.loreOf?.(setupKeyOfChat(store, chat)) ?? []).filter(e => fired.has(e.key) && e.text).slice(0, 6).map(e => ({ title: e.title, text: e.text })) : [];
         let stateNow = [];
@@ -2450,11 +2454,12 @@ async function autoRunNow({ chatKey, cfg }) {
         autoReview.delete(chatKey);
         if (r.finalized || r.entered.length || r.lapsed.length) log(`auto ${chatKey}: ${[r.finalized ? `${r.finalized.who} 叩门（${r.finalized.way}）` : '', ...r.entered.map(k => `${k.who} 进场`), ...r.lapsed.map(k => `${k.who} 作废（${k.lapsed.why}）`)].filter(Boolean).join('、')}`);
         // 门上到时候了的那一位：进场那份先理好（几条内理过的不重理），时机到了直接叩、不用等几十秒
-        if (cfg.auto.knock && !pendingKnock(store, chatKey) && !waitingKnock(store, records, chatKey)) {
+        if (cfg.auto.knock && !pendingKnock(store, chatKey)) {
             const c = knockCandidate(store, records, chatKey, { prepare: true });
             const last = store.currentMessages(chatKey).filter(m => !m.hidden).at(-1);
             let prep = null; try { prep = JSON.parse(store.getMeta(`knock_prep:${chatKey}`) ?? 'null'); } catch {}
-            if (c?.who && last && !(prep && prep.who === c.who && prep.mode === c.mode && last.pos - prep.pos < 6)) {
+            const held = c?.way !== '消息' && (waitingKnock(store, records, chatKey) || typeof ringingKnock === 'function' && ringingKnock(store, records, chatKey));
+            if (held || c && typeof ringable === 'function' && ringable(c)) { /* 电话先响铃，不预生成进场简报（T273） */ } else if (c?.who && last && !(prep && prep.who === c.who && prep.mode === c.mode && last.pos - prep.pos < 6)) {
                 store.setMeta(`knock_prep:${chatKey}`, JSON.stringify({ who: c.who, mode: c.mode, pos: last.pos }));
                 arrive({ chatKey, who: c.who, avatar: c.avatar, prepare: true, mode: c.mode, way: c.way, knock: true, handoff: c.handoff ?? null }).catch(() => {});
             }
@@ -2466,6 +2471,8 @@ async function autoRunNow({ chatKey, cfg }) {
         return { ok: false, review: '叩门核对未完成，待复核' };
     }
 }
+// 后台要打来的电话先响铃（T273），旁白递过的也一样；只有玩家打字要求的联系直接打过来
+const ringable = c => c.way === '电话' && !c.playerRequest && c.source?.type !== 'named';
 // 扩展问"谁接"：排好的队；没人该说、时机到了就叩门（候着的一条先理进场那份，扩展叫他写）；候着的那一个；谁走了（记去向，扩展关区间、静音）
 // peek：只看开没开、谁候着、谁刚作废（扩展打开窗口、每条之后先问一下），不排队、不叩门、不记谁走了
 async function autoTurn({ chatKey, present = [], recentUser = '', peek = false }) {
@@ -2474,7 +2481,7 @@ async function autoTurn({ chatKey, present = [], recentUser = '', peek = false }
     if (!cfg.auto?.enabled) return {...off,left:takePendingLeft(store,chatKey),turnEnabled:false,buttons:cfg.auto?.buttons!==false};
     // remote：此刻远程（发消息、打电话）的人，和正以消息、电话进场还没写区间的人（pending，ASK-004 握手）——扩展给他们写出来的每一条打上谁看得见的记号（同屋人看不见）
     const remoteNow = () => { try { return boardFor(store, records, chatKey, { present, timeline: timelineFor(store, records, chatKey, store.currentMessages(chatKey)) }).people.filter(p => p.status === 'remote' || p.pending?.kind === 'enter' && p.pending.way).map(p => ({ who: p.name, avatar: p.avatar ?? null, way: p.way ?? p.pending?.way ?? '消息' })); } catch { return []; } };
-    const tail = () => ({ enabled: true, turnEnabled:cfg.auto.turn!==false, buttons:cfg.auto.buttons!==false, waiting: waitingKnock(store, records, chatKey), lapsed: recentLapsed(store, chatKey), remote: remoteNow() });
+    const tail = () => ({ ringing: cfg.auto.knock === false || typeof ringingKnock !== 'function' ? null : ringingKnock(store, records, chatKey), enabled: true, turnEnabled:cfg.auto.turn!==false, buttons:cfg.auto.buttons!==false, waiting: waitingKnock(store, records, chatKey), lapsed: recentLapsed(store, chatKey), remote: remoteNow() });
     if (peek) return { ...off, ...tail(), left:takePendingLeft(store,chatKey) };
     const source=sourceVersion(store,chatKey);
     const current = () => sourceVersion(store, chatKey) === source;
@@ -2517,10 +2524,17 @@ async function autoTurn({ chatKey, present = [], recentUser = '', peek = false }
         return { found, left, t: turnFor(store, records, chatKey, { present, recentUser, config: cfg }) };
     });
     let knock = pendingKnock(store, chatKey);
+    let ring = typeof ringingKnock === 'function' ? ringingKnock(store, records, chatKey) : null;
     // 叩门的时机（空当：承接的一句、刚换时段、旁白刚写完、身边没人）到了就先叩，屋里的人"顺着接一手"那类弱由头让位；玩家点了名的那一句照样先答
     if (!knock && !t.queue.some(q => q.role === '答')) {
         const k = measure('turn.queue', () => knockNow(store, records, chatKey, { present, config: cfg, pausedAvatar: t.pausedAvatar }));
-        if (k.ok) {
+        if (ring && !(k.ok && k.way === '消息')) { /* 响铃中只放消息进来（LX04） */ }
+        else if (k.ok && typeof ringable === 'function' && ringable(k)) {
+            // 响铃这一轮在场的人照常接话
+            ringKnock(store, chatKey, k);
+            ring = ringingKnock(store, records, chatKey);
+            log(`auto ${chatKey}: ${k.who} 打来电话，响铃`);
+        } else if (k.ok) {
             t.queue = [];
             knock = measure('turn.queue', () => beginKnock(store, chatKey, { ...k, needsBrief: true }));
             log(`auto ${chatKey}: ${k.who} 该来了（${k.way}，${k.label}）`);
@@ -2554,7 +2568,7 @@ async function autoTurn({ chatKey, present = [], recentUser = '', peek = false }
     if(sourceVersion(store,chatKey)!==source)return {queue:[],complete:false,knock:null,left,why:'来源已改变，停下重新核对',...tail()};
     const first = t.queue.find(q => q.avatar);
     if (first && recentUser) try { prefetchFor(store, records, { assembler, keyMaker }, { chatKey, recentUser, present, only: [first.avatar] }); } catch {}
-    const out = measure('turn.queue', () => ({ queue: t.queue.map(q=>executionFor(store,chatKey,q)), complete:t.complete, why: t.why, ...(t.pendingContact ? { pendingContact: t.pendingContact } : {}), knock: knock ? executionFor(store,chatKey,{ who: knock.who, avatar: knock.avatar, way: knock.way, at: knock.at, fp: knock.fp, label: knock.label ?? '', ...(knock.handoff ? { handoff: knock.handoff } : {}) },'knock') : null, left, ...tail() }));
+    const out = measure('turn.queue', () => ({ queue: t.queue.map(q=>executionFor(store,chatKey,q)), complete:t.complete, why: t.why, ...(t.pendingContact ? { pendingContact: t.pendingContact } : {}), knock: knock ? executionFor(store,chatKey,{ who: knock.who, avatar: knock.avatar, way: knock.way, at: knock.at, fp: knock.fp, label: knock.label ?? '', ...(knock.handoff ? { handoff: knock.handoff } : {}), ...(knock.answered ? { answered: true } : {}) },'knock') : null, left, ...tail() }));
     log(`turn ${chatKey}: [${out.queue.map(q => `${q.who}·${q.role}${q.back ? '·叫回来' : ''}`).join(' ')}]${out.knock ? ` 叩门 ${out.knock.who}（${out.knock.way}）` : ''}${out.waiting ? ` 候着 ${out.waiting.who}` : ''}${out.lapsed.length ? ` 作废 ${out.lapsed.map(l => l.who).join(' ')}` : ''}${found.length ? ` 新判定走了 ${found.map(l => l.who).join(' ')}` : ''}${!out.queue.length ? ` — ${out.why}` : ''}`);
     return out;
 }
@@ -2610,6 +2624,15 @@ function autoPredict({ chatKey, present = [], recentUser = '' }) {
     return out;
 }
 async function autoAnswer({ chatKey, who, avatar = null, answer }) {
+    if (answer === '接' && ringingKnock(store, records, chatKey)?.avatar === avatar) {
+        const k = takeRing(store, records, chatKey, { avatar });
+        let got = null;
+        try { got = await arrive({ chatKey, who: k.who, avatar: k.avatar, mode: k.mode, way: k.way, anchor: { at: k.at, fp: k.fp }, knock: true, handoff: k.handoff ?? null }); }
+        catch (error) { log(`ring ${chatKey}: ${k.who} 接听准备失败 ${error.message}`); }
+        if (!got?.ok) { dropPendingKnock(store, chatKey, k); return { ok: false, why: `${k.who}的电话没接通，这次来电已经撤掉。` }; }
+        confirmKnockBrief(store, chatKey, k);
+        return { ok: true, knock: executionFor(store, chatKey, { who: k.who, avatar: k.avatar, way: k.way, at: k.at, fp: k.fp, answered: true, label: k.label ?? '', ...(k.handoff ? { handoff: k.handoff } : {}) }, 'knock') };
+    }
     const r = answerKnock(store, chatKey, { who, avatar, answer });
     if (r.ok) await autoRun({ chatKey });
     return r;

@@ -7,12 +7,11 @@
 // 删消息就等于没发生过：开始等的那一刻、每回结算都挂在那时玩家最近说的那条上（场记章程第二节第 10 条：挂在模型那条上，
 // 玩家一重生成指纹就变了，这一回丢了、下次折又算一回），那条删了就不算（删回去重新算）。
 // 只在他真不在场时算：从等的那条起他自己进了场（打来电话、人到了，landing.enteredSince），这一回等就结束了。题材无关。
-import { partsBetween } from './arrival.mjs';
+import { partsBetween, waitedEnough, WAIT_MSGS, MAX_TRIES } from '../extension/sync.mjs';
 import { PARTS } from './timeline.mjs';
 import { sameText, sameSource } from '../extension/source-valid.mjs';
 
-export const WAIT_MSGS = 12;
-export const MAX_TRIES = 3;
+export { WAIT_MSGS, MAX_TRIES };
 const ATTEMPT = new Set(['pocket', 'contact']);   // 门上那一项是他主动来找的：他牵头的口袋、结算写的要联系
 
 const alive = (messages, at) => !!at && sameText(messages[at.pos]?.fp, at.fp);
@@ -42,8 +41,8 @@ export function stepWaits({ prev = {}, door = [], messages = [], rowAt = () => (
         const since = alive(messages, w?.since) && !entered(item.who, w.since.pos, item) ? w.since : start;
         const tries = (w?.tries ?? []).filter(t => alive(messages, t) && t.pos >= since.pos);
         const from = tries.at(-1) ?? since;
-        const waited = last.pos - from.pos >= WAIT_MSGS || partsBetween(rowAt(from.pos), rowAt(last.pos), parts) >= 1;
-        if (waited && tries.length < MAX_TRIES) {
+        const waited = waitedEnough(from.pos, last.pos, partsBetween(rowAt(from.pos), rowAt(last.pos), parts));
+        if (waited && tries.length < (item.maxTries ?? MAX_TRIES)) {
             const at = mark(messages, since.pos);
             // 玩家那条上已经算过这一回（模型那条重生成了、或者后面只多了模型的话）：不再算
             if (!tries.some(t => sameSource(t, at))) {
@@ -65,6 +64,8 @@ export function dropTry(waits, who, at) {
 
 // 给结算的那一句：他怎么找的、找的什么事（门上那一项的原话），等了多久
 export function unansweredLine(d, { userName = '玩家', span = '' } = {}) {
+    // T273：玩家点了「未接通」的那一通——是玩家打给他、他没接到；他回找就是打回去
+    if (d.item?.dialed) return { text: `${userName}打电话找过${d.who}，${d.who}没接到，不知道来意`, elapsed: span || '有一阵了', n: d.n, how: '打来电话' };
     const how = d.item?.label === '来电' || /电话|来电|呼叫/.test(d.item?.reason ?? '') ? '打来电话' : d.item?.label === '上门' ? '找上门' : '发来消息';
     return { text: `${d.who}${how}找过${userName}，${userName}一直没接：${String(d.item?.reason || d.item?.label || '').slice(0, 160)}`, elapsed: span || '有一阵了', n: d.n, how };
 }

@@ -2,14 +2,14 @@
 // 调用方的 present 只供诊断，不能改变事实；住处与时间沿用现有读口。
 import { createHash } from 'node:crypto';
 import { confirmedContacts } from './contact-verdict.mjs';
-import { validAwayPlan, awayStage, isRemote, metInPerson } from './arrival.mjs';
+import { validAwayPlan, awayStage, isRemote, metInPerson, arrivalStands } from './arrival.mjs';
 import { narrationOf, dateOf, calendarOf, weatherOn, PARTS } from './timeline.mjs';
 import { lifeSheet } from './life.mjs';
 import { awayPlansOf } from './opening.mjs';
 import { arrivalState } from './landing.mjs';
 import { foldState } from './state.mjs';
 import { sameIdentity, resolveIdentity } from './cast.mjs';
-import { activeRoster, boardRemoteWay, isCard } from '../extension/sync.mjs';
+import { activeRoster, boardRemoteWay, markCovers, isCard } from '../extension/sync.mjs';
 import { presenceAt } from '../extension/presence.mjs';
 import { sourceIn, messageIn, sameText, sameSource } from '../extension/source-valid.mjs';
 import { knockState } from './knock.mjs';
@@ -95,9 +95,11 @@ export function boardAt(input = {}) {
     // T150b：确认楼及以后只认 anchors（前端送来的新区间）；进场/自动进离场/arrived/rp_board 标记这几份，楼号在确认楼及以后的一律不看。没有确认楼时下面几个过滤都是原样。
     const confirmFloor = input.confirmFloor == null ? null : number(input.confirmFloor);
     const beforeFloor = at => confirmFloor == null || !(number(at) >= confirmFloor);
-    const marks = (input.marks ?? []).map((mark, index) => {
+    // choices：连确认楼及以后的也在——只用来答「在场的人怎样参与」（T272）；marks 照旧只到确认楼前
+    const choices = (input.marks ?? []).map((mark, index) => {
         try { const value = typeof mark === 'string' ? JSON.parse(mark) : mark; return value && typeof value === 'object' ? { ...value, pos: number(value.pos) ?? index } : null; } catch { return null; }
-    }).filter(mark => mark && mark.pos <= pos && !messages.find(m => m.pos === mark.pos)?.hidden && beforeFloor(mark.pos));
+    }).filter(mark => mark && mark.pos <= pos && !messages.find(m => m.pos === mark.pos)?.hidden);
+    const marks = choices.filter(mark => beforeFloor(mark.pos));
     const latestPlaceMark = marks.filter(mark => typeof mark.place === 'string' && mark.place.trim())
         .sort((a, b) => a.pos - b.pos).at(-1) ?? null;
     const timeline = input.timeline ?? {};
@@ -185,7 +187,7 @@ export function boardAt(input = {}) {
     };
     const liveSegment = (segment, person) => {
         if (!segment) return null;
-        if (confirmFloor != null && number(segment.from) >= confirmFloor) return segment;   // 确认楼起的新区间：不再拿旧进场记录核
+        if (segment.dialed || segment.answered || confirmFloor != null && number(segment.from) >= confirmFloor) return segment;   // 按钮拨出的、玩家点“接”或正文里接起的、确认楼起的新区间：不再拿进场记录核
         const mine = entries.filter(e => matches(e, person));
         const atStart = mine.filter(e => Number(e.at) === segment.from);
         if (!atStart.length || atStart.some(standing)) return segment;
@@ -246,9 +248,16 @@ export function boardAt(input = {}) {
                 .find(e => e && Number(e.at) >= segment.from && Number(e.at) <= pos + 1 && isRemote(e.how) && liveEntry(e));
             const opener = !segment.way ? remoteIn : null;
             const from = opener ? Math.max(segment.from, Number(opener.at)) : segment.from;
-            // 面板在这一段里标过「在场／远程」：那是对「怎么在」的纠正（前端 boardDecision 同样把远程标记读成这一段的方式）
-            const markedWay = personMark && personMark.pos >= segment.from && ['在场', '远程'].includes(markedStatus) ? markedStatus : null;
-            const remote = markedWay === '在场' ? null : (markedWay && boardRemoteWay(marked))
+            // 本段里玩家最近一次手动标「在场／远程」：那是对「怎么在」的纠正，优先于进场记录和正文（markCovers，和远程名单同一处）
+            const chosen = choices.findLast(mark => markValue(mark) != null);
+            const value = chosen && markValue(chosen), status0 = typeof value === 'object' ? value?.status : value;
+            // 场面表只跨启用新记法那一楼把区间分开的地方往回认；别处首尾相接的两段是离场后紧接着又进场，算新的一段
+            const markedWay = ['在场', '远程'].includes(status0) && markCovers(chosen, status0, here, at => at === confirmFloor - 1 ? ask(at).segment : null,
+                (after, upto) => allEntries.some(e => matches(e, person) && Number(e.at) > after && Number(e.at) <= upto && arrivalStands(e, messages, allEntries, input.anchors, read, null))) ? status0 : null;
+            // 这一段里他后来本人又当面进过场：这次来访记下的是当面（同远程名单的 faced）
+            const faced = !markedWay && allEntries.some(e => matches(e, person) && Number(e.at) > segment.from && Number(e.at) <= pos && !isRemote(e.how)
+                && arrivalStands(e, messages, allEntries, input.anchors, read, confirmFloor));
+            const remote = markedWay === '在场' || faced ? null : (markedWay && boardRemoteWay(value))
                 || (['电话', '消息', '远程'].includes(segment.way) ? (segment.way === '电话' ? '电话' : '消息') : opener ? wayOf(opener) : markedWay ? '消息' : null);
             const met = remote && !markedWay && metInPerson(messages.filter(m => (m.pos ?? 0) >= from), { who: person.name, userName: [...messages].reverse().find(m => m.is_user)?.name ?? null,
                 since: from, others: roster.map(p => p.name), notes: (input.stateNotes ?? []).filter(n => messages.some(m => m.pos === n.pos)) });

@@ -9,15 +9,16 @@ import { cutByPresence, storyTimeAt, windowAnchors, registerBoardOverlay, regist
 import { importLegacyPresence } from './presence-import.mjs';
 import { confirmedSync, presentAvatars, historyAnchors as pickHistoryAnchors, writeManual, verifyManual, muteAlignment, groupMuteAlignment, confirmedFloor, confirmFloorCheck, previewRows, confirmPanelModel, confirmLineHtml, writeConfirm, captureConfirm, verifyConfirm, revertConfirm } from './presence-confirm.mjs';
 import { captureSegmentOpen, dropEnterEvent, manualLeaveCardMatches, segmentOpenArrivalFailure, segmentOpenFailure, writeEnterEvent, writeLeaveEvent, writePreparationOpen, writeSegmentOpen, writeVerdictLeave } from './presence-write.mjs';
-import { frozenBoardAvatars, readBoardMarks, boardDecision, boardOverlayInput, boardRecordMatches, boardRemoteWay, sequenceRevision } from './sync.mjs';
+import { frozenBoardAvatars, readBoardMarks, boardDecision, boardOverlayInput, boardRecordMatches, boardRemoteWay, choiceHere, sequenceRevision } from './sync.mjs';
 import { failureView, setStage, stageHtml, cardChoiceHtml, choiceMessageBody } from './lifecycle.mjs';
-import { captureRequestChoiceReply, requestChoiceRowMatches } from './sync.mjs';
+import { captureRequestChoiceReply, requestChoiceRowMatches, callNotice, callsOn, dmNoteText, dmNotice, showNotice, dmPeerOf, quietLine, setSeen, giveShare, markSeen, keepSeen, liveShare, captureProxy, waitingReplies, dueReplies, rollReply, PROXY_PROMPT, followThreads, followNext, followStop, followSpan, followPrompt, partsBetween, draftRequest, cleanDraft, presetText } from './sync.mjs';
+import { createContactPanel } from './contact-panel.mjs';
 import { createRequestChoicePanel, mountRequestChoicePanel } from './request-choice-panel.mjs';
 import { mountEventCorrections } from './event-corrections.mjs';
 import { fillIds, needsIds, uniqueIds, sameText, sourceIn } from './source-valid.mjs';
 
 const MODULE = 'rp_emergence';
-const KEYS = { rule: 'rp_emergence_rule', slot: 'rp_emergence_slot', mid: 'rp_emergence_mid', recall: 'rp_emergence_recall', world: 'rp_emergence_world', status: 'rp_emergence_status' };
+const KEYS = { rule: 'rp_emergence_rule', slot: 'rp_emergence_slot', mid: 'rp_emergence_mid', recall: 'rp_emergence_recall', world: 'rp_emergence_world', status: 'rp_emergence_status', call: 'rp_emergence_call' };
 const INJECT_TYPES = new Set(['normal', 'swipe', 'regenerate', 'continue']);
 const hostWrites = new Set(['saveChat', 'saveMetadata', 'saveChatConditional', 'saveChatDebounced', 'saveMetadataDebounced', 'saveGroupChat']);
 function writeST(apply, group) {
@@ -97,6 +98,7 @@ function settings() {
     all[MODULE].digestOld ??= true;    // 发给前台时，较早的角色回复换成大意（N-231，治照抄上文）
     all[MODULE].digestKeep ??= 8;      // 最近这么多条角色回复照原文
     all[MODULE].loreFilter ??= true;   // ST 的世界书按开口的人筛（他不该知道的条目拿掉，N-252）
+    all[MODULE].dmReplyOdds ??= 50;    // 混写私信时对方这一回就回的概率（%）；100＝每次都回
     return all[MODULE];
 }
 
@@ -325,7 +327,7 @@ async function refreshDoor(valid) {
     const solo = !currentGroup(ctx());
     if (!state.chatKey || !settings().enabled || (!solo && auto.on !== false)) { state.door = { items: [], lit: null }; render(); return; }
     const c = ctx(), present = presentNames(c).filter(n => n !== c.name1);
-    const recentUser = [...(c.chat ?? [])].reverse().find(m => m.is_user)?.mes ?? '';
+    const recentUser = [...(c.chat ?? [])].reverse().find(m => m.is_user && !(m.is_system || m.extra?.rp_dm || m.extra?.rp_dm_unseen))?.mes ?? '';
     const chatKey = state.chatKey;
     try {
         const r = await api('door', { chatKey: state.chatKey, present, recentUser });
@@ -2909,6 +2911,7 @@ async function syncOnce(force = false, light = false) {
             if (intent && state.cameraIntent === intent && flight.confirmation?.handoff !== intent) state.cameraIntent = null;
             if (state.pendingSyncEpoch === epoch) state.pendingSyncEpoch = null;
             // 记下后台这次认得的序列：生成前用它判断锚点那条是不是已经同步过（anchorCovered）
+            state.coreDown = false;
             state.synced = { chatKey, epoch, seq, hasAnchorProjection: result.hasAnchorProjection };
             state.syncedTail = { seq, row: seq.length === candidate.rows.length ? candidate.rows.at(-1) : null };
             if (!slotOnly) {
@@ -2920,6 +2923,7 @@ async function syncOnce(force = false, light = false) {
             if (claimed) { force = false; continue; }
             if (typeof alignGroupMutes === 'function' && (state.groupAlignEpoch !== epoch || settle)) {
                 state.groupAlignEpoch = epoch;
+                if (typeof applyStepOut === 'function') await applyStepOut(c);
                 await alignGroupMutes(c, { epoch, chatKey, firstSync: result.firstSync === true }).catch(error => console.warn('[RP：幕后] 群静音对齐没做完', error?.message));
                 if (!here()) return false;
             }
@@ -3032,8 +3036,10 @@ async function syncOnce(force = false, light = false) {
         if (active()) {
             if (typeof refreshContent === 'function') void refreshContent().catch(() => {});
             const failure = failureView(error, '消息同步 / 对账');
+            state.coreDown = typeof coreDown === 'function' && coreDown(error);
             state.note = error.code === 'LEAVE_APPLY_FAILED' ? `离场撤销尚未落实：${String(error.message).slice(0, 100)}` : failure.text;
             setStage(state, 'sync', '失败', state.note);
+            if (typeof autoSyncFailed === 'function') autoSyncFailed(error);
             if (failure.kind === 'unknown') { state.opened = false; state.openUnknown = true; }
             else scheduleSync(30000);
         }
@@ -3142,7 +3148,7 @@ async function onChatChanged() {
     state.relationsDraft = null;
     clearPrompts();
     Object.assign(state, { chatKey: null, storyId: null, sysMuteTrack: false, status: null, plan: null, collapsed: null, note: '', door: { items: [], lit: null }, remote: null, callAudience: null });
-    Object.assign(auto, { blocked:null,executionStatus:null,hideSavedStatus:false,on: null, unavailable: false, turnEnabled: null, buttons: true, jobs: new Map(), driving: new Set(), waiting: null, lastTurn: null, noRepeat: null, pending: new Map(), closed: new Set(), remote: new Map(), automodeTold: null });
+    Object.assign(auto, { blocked:null,executionStatus:null,hideSavedStatus:false,on: null, unavailable: false, turnEnabled: null, buttons: true, jobs: new Map(), driving: new Set(), waiting: null, lastTurn: null, noRepeat: null, pending: new Map(), closed: new Set(), remote: new Map(), handed: false, stRound: false, sent: null, automodeTold: null });
     state.memberBase = memberSnapshot();
     watchMembers(undefined, true);   // 群名单沿用上一个窗；本窗有归属的手动静音在同步时恢复
     state.firstMemberSnapshot = state.memberBase && !(ctx().chat??[]).some(m=>m.is_user) ? {...state.memberBase,at:0} : null;   // 开局第一次群快照
@@ -3307,6 +3313,8 @@ async function openCurrent(c, epoch, mark, manual) {
 
 function changeChat() {
     state.leaveWindow = null;
+    // T273：换窗口时电话按钮的状态和来电提示不带过去
+    state.holdTurn = false; state.contactBusy = false; if (typeof auto === 'object') auto.ringing = null;
     return onChatChanged();
 }
 
@@ -3453,8 +3461,9 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
         const saved = state.callAudience;
         const exact = saved?.chat === chat && saved.current(now);
         // 尚未收到本轮的投影时，旧外放不继续授权。未核实的私密标记先遮住之后的玩家正文。
-        const privateAt = exact ? -1 : chat.findIndex(m => {
+        const privateAt = exact ? -1 : chat.findIndex((m, i) => {
             const marks = m.extra?.rp_call_audience;
+            if (chat[i - 1]?.extra?.rpePresenceOpen?.some(e => e?.opKey?.startsWith('dial:private:'))) return true;
             return Array.isArray(marks) && marks.some(a => a?.mode === '私密');
         });
         if ((!exact || !saved.rows.size) && privateAt < 0) return () => undefined;
@@ -3471,6 +3480,12 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     const reader = () => ctx().characters?.[ctx().characterId];
     const readAnchors = () => { const h = typeof historyAnchors === 'function' ? historyAnchors(ctx()) : { anchors: ctx().chatMetadata?.contextIsolation?.anchors, floor: null }; return JSON.stringify(h.floor == null ? ctx().chatMetadata?.contextIsolation : [ctx().chatMetadata?.contextIsolation, h.anchors]); };
     let anchors = readAnchors();
+    // 发给他的私信、给他看过的楼（T275、T276）：不管他当时在不在场，按在场、按轮数裁历史时都留着
+    // 读者的给看记号只认发起楼还在的（liveShares）
+    const shares = row => typeof liveShare === 'function' && row.extra?.rp_vis?.seen ? liveShare(row, new Set(chat.map(m => m.extra?.rpeSourceId))) : row;
+    const seenOn = (row, viewer) => !!shares(row).extra?.rp_vis?.seen?.[viewer?.avatar]?.on;
+    const granted = viewer => row => !row.is_system && !row.extra?.rp_dm_unseen
+        && (seenOn(row, viewer) || !!(row.is_user && row.extra?.rp_dm) && visibleTo(row, viewer, ctx().name1, ctx().characters));
     const visibleNow = () => {
         const now = ctx(), who = reader(), viewer = isCamera(who ?? {}) ? '旁白' : who ?? {};
         const restrict = now.groupId && who && viewer === who && type !== 'quiet' && type !== 'impersonate';
@@ -3478,9 +3493,9 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
         const current = chat.filter(m => !m.is_system);
         if (restrict && (who.avatar !== avatar || anchors !== readAnchors()))
             cutByPresence(current, (typeof historyAnchors === 'function' ? historyAnchors(now).anchors : now.chatMetadata?.contextIsolation?.anchors)?.[who?.avatar], { full: chat,
-                avatar: who?.avatar, presence: presenceOptions(now) });
+                avatar: who?.avatar, presence: presenceOptions(now), granted: granted(who) });
         const contextOf = callReader(now);
-        return new Set(current.filter(m => !m.hidden && visibleTo(m, viewer, now.name1, now.characters, contextOf(m))));
+        return new Set(current.filter(m => !m.hidden && visibleTo(shares(m), viewer, now.name1, now.characters, contextOf(m))));
     };
     const lost = ({ sources, key }, visible) => sources?.some(m => !visible.has(m) || rowKey(m) !== key);
     const recut = () => {
@@ -3514,14 +3529,15 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     if (characterHistory && !other) {
         const rec = (typeof historyAnchors === 'function' ? historyAnchors(c).anchors : c.chatMetadata?.contextIsolation?.anchors)?.[character.avatar];
         cutByPresence(ceiling, rec, { full: c.chat, storyTimeAt: (index, back) => storyTimeAt(c.chat ?? [], index, back),
-            avatar: character.avatar, presence: presenceOptions(c) });
+            avatar: character.avatar, presence: presenceOptions(c), granted: granted(character) });
     }
     if (decision) {
         const protectedCut = (rows, ceiling) => {
             const contextOf = callReader(ctx());
             return cutByPresence(rows, decision, { full: c.chat, protectedView: {
                 ceiling, through: through(), origins, thirdParty: !!other,
-                visible: row => visibleTo(row, character, c.name1, c.characters, contextOf(row)),
+                visible: row => visibleTo(shares(row), character, c.name1, c.characters, contextOf(row)),
+                granted: granted(character),
                 privateTo: row => !visibleTo(row, {}, c.name1, c.characters, contextOf(row)),
             } });
         };
@@ -3542,7 +3558,7 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
                 recut();
             });
         }
-        if (!other && state.chatKey && INJECT_TYPES.has(type ?? 'normal')) keepRecentRounds(ceiling, Number(settings().historyRounds) || 0);
+        if (!other && state.chatKey && INJECT_TYPES.has(type ?? 'normal')) keepRecentRounds(ceiling, Number(settings().historyRounds) || 0, character && granted(character));
         protectedCut(_chat, ceiling);
         const conflict = decision.ownFragments.find(p => !c.chat[p.at]?.extra?.rp_vis && decision.ranges.some(r => r.channel && r.from <= p.at && p.at < r.to));
         if (conflict) globalThis.toastr?.warning(character.name + '（' + character.avatar + '）第 ' + conflict.at + ' 楼：本人当面原句与远程标记冲突，保留已核原句。');
@@ -3553,10 +3569,20 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
             state.restoreHistoryMemory = () => { if (memory.filter === hide) memory.filter = filter; };
         }
     }
+    // T273：挂断、未接通给在场角色的一句；后台断联时给接电话的人一句（正常时场记里有，不重复）
+    if (settings().enabled && c.groupId && character && !camera && INJECT_TYPES.has(type ?? 'normal') && typeof callNotice === 'function') {
+        const notice = [state.dialNotice?.avatar === character.avatar ? state.dialNotice.text : '', callNotice(c.chat, through(), character.avatar, c.name1, typeof inRoom === 'function' ? inRoom(c) : undefined),
+        typeof dmNotice === 'function' && typeof inRoom === 'function' ? dmNotice(c.chat, through(), character.avatar, c.name1, inRoom(c)) : '',
+        typeof dmProxyAsk === 'function' ? dmProxyAsk(c, character) : '',
+        typeof showHint === 'function' && typeof inRoom === 'function' ? showHint(c, character, through()) : '',
+        ...[(typeof coveredDue !== 'function' || coveredDue(c, character)) && c.chat.filter(m => m.extra?.rp_vis?.seen?.[character.avatar]?.on === false && !visibleTo(m, character, c.name1, c.characters)).length].filter(Boolean).map(n => `（给你看的消息里有${n > 1 ? ` ${n} ` : '一'}条被挡住了，你没看见。）`),
+        state.followNotice?.avatar === character.avatar ? state.followNotice.text : ''].filter(Boolean).join('\n');
+        if (notice) c.setExtensionPrompt?.(KEYS.call, notice, 1, 0, false, 0, () => !windowChanged());
+    }
     if (!settings().enabled || !state.chatKey || decision && state.opened === false || !INJECT_TYPES.has(type ?? 'normal')) {
         recut(); if (wantsSlot) skipSlot('未确认'); return;
     }
-    keepRecentRounds(_chat, Number(settings().historyRounds) || 0);
+    keepRecentRounds(_chat, Number(settings().historyRounds) || 0, character && !camera && granted(character));
     const speaker = camera ? 'narrator' : character?.avatar;
     const replacesTail = ['swipe', 'continue'].includes(type) && !floor.is_user && speakerOf(floor, fallbackAvatar(c)) === speaker;
     const prepared = replacesTail && generation?.type === type ? generation.permission : undefined;
@@ -3569,7 +3595,7 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     if (!character) return skipSlot('没有开口人');
     cameraOf(c);
     filterVisible(_chat, viewer, c.name1, c.characters,
-        () => globalThis.toastr?.warning('有旧私信的身份未能唯一确认，已暂时隔离。请按卡文件核对发送者或收件人。'), callReader(c));
+        () => globalThis.toastr?.warning('有旧私信的身份未能唯一确认，已暂时隔离。请按卡文件核对发送者或收件人。'), callReader(c), c.chat);
     if (camera) {
         setCamera(character.avatar);
         isolateCameraPrompts(character);
@@ -3622,8 +3648,8 @@ globalThis.rpEmergenceIntercept = async (_chat, _contextSize, _abort, type) => {
     if (stop()) { recut(); return skipSlot('场面已变'); }
     if (!stillHere()) { recut(); return skipPermission(); }
     // 最近几句正文（后台拿来找相关的旧事；你刚发的那句可能还没同步过去）和此刻在场的人。
-    const recentBase = rows.slice(-3), user = rows.slice(-6).findLast(m => m.is_user), eligible = other ? [] : _chat;
-    const recent = (decision ? eligible.filter(m => recentBase.includes(source(m))) : recentBase).map(m => String(m.mes ?? ''));
+    const recentBase = rows.slice(-3), user = rows.slice(-6).findLast(m => m.is_user && !(m.is_system || m.extra?.rp_dm || m.extra?.rp_dm_unseen)), eligible = other ? [] : _chat;
+    const recent = (decision ? eligible.filter(m => recentBase.includes(source(m))) : recentBase.filter(m => !(m.is_system || m.extra?.rp_dm || m.extra?.rp_dm_unseen))).map(m => String(m.mes ?? ''));
     const recentUser = String((decision ? eligible.find(m => user && source(m) === user) : user)?.mes ?? '');
     const present = presentNames(c);
     // 保护裁剪已经核过整楼原文；节选和待第三方裁剪的历史照裁剪结果发送。
@@ -3714,7 +3740,7 @@ async function previewMaterial(c, window, who, userLimit = c.chat.length) {
     if (!member || !p || p.window !== window) return;
     const reader = () => ctx().characters?.[ctx().characterId]?.avatar, avatar = reader(), selection = state.previewSelection;
     const r = await api('slot-preview', { chatKey: p.chatKey, speaker: member.avatar, speakerName: member.name, recent: c.chat.slice(-3).map(m => m.mes),
-        recentUser: String(c.chat.slice(-userLimit).findLast(m => m.is_user)?.mes ?? ''), present: presentNames(c), soft: softFlag() });
+        recentUser: String(c.chat.slice(-userLimit).findLast(m => m.is_user && !(m.is_system || m.extra?.rp_dm || m.extra?.rp_dm_unseen))?.mes ?? ''), present: presentNames(c), soft: softFlag() });
     return () => {
         if (who?.value !== selected || reader() !== avatar || selection !== state.previewSelection || !canAdopt(p)) return (who = null);
         return r.text || '（空：没有他知道的、和眼下有关的事）';
@@ -3917,6 +3943,7 @@ async function chooseCallAudience(avatar, mode) {
     catch (error) { if (m.extra === extra) m.extra = previous; throw error; }
     if (!localEdit(origin)) return;
     await syncNow(false, false);
+    if (typeof applyStepOut === 'function') await applyStepOut(c);
 }
 export function boardLabelText(board, marked = false) {
     const present = (board.people ?? []).filter(p => p.status === 'present').map(p => p.name);
@@ -3952,7 +3979,7 @@ export function panelHelp(key) {
         'call-audience-current-私密': '当前就是私密',
     };
     if (Object.hasOwn(callHelp, key)) return callHelp[key];
-    return ({playMode:'选择全局默认玩法，每局可以单独改。',"fresh-settings":"分两档去重复，建议先用免费第一档。","drift-clear":"清除变化预览，建议核对后再用。","extract-retry":"重试失败总结，建议先检查错误。","extract-retry-skipped":"补回跳过消息，建议核对后用。","handoff-cancel":"收起未交回答，建议暂不交时用。","handoff-copy":"复制完整题目，建议交给其他AI。","handoff-paste":"粘贴AI回答，建议核对后交回。","handoff-retry":"重调原模型，建议先检查连接。","handoff-submit":"提交并核对回答，建议保留完整内容。","pending-tab":"打开待办详情，建议按需查看。",'board-edit':'改正谁在哪，识别有误时用。','camera-now':'让旁白接一段，建议需要时用。','plan-reroll':'重排未用候选，建议失败或跑偏时用。','plan-reveal':'查看已排事件，介意剧透别打开。',setup:'填写本局设定，建议开局先核对。',cast:'管理本局人物，建议开局核对。',relations:'管理初始关系，建议开局核对。',presets:'保存或套用局设定，建议新局用。','opening-pack':'整套导入并建新群，建议先预览。',lore:'修改世界书知情，建议判错时用。',records:'看每条总结的来源，建议疑错时查。','event-corrections':'按委托看原引、核对并纠正记录。',ledger:'查看钱与家当，建议涉及交易时查。',pending:'查看约定的进展，建议按需查。',episodes:'按场回看经过，建议回顾时用。',talk:'问事或提改动，点记才写入。',stages:'选择钥匙和型号，建议先配好。',advanced:'打开更多选项，建议需要时再改。','advanced-back':'回到常用设置，建议平时用。','prompt-pack':'调整口味文字，建议先导出备份。','prompt-preview':'查看规划题目，建议先核对。',camera:'配置旁白载体，建议群聊需要时用。','plan-request':'请求下一份规划，建议确有需要再用。',places:'调整场记位置，建议先用默认。',tuning:'调整开关和参数，建议先用默认。',extract:'控制每条总结，建议保持开启。',backfill:'补总结接入前消息，建议先看估算。',sync:'同步当前采用稿，建议状态落后时用。',update:'检查代码版本，建议提示更新时用。',preview:'查看角色拿到的场记，建议排错时用。',timings:'查看本轮耗时，建议卡顿时用。','plan-attempts':'查看规划尝试，建议失败时查。',rejected:'查看被拦的内容，建议排错时查。',confirm:'确认大量删稿，建议核对后再点。',absencePaused:'暂停离开计时，建议离线不推进时开。',windowConnected:'让本窗口使用系统，建议按局开。',dailyBudget:'设置后台预算，建议先设上限。',pack:'选择本局素材，建议没有就留空。',awayMode:'选择离开怎么算，建议按玩法选。',speakFirst:'回来让角色先说，建议按需开。',cameraJoin:'让旁白接没卡人物，建议群聊开。',historyRounds:'限制送出的历史，建议先用默认。',digestOld:'把旧回复换成大意，建议按需开。',digestKeep:'保留近期原文，建议先用默认。',loreFilter:'按人物筛世界书，建议需要隔离时开。',newChats:'设置新窗口接入方式，建议先问。',testSlot:'检查注入接线，建议平时关闭。',enabled:'控制系统供料，建议按需启用。'})[key] ?? '';
+    return ({playMode:'选择全局默认玩法，每局可以单独改。',dmReplyOdds:'没马上回时回复下方有按钮可叫他回。',"fresh-settings":"分两档去重复，建议先用免费第一档。","drift-clear":"清除变化预览，建议核对后再用。","extract-retry":"重试失败总结，建议先检查错误。","extract-retry-skipped":"补回跳过消息，建议核对后用。","handoff-cancel":"收起未交回答，建议暂不交时用。","handoff-copy":"复制完整题目，建议交给其他AI。","handoff-paste":"粘贴AI回答，建议核对后交回。","handoff-retry":"重调原模型，建议先检查连接。","handoff-submit":"提交并核对回答，建议保留完整内容。","pending-tab":"打开待办详情，建议按需查看。",'board-edit':'改正谁在哪，识别有误时用。','camera-now':'让旁白接一段，建议需要时用。','plan-reroll':'重排未用候选，建议失败或跑偏时用。','plan-reveal':'查看已排事件，介意剧透别打开。',setup:'填写本局设定，建议开局先核对。',cast:'管理本局人物，建议开局核对。',relations:'管理初始关系，建议开局核对。',presets:'保存或套用局设定，建议新局用。','opening-pack':'整套导入并建新群，建议先预览。',lore:'修改世界书知情，建议判错时用。',records:'看每条总结的来源，建议疑错时查。','event-corrections':'按委托看原引、核对并纠正记录。',ledger:'查看钱与家当，建议涉及交易时查。',pending:'查看约定的进展，建议按需查。',episodes:'按场回看经过，建议回顾时用。',talk:'问事或提改动，点记才写入。',stages:'选择钥匙和型号，建议先配好。',advanced:'打开更多选项，建议需要时再改。','advanced-back':'回到常用设置，建议平时用。','prompt-pack':'调整口味文字，建议先导出备份。','prompt-preview':'查看规划题目，建议先核对。',camera:'配置旁白载体，建议群聊需要时用。','plan-request':'请求下一份规划，建议确有需要再用。',places:'调整场记位置，建议先用默认。',tuning:'调整开关和参数，建议先用默认。',extract:'控制每条总结，建议保持开启。',backfill:'补总结接入前消息，建议先看估算。',sync:'同步当前采用稿，建议状态落后时用。',update:'检查代码版本，建议提示更新时用。',preview:'查看角色拿到的场记，建议排错时用。',timings:'查看本轮耗时，建议卡顿时用。','plan-attempts':'查看规划尝试，建议失败时查。',rejected:'查看被拦的内容，建议排错时查。',confirm:'确认大量删稿，建议核对后再点。',absencePaused:'暂停离开计时，建议离线不推进时开。',windowConnected:'让本窗口使用系统，建议按局开。',dailyBudget:'设置后台预算，建议先设上限。',pack:'选择本局素材，建议没有就留空。',awayMode:'选择离开怎么算，建议按玩法选。',speakFirst:'回来让角色先说，建议按需开。',cameraJoin:'让旁白接没卡人物，建议群聊开。',historyRounds:'限制送出的历史，建议先用默认。',digestOld:'把旧回复换成大意，建议按需开。',digestKeep:'保留近期原文，建议先用默认。',loreFilter:'按人物筛世界书，建议需要隔离时开。',newChats:'设置新窗口接入方式，建议先问。',testSlot:'检查注入接线，建议平时关闭。',enabled:'控制系统供料，建议按需启用。'})[key] ?? '';
 }
 export function contactTroubleText(trouble) {
     const names = [['line', '线路没响应'], ['setup', '没配好'], ['format', '回答格式不对'], ['quote', '引文对不上'], ['unique', '一句话里有两个人'], ['unsure', '模型自己拿不准']];
@@ -3984,12 +4011,12 @@ export function panelPageHtml(page) {
         <div class="rpe-grid">${button('setup', '开局单')}${button('cast', '名册')}${button('relations', '关系表')}${button('presets', '局预设')}${button('opening-pack', '导入开局包')}</div>
         <details class="rpe-card" data-role="declarations"><summary>人物关系声明 · 当前生效</summary><div data-role="declaration-body"></div></details></div>`;
     if (page === 'ledger') return `<div data-joined class="rpe-stack">${button('records', '总结详情')}${button('event-corrections', '按组查阅与纠正记录')}${button('ledger', '账本')}${button('pending', '约定历史')}${button('episodes', '剧情总览')}${button('talk', '任意调整 <small>几美分一句</small>')}</div>`;
-    if (page === 'settings') return `${card('设置', '<label>玩法（全局默认）：<select data-opt="playMode"><option value="full">完整</option><option value="memory">只记忆</option></select></label><small>只记忆：只留记性（总结、召回、不串知），不排剧情、不推演，省钱；角色主动性会弱一些。</small><label class="checkbox_label"><input type="checkbox" data-opt="windowConnected"> 本窗口接入</label><label>每天最多花（美元）<input class="text_pole" type="number" min="0" max="500" step="0.1" data-opt="dailyBudget" aria-label="每天最多花（美元）"></label>' + button('stages', '钥匙和模型') + '<small data-role="edition"></small><a data-role="release" data-action="update" hidden href="#">检查更新</a>')}${card('去复读', '<small>先用免费第一档；第二档只改绑定角色。</small>' + button('fresh-settings', '去复读两档与口吻语料'))}${button('advanced', '高级（创作者用）›')}`;
+    if (page === 'settings') return `${card('设置', '<label>玩法（全局默认）：<select data-opt="playMode"><option value="full">完整</option><option value="memory">只记忆</option></select></label><small>只记忆：只留记性（总结、召回、不串知），不排剧情、不推演，省钱；角色主动性会弱一些。</small><label class="checkbox_label"><input type="checkbox" data-opt="windowConnected"> 本窗口接入</label><div data-role="contact-buttons"><small>输入框旁的按钮（只对这个聊天）：改名留空用默认名；隐藏后来电、挂断、来信照常。</small>' + ['phone', 'message'].map(k => `<label class="checkbox_label">${k === 'phone' ? '电话' : '消息'}按钮名 <input class="text_pole" type="text" maxlength="12" data-contact-name="${k}" style="width:8em"> <input type="checkbox" data-contact-hide="${k}"> 隐藏</label>`).join('') + '</div><label>每天最多花（美元）<input class="text_pole" type="number" min="0" max="500" step="0.1" data-opt="dailyBudget" aria-label="每天最多花（美元）"></label>' + button('stages', '钥匙和模型') + '<small data-role="edition"></small><a data-role="release" data-action="update" hidden href="#">检查更新</a>')}${card('去复读', '<small>先用免费第一档；第二档只改绑定角色。</small>' + button('fresh-settings', '去复读两档与口吻语料'))}${button('advanced', '高级（创作者用）›')}`;
     if (page !== 'advanced') return '';
     return `${button('advanced-back', '‹ 返回设置')}
         ${card('口味', '<div data-role="prompt-pack-controls"></div>' + button('prompt-pack', '看／改口味包 · 导入／导出') + button('prompt-preview', '预览规划题目（不花钱）'))}
         ${card('这一局的细节', '<label data-role="pack-row">素材包：<select data-opt="pack"></select> <button class="menu_button" type="button" data-action="material-pack" title="导入参考资料，建议先核对预览。">导入素材包</button></label><label data-role="away-row">离开时这一局：<select data-opt="awayMode"><option value="">跟着默认</option><option value="real">照现实过</option><option value="pause">世界等你</option></select></label><label class="checkbox_label"><input type="checkbox" data-opt="speakFirst"> 离开回来时由角色先开口</label><label class="checkbox_label"><input type="checkbox" data-opt="cameraJoin"> 有卡的人在场时旁白也接没卡的人的戏</label>' + button('camera', '一个人时的旁白') + button('plan-request', '要下一个节点的规划（约一两美元）') + button('lore', '世界书谁知道') + '<small>后台自动判每条世界书谁该知道（要打开“世界书按开口的人筛”）；判错了在这里改。一般不用动。</small>')}
-        ${card('送给前台的', '<label>每轮只送最近：<select data-opt="historyRounds"><option value="0">不限（ST 默认）</option><option value="10">10 轮</option><option value="15">15 轮</option><option value="20">20 轮</option><option value="30">30 轮</option></select> 聊天</label><label class="checkbox_label"><input type="checkbox" data-opt="digestOld"> 较早的回复换成大意，最近 <select data-opt="digestKeep"><option>4</option><option>6</option><option>8</option><option>12</option><option>20</option></select> 条照原文</label><label class="checkbox_label"><input type="checkbox" data-opt="loreFilter"> 世界书按开口的人筛</label><small data-role="old-isolation-hint" style="opacity:.65" hidden>谁在场的截取已由本扩展负责；旧的上下文隔离扩展可以关掉了（它和本扩展读同一份记录，关掉不丢东西）。</small>' + button('places', '提示词位置'))}
+        ${card('送给前台的', '<label>每轮只送最近：<select data-opt="historyRounds"><option value="0">不限（ST 默认）</option><option value="10">10 轮</option><option value="15">15 轮</option><option value="20">20 轮</option><option value="30">30 轮</option></select> 聊天</label><label>私信里混着现场话时，对方马上回的机会：<select data-opt="dmReplyOdds"><option value="100">每次都回</option><option value="75">四分之三</option><option value="50">一半</option><option value="25">四分之一</option></select></label><label class="checkbox_label"><input type="checkbox" data-opt="digestOld"> 较早的回复换成大意，最近 <select data-opt="digestKeep"><option>4</option><option>6</option><option>8</option><option>12</option><option>20</option></select> 条照原文</label><label class="checkbox_label"><input type="checkbox" data-opt="loreFilter"> 世界书按开口的人筛</label><small data-role="old-isolation-hint" style="opacity:.65" hidden>谁在场的截取已由本扩展负责；旧的上下文隔离扩展可以关掉了（它和本扩展读同一份记录，关掉不丢东西）。</small>' + button('places', '提示词位置'))}
         ${card('后台', '<p data-role="ledger"></p><div class="rpe-grid">' + button('stages', '各环节的模型') + button('tuning', '调参') + button('extract', '暂停每条总结') + button('backfill', '补记接入以前的消息') + button('sync', '立即同步') + button('update', '检查更新') + '</div><label>新开的窗口：<select data-opt="newChats"><option value="ask">问我</option><option value="auto">直接接入</option><option value="off">不接入</option></select></label>')}
         <details class="rpe-card"><summary>排查用（平时不用开）</summary><p data-role="status"></p><span data-role="leave-retries"></span><small data-role="waiting"></small><p data-role="warn" hidden></p>${button('confirm', '确认，是我删的')}
         <div data-role="preview-row"><select class="text_pole" data-role="preview-who"></select>${button('preview', '预览所选角色此刻的场记')}</div><div class="rpe-grid">${button('timings', '这一轮各步耗时')}${button('plan-attempts', '最近 20 次规划尝试')}${button('rejected', '被拦下的')}</div><label class="checkbox_label"><input type="checkbox" data-opt="testSlot"> 接线测试（仅测试用）</label><label class="checkbox_label"><input type="checkbox" data-opt="enabled"> 总开关</label></details>`;
@@ -4088,6 +4115,10 @@ function mountPanel() {
             if (request === glanceRequest && glance.open && state.chatKey === chatKey) body.textContent = '这次没读到，请收起再打开。';
         }
     });
+    panel.addEventListener('change', event => {
+        const { contactName: name, contactHide: hide } = event.target?.dataset ?? {};
+        if (name || hide) setContactButton(name || hide, name ? { label: event.target.value } : { hidden: event.target.checked }).catch(error => globalThis.toastr?.warning(error.message, 'RP：幕后'));
+    });
     const declarations = $('[data-role="declarations"]'), declarationBody = $('[data-role="declaration-body"]');
     let declarationOrigin, declarationRequest = 0;
     refreshDeclarationsPanel = async () => {
@@ -4133,6 +4164,12 @@ function mountPanel() {
         const hint=$('[data-role="installation-hint"]');
         hint.innerHTML=installationHint({backendDown:state.backendDown,backendStatus:state.backendStatus,backendRestart:state.backendRestart,localRelease:state.localRelease,backendRelease:state.release});hint.hidden=!hint.innerHTML;
         renderRequestChoice();
+        if (typeof contactPanel === 'object') contactPanel?.render();
+        const buttons = ctx().chatMetadata?.rp_emergence?.buttons ?? {};
+        for (const input of panel.querySelectorAll?.('[data-contact-name],[data-contact-hide]') ?? []) {
+            if (input.dataset.contactHide) input.checked = !!buttons[input.dataset.contactHide]?.hidden;
+            else if (document.activeElement !== input) input.value = buttons[input.dataset.contactName]?.label ?? '';
+        }
         const guide = document.querySelector('#rpe_guide');
         if (guide) { guide.innerHTML = state.chatKey && s.enabled ? guideHtml(state.guide, escapeHtml) : ''; guide.hidden = !guide.innerHTML; }
         const door = document.querySelector('#rpe_door');
@@ -4143,6 +4180,7 @@ function mountPanel() {
         $('[data-opt="enabled"]').checked = s.enabled;
         $('[data-opt="newChats"]').value = s.newChats;
         $('[data-opt="historyRounds"]').value = String(Number(s.historyRounds) || 0);
+        $('[data-opt="dmReplyOdds"]').value = String(Number(s.dmReplyOdds) || 50);
         $('[data-role="old-isolation-hint"]').hidden = !oldIsolationActive(ctx());
         $('[data-opt="digestOld"]').checked = !!s.digestOld;
         $('[data-opt="loreFilter"]').checked = !!s.loreFilter;
@@ -4655,6 +4693,7 @@ function mountPanel() {
         form.insertBefore(guide, document.querySelector('#rpe_door') ?? document.querySelector('#send_form') ?? form.firstChild);
     }
     mountRequestChoicePanel(document);
+    contactPanel?.mount();
     render();
 }
 
@@ -5049,10 +5088,14 @@ async function importOpeningPack(pathIn, say, { overwrite = false, together = nu
 // ② 你发一句、某人答完，问后台"谁接"，按单子一次叫一个（叫完群聊收尾又问一次，直到没人该说）；③ 后台说该叩门了：拉进群、开区间、
 // 让他自己写那一条（发消息、打电话的带 rp_vis，同屋人看不见）；④ 候着的那一个画快捷按钮（接／让他进来／不理）；⑤ 谁走了、谁作废了：关区间、静音。
 // 关着就全照旧：门那一行、点进场离场、旁白接一手。
+let stScript = null, stRegex = null, stTime = null;
+import('../../regex/engine.js').then(m => { stRegex = m; }).catch(() => {});
+import('../../../RossAscends-mods.js').then(m => { stTime = m; }).catch(() => {});
+import('../../../../script.js').then(m => { stScript = m; }).catch(() => {});
 let stGroups = null;
 import('../../../group-chats.js').then(m => { stGroups = m; }).catch(() => {});
 const MANUAL_STRATEGY = 2;   // ST 群的 activation_strategy：0 自然 1 列表 2 手动 3 池
-const auto = { on: null, unavailable: false, turnEnabled: null, buttons: true, jobs: new Map(), driving: new Set(), waiting: null, lastTurn: null, noRepeat: null, pending: new Map(), closed: new Set(), remote: new Map(), automodeTold: null };
+const auto = { on: null, unavailable: false, turnEnabled: null, buttons: true, jobs: new Map(), driving: new Set(), waiting: null, lastTurn: null, noRepeat: null, pending: new Map(), closed: new Set(), remote: new Map(), handed: false, stRound: false, sent: null, automodeTold: null };
 // T165：此刻谁在场只问主件（presence.mjs presentAt）；静音只管能不能叫他发言（口径 4），在名单出口另滤。确认楼视图照旧优先。
 function presentNames(c) {
     const confirmed = typeof confirmedView === 'function' ? confirmedView(c) : null;
@@ -5154,17 +5197,60 @@ function scheduleAutoRecovery() {
     schedule();
 }
 
+// 后台确实不可用（T271）：接管着的群把回复方式还给 ST；玩家刚发的那句还没人接，就用 ST 自己的触发叫一次，叫谁由 ST 定
+async function autoHandBack() {
+    const c=ctx(),group=currentGroup(c),{epoch,loadedWindow}=state;
+    // 改回的过程一开始群就不是手动了，同时到的第二次失败停在这里，不会把还没保存成功的原设定删掉
+    if (!group || Number(group.activation_strategy)!==MANUAL_STRATEGY || !Object.hasOwn(settings().autoStrategy??{},group.id)) return;
+    try {
+        await autoStrategy(false);
+        const now=ctx(),last=now.chat?.at(-1);
+        if (Number(group.activation_strategy)===MANUAL_STRATEGY || state.epoch!==epoch || state.loadedWindow!==loadedWindow || currentGroup(now)!==group) return;
+        auto.handed = true;
+        // 只接玩家刚发出、还没人答过的那句（删掉回复露出来的旧话不算）
+        // 框里有字不触发：ST 的触发会把它清掉；玩家发出去时 ST 自己会叫人
+        if (!auto.unavailable || !last || auto.sent !== last || stGroups?.is_group_generating || state.holdTurn || globalThis.document?.querySelector('#send_textarea')?.value.trim()) return;
+        auto.sent = null;
+        // 等它说完：从发出触发到这一轮结束都不让后台排人
+        auto.stRound = true;
+        try { await now.executeSlashCommandsWithOptions('/trigger await=true'); }
+        finally { auto.stRound = false; }
+    } catch (error) { state.note = `群回复方式尚未恢复：${error.message}`; render(); }
+}
+
+// 后台不可用（连不上、超时、转发插件答后台没开），同 autoRequestFailed 的分类；后台答了拒绝的不算
+function coreDown(error) { return error?.kind === 'network' || error?.name === 'TimeoutError' || error?.status === 503 && error.code === 'core_unavailable'; }
+
+// 后台不可用时手动进出场事件用的名册
+function offlineCast(c) {
+    if (!auto.unavailable && !state.coreDown) return null;
+    if (state.boardCast?.length) return state.boardCast;
+    return (c.characters ?? []).filter(ch => !isCamera(ch)).map(ch => ({ avatar: ch.avatar, name: ch.name, role: '' }));
+}
+
 function autoRequestFailed(error) {
+    const again = auto.unavailable;
     auto.unavailable = true;
+    const handBack = () => { if (typeof autoHandBack === 'function') void autoHandBack(); };
     if (error.status === 503 && error.code === 'core_unavailable' && error.reason === 'core_offline') {
         state.backendRestart = true;
         stopAutoRecovery();
+        handBack();
     } else if (error.kind === 'network' || error.name === 'TimeoutError' || error.status === 503 && error.code === 'core_unavailable') {
         scheduleAutoRecovery();
+        // 单次超时先只重试；上一次失败后还没成功过又失败，才算确实不可用
+        if (again) handBack();
     } else {
         stopAutoRecovery();
     }
     render();
+}
+
+// 后台整个停掉时先失败的是同步，这一轮发不出"谁接"（T271）：接管着的群按同一套分类处理
+function autoSyncFailed(error) {
+    // 已经记为不可用时不再计：同步里那次 peek 的失败还会经过这里，不能一次超时算成两次
+    if (!auto.unavailable && (error.kind === 'network' || error.code === 'core_unavailable')
+        && Object.hasOwn(settings().autoStrategy ?? {}, currentGroup(ctx())?.id)) autoRequestFailed(error);
 }
 
 // 开没开、谁候着、谁刚作废：打开窗口时问一次；关着时每条之后也问一下（便宜，纯程序），开了就立刻跟上
@@ -5204,6 +5290,7 @@ async function autoApply(r, valid = () => true) {
     const enableTurn=autoTurnEnabled(r);
     await autoStrategy(enableTurn, valid);
     if (!valid()) return 'expired';
+    if (enableTurn) auto.handed = false;   // 重新接管，ST 不再自己叫人
     const was=auto.on;
     auto.on = !!r?.enabled;
     if (r?.enabled === false) {
@@ -5220,6 +5307,7 @@ async function autoApply(r, valid = () => true) {
     if (typeof recoverOpeningMuted === 'function') await recoverOpeningMuted(valid);
     if (!valid()) return 'expired';
     auto.waiting = r?.waiting ?? null;
+    auto.ringing = r?.ringing ?? null;
     if (Array.isArray(r?.remote)) auto.remote = new Map(r.remote.map(x => [x.avatar ?? x.who, { who: x.who, way: x.way }]));
     if (auto.on===false && was!==false) refreshDoor(valid).catch(() => {});
     let applied = true;
@@ -5238,10 +5326,13 @@ async function autoApply(r, valid = () => true) {
 }
 // 你发一句、某人答完：问后台谁接；该叩门就叩；谁走了关区间
 async function autoDrive(type, handoff, ready) {
+    // T273：拨号中，对方开口以前不让别人接话
+    if (state.holdTurn) return false;
     if (!settings().enabled || !state.chatKey) return 'off';
     if (type && type !== 'normal') return false;
     const c = ctx(), group = currentGroup(c);
-    if (!group || c.is_group_generating) return false;
+    // auto.stRound：断联交还给 ST 以后，ST 正在叫人的那一轮（T271）。平时一直是空的
+    if (!group || c.is_group_generating || auto.stRound) return false;
     const last = c.chat?.at(-1);
     if (!last) return false;
     // 角色说完这条（最后一条不是玩家的）、玩家在打字：不问后台、不叫人，停着等玩家下一句（T071）；玩家刚发的那条照旧走
@@ -5264,7 +5355,7 @@ async function autoDrive(type, handoff, ready) {
     const current = () => {
         const now = ctx(), tip = now.chat?.at(-1);
         return state.autoRecoveryRevision === autoRecoveryRevision && state.epoch === epoch && state.chatKey === chatKey && loadedWindow === state.loadedWindow && now.chat === c.chat
-            && now.chat.length === length && !now.is_group_generating && tip === last && sourceKey() === key;
+            && now.chat.length === length && !now.is_group_generating && !auto.stRound && tip === last && sourceKey() === key;
     };
     handoff?.captureSource?.(current);
     state.resumeAuto = null;
@@ -5324,7 +5415,7 @@ async function autoDrive(type, handoff, ready) {
             localVersion=version();
             let r = null, view = typeof permissionView === 'function' && permissionView(c);
             try {
-                r = await api('turn', { chatKey, present: presentNames(ctx()), recentUser: [...ctx().chat].reverse().find(m => m.is_user)?.mes ?? '',
+                r = await api('turn', { chatKey, present: presentNames(ctx()), recentUser: [...ctx().chat].reverse().find(m => m.is_user && !(m.is_system || m.extra?.rp_dm || m.extra?.rp_dm_unseen))?.mes ?? '',
                     timeoutMs: AUTO_TURN_TIMEOUT }, AUTO_TURN_TIMEOUT, { observeIf: current });
             }
             catch (error) { if (!adopt() || !current()) return false;
@@ -5356,7 +5447,13 @@ async function autoDrive(type, handoff, ready) {
                 auto.blocked=null;continue;
             }
             if (!auto.turnEnabled) return off(adopt);
-            const next = (r.queue ?? [])[0];
+            // T273：玩家最近那一楼点了挂断的人不接这一句（那一楼他还听得见，后台会排到他）
+            const hung = typeof callsOn === 'function' ? callsOn([...c.chat].reverse().find(m => m.is_user)).findLast(x => x.type === 'hangup')?.avatar : null;
+            const out = typeof stepOutMembers === 'function' ? stepOutMembers(c) : [];
+            if (out.length) r = { ...r, queue: (r.queue ?? []).filter(q => !out.includes(q.avatar)) };
+            const callee = out.length && last.is_user && !r.queue.length ? c.characters.find(x => x.avatar === c.chatMetadata.rp_emergence.stepOut.avatar && group.members.includes(x.avatar)) : null;
+            if (callee) r = { ...r, queue: [{ who: callee.name, avatar: callee.avatar, role: '接' }] };
+            const next = (r.queue ?? []).find(q => !hung || q.avatar !== hung);
             // 问回来这会儿玩家开始打字了：不叫下一个（叩门在上面已经照旧让他写那一条）
             if (next && afterReply && typingNow()) { auto.executionStatus={result:'waiting',reason:'你在输入，接话停在这里'}; render(); return false; }
             if (!next) {
@@ -5665,16 +5762,30 @@ async function autoSpeak(q) {
     },still);
 }
 // 后台说该叩门了：拉进群、取消静音、从这条起在场（区间）、让他自己写那一条；他那条落下时 MESSAGE_RECEIVED 给它记号
+// T273：拉人进群以前，这一窗还没有在场层就先建个空的——拉人引发的同步才不会被后台当成「系统不管、没静音的都在场」，
+// 把进场前那几楼记到他头上。电话按钮拨号和叩门共用。返回撤销函数（本来就有层＝null）
+async function addPresenceLayer(c) {
+    if (c.chatMetadata.contextIsolation?.anchors) return null;
+    const had = !!c.chatMetadata.contextIsolation;
+    (c.chatMetadata.contextIsolation ??= {}).anchors = {};
+    await c.saveMetadata();
+    return async () => {
+        const layer = c.chatMetadata.contextIsolation;
+        if (!layer?.anchors || Object.keys(layer.anchors).length) return;   // 别人已经记进来了，留着
+        if (had) delete layer.anchors; else delete c.chatMetadata.contextIsolation;
+        await c.saveMetadata();
+    };
+}
 async function autoKnock(k) {
     const still = arguments[1];
-    return runScheduled(k,async preparation=>{
+    const ok = await runScheduled(k,async preparation=>{
         const {check,opening,stopped}=preparation();
         const c=ctx(),group=currentGroup(c),ch=await resolveCard(k.who,k.avatar,{interactive:false});
         if(!group||!ch||k.avatar&&ch.avatar!==k.avatar)throw Error(`${k.who}的卡身份未对上`);
         check(undefined,ch.avatar);
         if(group.disabled_members?.includes(ch.avatar)&&c.chatMetadata.rpeManualMuted?.[ch.avatar])throw Error(`${k.who}现在手动静音中，要发言请解除静音后重试`);
         const wasDisabled=group.disabled_members?.includes(ch.avatar);
-        let opened=null;
+        let opened=null,dropLayer=null;
         // 叩门没走完：摘掉这次刚挂的进场记录（只退自己这一步，同手动进场 dropEnterEvent），系统解的静音还原
         const rollback=async(persist=false)=>{
             const remove=opened?.status==='attached'&&dropEnterEvent(c.chat,opened);
@@ -5686,21 +5797,31 @@ async function autoKnock(k) {
             if(restoreMute&&!localTarget(c,undefined,{requireHead:true})){(liveGroup.disabled_members??=[]).push(ch.avatar);followBase();}
             else if(restoreMute){await setMemberMuted(ch.avatar,true);const restored=currentGroup(ctx());if(restored?.id!=group.id||!restored?.disabled_members?.includes(ch.avatar))throw Error('叩门静音恢复核实失败');}
             auto.pending.delete(ch.avatar);
+            // 记过进场的（openPreparation 本来就要建层）留着；没走到那一步才撤掉这次先建的空层
+            if(dropLayer&&!opened&&localTarget(c))await dropLayer();
         };
         const release=acquireMemberChange(ch.avatar);
         try{
+            // 从开场就在的人不记进场、也不建层（同 openPreparation）。层建好后让准备基线按它重取
+            if(typeof addPresenceLayer==='function'&&!residentFromStart(c,{avatar:ch.avatar,name:ch.name,firstSnapshot:state.firstMemberSnapshot})){
+                dropLayer=await addPresenceLayer(c);
+                if(dropLayer)opening().capture();
+            }
             if(!group.members.includes(ch.avatar)){await run(`/member-add ${ch.avatar}`);check('members',ch.avatar);}
             const at=group.members.indexOf(ch.avatar);if(at<0)throw Error('叩门角色没有加入群');
             if(wasDisabled){await setMemberMuted(ch.avatar,false,undefined,undefined,still&&(()=>check('disabled',ch.avatar)));check('disabled',ch.avatar);}
             if(group.disabled_members?.includes(ch.avatar))throw Error('叩门解除静音未落实');
             // T165：发消息、打电话来的带上方式（way），在场主件据此答「远程」；上门的照旧是当面。T169 ③：记在消息上，不开段
-            opened=await openPreparation(ch,null,opening(),k.way);
+            opened=await openPreparation(ch,null,opening(),k.way,!!k.answered);
             if(still&&stopped())check();
             auto.pending.set(ch.avatar,{who:ch.name,way:k.way});
             return {at,avatar:ch.avatar,rollback};
         }catch(error){if(!stopped())await rollback();throw error;}
         finally{release();followBase();}
     },still);
+    // LX04：发消息来的，送到就结束
+    if (ok && k.way === '消息' && typeof messageDelivered === 'function') await messageDelivered(k.avatar, k.who);
+    return ok;
 }
 // 他走了（后台已经记了去向）、这次叩门作废了（他没进过场）：关区间、静音，不移出群
 const ackLeave=(chatKey,receipt)=>api('leave-ack',{chatKey,receipts:[receipt]});
@@ -5790,7 +5911,23 @@ async function applyAutoClose(l,why,chatKey,valid = () => true) {
 // 快捷按钮：接／让他进来＝进场，不理＝作废（后台定，这里只传信号）
 async function autoAnswer(who, answer, avatar = null) {
     const chatKey = state.chatKey;
-    const r = await api('knock-answer', { chatKey, who, avatar, answer });
+    const ringing = auto.ringing?.avatar === avatar ? auto.ringing : null;
+    if (ringing && answer === '接') {
+        if (!contactIdle()) return;
+        const c = ctx();
+        for (const call of phoneCalls(c)) if (!await contactHangup(call)) return;
+        auto.ringing = null; render();
+        if (await syncNow(true) === false) return;
+    }
+    const r = await api('knock-answer', { chatKey, who, avatar, answer }, answer === '接' && ringing ? 240000 : undefined);
+    if (answer === '转消息') { auto.ringing = null; render(); contactPanel?.write(avatar); await autoPeek(); return; }
+    if (ringing) {
+        if (!r?.ok) { globalThis.toastr?.warning(r?.why ?? `${who}的来电没接上。`, 'RP：幕后'); await autoPeek(); return; }
+        auto.ringing = null; render();
+        if (r.knock) await keepDraft(() => autoKnock(r.knock));
+        await autoPeek();
+        return;
+    }
     if (!r?.ok) { globalThis.toastr?.warning(`${who}没有候着的叩门。`, 'RP：幕后'); return; }
     await autoPeek();
     globalThis.toastr?.info(r.forced === '作废' ? `${who}这次没进场。` : `${who}进场了：你写一句${who}就接。`, 'RP：幕后', { timeOut: 6000 });
@@ -5871,9 +6008,13 @@ async function stripReplyMarks(id, event = 'read') {
     const c = ctx(), m = c.chat?.[id];
     if (!m || m.is_user || !localTarget(c)) return;
     const speaker = speakerOf(m, fallbackAvatar(c));
+    // 代回行在前、状态行在后：两行从末尾各读各的，代回写坏不影响时段地点
+    if (typeof keepSeen === 'function' && keepSeen(m)) ctx().saveChat?.();
+    const proxy = typeof captureProxy === 'function' && captureProxy(m);
     const status = captureStatusBoard(m, speaker, event, statusActive(c));
+    const proxyAfter = typeof captureProxy === 'function' && captureProxy(m);
     const door = captureDoorHandoff(m, speaker, event);
-    if (!door && !status) return;
+    if (!door && !status && !proxy && !proxyAfter) return;
     const draft = m.extra?.rp_status?.[m.swipe_id ?? 0];
     if (door && status && draft) draft.fp = fingerprintMessage(m, speaker);
     c.updateMessageBlock(id, m);
@@ -5950,6 +6091,7 @@ for (const name of ['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_EDITED', 'MESSA
         }
         if (name === 'GROUP_UPDATED') { state.permissionChanges = (state.permissionChanges ?? 0) + 1; watchMembers(); }
         scheduleSync();
+        if (typeof applyStepOut === 'function' && name !== 'GROUP_UPDATED') void applyStepOut().catch(() => {});   // 后台断联时删改楼也能恢复
         if (name !== 'MESSAGE_SENT') refreshDoor();
         if (name === 'MESSAGE_RECEIVED') askGuide(false).catch(() => {});
     });
@@ -5967,14 +6109,16 @@ on('MESSAGE_RECEIVED', () => {
     const who = speakerOf(last, fallbackAvatar(c));
     // 叩门那条（autoKnock 叫他写的）：发消息、打电话来的带上记号，同屋别的有卡的人看不见；上门的不带
     const at = c.chat.length - 1;
-    let manualRemote = null;
-    if (c.chat.some(m => Object.values(m.extra?.rp_board?.people ?? {}).some(boardRemoteWay))) {
-        const decision = currentBoardDecision(c, who);
-        const range = decision?.ranges.find(r => r.way && r.from <= at && at < r.to);
-        const segment = range && presenceAt(anchorMap(c), who, at, presenceOptions(c) ?? {}).segment;
-        if (segment && segment.from <= range.from) manualRemote = { who: last.name, way: range.way };
+    // T272：本段里玩家最近一次手动选择优先（和场面表、远程名单同一个 markCovers）。选了电话、消息按所选补；选了在场就不补，之前留下的远程记号也不算
+    let manualRemote = null, faced = false;
+    if (c.chat.some(m => m.extra?.rp_board?.people)) {
+        const anchors = typeof historyAnchors === 'function' ? historyAnchors(c).anchors : anchorMap(c);
+        const choice = choiceHere(c, state, currentGroup(c), who, fallbackAvatar(c), at, { anchors, presence: presenceOptions(c) ?? {} });
+        faced = choice?.status === '在场';
+        if (choice?.way) manualRemote = { who: last.name, way: choice.way };
     }
-    const knock = auto.pending.get(who) ?? manualRemote ?? auto.remote?.get(who) ?? null;
+    if (faced) auto.pending.delete(who);
+    const knock = faced ? null : manualRemote ?? auto.pending.get(who) ?? auto.remote?.get(who) ?? (typeof dialedWay === 'function' ? dialedWay(c, who, at) : null);
     if (knock && localTarget(c)) {
         auto.pending.delete(who);
         if (['消息', '电话'].includes(knock.way) && !last.extra?.rp_vis) { last.extra = { ...(last.extra ?? {}), rp_vis: { from: knock.who, fromAvatar: who, way: knock.way } }; c.saveChat().catch(() => {}); }
@@ -6002,7 +6146,7 @@ on('MESSAGE_RECEIVED', () => {
 // 只量我们注入过的那次生成；不等它算完（不拖慢发送）。
 on('CHAT_COMPLETION_PROMPT_READY', (e = {}) => {
     if (!e.dryRun && state.cameraGenerating) state.lastCameraPrompt = structuredClone(e.chat ?? []);
-    if (e.dryRun || !state.measuring) return;
+    if (e.dryRun || !state.measuring || state.drafting) return;
     state.measuring = false;
     const text = (e.chat ?? []).map(m => (typeof m?.content === 'string' ? m.content : Array.isArray(m?.content) ? m.content.map(x => x?.text ?? '').join('') : '')).join('\n');
     const last = { lastChars: text.length, lastOurs: state.oursChars ?? 0 };
@@ -6010,6 +6154,13 @@ on('CHAT_COMPLETION_PROMPT_READY', (e = {}) => {
     const count = ctx().getTokenCountAsync;
     if (typeof count === 'function') Promise.resolve().then(() => count(text)).then(t => { if (state.lastPrompt === last && t > 0) last.lastTokens = t; }).catch(() => {});
 });
+// 断联交还给 ST 用的三样内存记号（T271）：刚发出的那句有没有人答、ST 这一轮在不在叫人（静默生成不算）
+on('MESSAGE_SENT', () => { auto.sent = ctx().chat?.at(-1) ?? null; });
+for (const eventName of ['MESSAGE_RECEIVED', 'MESSAGE_DELETED']) on(eventName, () => { auto.sent = null; });
+on('GROUP_WRAPPER_STARTED', ({ type } = {}) => { if (auto.handed && type !== 'quiet') auto.stRound = true; });
+on('GROUP_WRAPPER_FINISHED', () => { auto.stRound = false; });
+// 放在原有处理器后面，写法区别开：既有测试按原处理器的开头一行截取
+on('GROUP_WRAPPER_FINISHED', function askFollow(e) { if (!e?.type || e.type === 'normal') setTimeout(() => followUp().catch(error => console.warn('[RP：幕后] 追加消息没叫成', error?.message)), 800); });
 // 一个人的时候（N-276）：群里的人都静音了、玩家这句没人接——旁白卡在这个群里就让它写周围的动静
 // 有卡的人在场时（场记章程 #7、B4）：他们答完以后问后台一次，玩家这句是冲着没卡的人的，旁白接一手（cameraJoin）
 on('GROUP_WRAPPER_FINISHED', (e = {}) => {
@@ -6175,6 +6326,7 @@ async function changeMembers(avatars, apply, beforeSave, still) {
 async function setMemberMuted(avatar, disabled, execute = run, beforeSave, still) {
     const group=currentGroup(ctx()),at=group?.members.indexOf(avatar)??-1;
     if(at<0)return;
+    if(!disabled&&typeof stepOutMembers==='function'&&stepOutMembers(ctx()).includes(avatar))return;   // T274
     const was=!!group.disabled_members?.includes(avatar);   // T154h：改之前群里是不是已经静音
     const result=await changeMembers([avatar],()=>execute(`/member-${disabled?'disable':'enable'} ${at}`),beforeSave,still);
     // T154h：只在系统这次真把状态翻转了才记归属（静音）/交还（解除）；本来就是目标状态的不记不还（已是静音不能证明是系统刚静音的）
@@ -6319,6 +6471,8 @@ async function enterChar(who, avatar = null, opts = {}, door = null) {
     const before=copy(anchor()),wasMember=group.members.includes(ch.avatar),wasDisabled=!!group.disabled_members?.includes(ch.avatar);
     const manualMute=copy(c.chatMetadata.rpeManualMuted?.[ch.avatar]),length=chat.length;
     let prepared=null,preparedMute=null,arrivalId=null,failed=true,written=null;
+    const dropLayer = opts.dialed && typeof addPresenceLayer === 'function' ? await addPresenceLayer(c) : null;
+    if(!here())return false;
     const release=acquireMemberChange(ch.avatar);
     try {
         if (!group.members.includes(ch.avatar)) await run(`/member-add ${ch.avatar}`);
@@ -6330,20 +6484,36 @@ async function enterChar(who, avatar = null, opts = {}, door = null) {
         // 从这一条起在场：之前这里说的话他没听见（没装上下文隔离扩展时，后台只能当他一直在）
         // T169 第 2 组（二）：手动进场先只在当时最后一楼记一条进场事件（不开段）；写不上照旧开段兜底。门那条照旧开段（门的影子依赖开段结果，第 4 组再收）
         const way = opts.mode === 'remote' && ['消息', '电话'].includes(opts.way) ? opts.way : null;
-        written = !door && typeof writeEnterFirst === 'function' ? await writeEnterFirst(c, group, ch, way ?? '当面') : null;
+        if (opts.dialed) { state.coreDown = false; await syncNow(true); }
         if(!here())return false;
-        if (!written) await openPresence(ch, null, door, way);
+        if(auto.ringing?.avatar===ch.avatar){auto.ringing=null;render();}
+        written = !door && typeof writeEnterFirst === 'function' ? await writeEnterFirst(c, group, ch, way ?? '当面', opts.out ? 'private' : !!opts.dialed) : null;
+        if(!here())return false;
+        if (!written) await openPresence(ch, null, door, way, opts.out ? 'private' : !!opts.dialed);
         if(!here())return false;
         prepared=copy(anchor());preparedMute=!!currentGroup(c)?.disabled_members?.includes(ch.avatar);
-        if(await syncNow(true)===false)throw Error('消息同步或撤销核验未完成，请重新同步后再进场');
+        const synced=await syncNow(true)!==false;
+        const offline=!!(opts.dialed||opts.reply);   // 断联时也要叫得到：电话按钮、收件人回信
+        let down=offline&&!synced&&!!(auto.unavailable||state.coreDown);
+        if(!synced&&!down)throw Error('消息同步或撤销核验未完成，请重新同步后再进场');
         if(!here())return false;
         globalThis.toastr?.info(`${ch.name}进场中……`, 'RP：幕后', { timeOut: 6000 });
-        const arrived=await arriveNow(ch, opts, door);
+        const arrived=down?null:await arriveNow(ch, opts, door);
         if(!here())return false;
-        if(!arrived||arrived.ok===false)throw Error(arrived?.why||'后台未确认进场，请重新核对身份与来源后重试');
-        arrivalId=arrived.source_basis?.id??null;
+        down=down||offline&&!!arrived?.down;
+        if(!down&&(!arrived||arrived.ok===false))throw Error(arrived?.why||'后台未确认进场，请重新核对身份与来源后重试');
+        arrivalId=down?null:arrived.source_basis?.id??null;
         g = currentGroup(ctx()); at = g?.members.indexOf(ch.avatar) ?? -1;
-        if (at >= 0) await run(`/trigger await=true ${at}`);
+        if(down&&opts.dialed)state.dialNotice={avatar:ch.avatar,text:`（这是一通电话：${c.name1}打给你的，对方还没说话，你不知道来意，由你先开口。你只听得见声音。）`};
+        state.holdTurn=false;
+        const speak=async()=>{ await run(`/trigger await=true ${at}`); };
+        if(opts.dialed&&at>=0)auto.pending.set(ch.avatar,{who:ch.name,way});
+        if(opts.out&&at>=0){
+            const here=inRoom(c),camera=cameraOf(c)?.avatar,g=currentGroup(ctx());
+            (c.chatMetadata.rp_emergence??={}).stepOut={avatar:ch.avatar,from:length,members:g.members.filter(a=>a!==ch.avatar&&a!==camera&&!g.disabled_members?.includes(a)&&here(a,chat.length))};
+            await c.saveMetadata();await applyStepOut(c);
+        }
+        try { if (at >= 0) await (offline ? keepDraft(speak) : speak()); } finally { if(down)state.dialNotice=null; }
         if (here() && arrivalId) {
             const m = chat[length];
             if (!m || m.is_user || m.is_system || !String(m.mes??'').trim() || speakerOf(m, fallbackAvatar(c)) !== ch.avatar) throw Error('没有保存本次本人回复，请重新核对后再试');
@@ -6376,7 +6546,10 @@ async function enterChar(who, avatar = null, opts = {}, door = null) {
                 }
             }
             if(here())scheduleSync(0);
-        } } finally { release(); }
+        }
+        if(failed&&here()&&opts.dialed&&!wasMember&&currentGroup(c)?.members.includes(ch.avatar)){await setMemberMuted(ch.avatar,false);await run(`/member-remove ${currentGroup(c).members.indexOf(ch.avatar)}`);}
+        if(failed&&here()&&dropLayer&&!state.synced?.hasAnchorProjection)await dropLayer();
+        if(failed&&here()&&opts.out){delete c.chatMetadata.rp_emergence?.stepOut;await c.saveMetadata();await applyStepOut(c);} } finally { if(opts.dialed)auto.pending.delete(ch.avatar); release(); }
         // 名单基线跟上（群名单变了没发事件时，下一次比的时候别把他当成新拉进来的）
         const snap = memberSnapshot();
         if (snap && state.memberBase?.key === snap.key) state.memberBase = snap;
@@ -6386,8 +6559,8 @@ async function enterChar(who, avatar = null, opts = {}, door = null) {
 async function arriveNow(ch, opts = {}, door = null) {
     let got = null;
     const chatKey=state.chatKey,epoch=state.epoch;
-    try { got = await api('arrive', { chatKey, who: ch.name, avatar: ch.avatar, mode: opts.mode ?? 'come', ...(opts.way ? { way: opts.way } : {}) }, 240000); }
-    catch(error) { return {ok:false,why:failureView(error,'进场').text}; }
+    try { got = await api('arrive', { chatKey, who: ch.name, avatar: ch.avatar, mode: opts.mode ?? 'come', ...(opts.way ? { way: opts.way } : {}), ...(opts.dialed ? { dialed: true } : {}) }, 240000); }
+    catch(error) { return {ok:false,why:failureView(error,'进场').text,down:coreDown(error)}; }
     if(chatKey!==state.chatKey||epoch!==state.epoch||got?.ok===false)return got;
     const remote = state.remote = /电话|消息/.test(got?.how ?? '') ? { who: ch.name, avatar: ch.avatar, how: /电话/.test(got.how) ? '打电话' : '发消息', chatKey: state.chatKey } : null;
     try { door?.arrival(got, remote); } catch { /* 观察失败只影响影子。 */ }
@@ -6461,6 +6634,7 @@ function watchMembers(beforeSave, preserveManual = false) {
         if(base.disabled.includes(avatar)===snap.disabled.includes(avatar))continue;
         if(state.entering.has(avatar))continue;
         for(const e of Object.values(c.chatMetadata.rpeExecution??{}))if(e.avatar===avatar&&e.preparation)e.preparation.muteRelinquished=true;
+        const call=c.chatMetadata.rp_emergence?.stepOut;if(call)call.members=call.members.filter(a=>a!==avatar);
         // T154h：她手动静音或手动解除（不是系统在改）＝接管，这一声不再归系统
         if(typeof markSysMuted==='function')void markSysMuted(currentGroup(c),[avatar],false);
     }
@@ -6524,13 +6698,13 @@ function enterAsBefore(ch, doorItem) {
 }
 // 进场那一步（拉进群判在场、手动取消静音共用）：开区间（since 有就从那条起；早于他上一段在场的末尾就不追，从此刻开），
 // 读回他这一段从第几条起、之前有没有真在场过（零长度的封段不算）。没装上下文隔离扩展：什么都不开，from 为空
-async function openPresence(ch, since = null, door = null, way = null) {
+async function openPresence(ch, since = null, door = null, way = null, dialed = false) {
     const c=ctx(),segs=()=>(typeof windowAnchors==='function'?windowAnchors(c):c.chatMetadata?.contextIsolation?.anchors)?.[ch.avatar]?.segments??[];
     const real=s=>s&&s.to!=null&&s.to>s.from;
     const floor=Math.max(0,...segs().filter(real).map(s=>s.to));
     const at=Number.isInteger(since)&&since>=floor?since:c.chat.length;
     const resident=residentFromStart(c,{avatar:ch.avatar,name:ch.name,firstSnapshot:state.firstMemberSnapshot});
-    const result = await openSegment(c,{avatar:ch.avatar,name:ch.name,at,resident,way,...(door ? { onOpen: door.capture } : {})});
+    const result = await openSegment(c,{avatar:ch.avatar,name:ch.name,at,resident,way,dialed,...(door ? { onOpen: door.capture } : {})});
     door?.opened(result);
     const now=segs(),open=now.find(s=>s?.to==null);
     const from=Number.isInteger(open?.from)?open.from:resident&&now.length===0?0:null;
@@ -6547,7 +6721,7 @@ async function closeCurrentPresence(ch, onClose) {
 const arrivalHow = opts => opts.mode === 'remote' ? (opts.way === '电话' ? '打电话' : '发消息') : null;
 // T169 ③：自动准备只记发生了什么——在触发楼挂一条 segment-open（opKey＝「prep:执行编号|起点差」，挂版），不开段。
 // 写不上（承载楼隐藏、改稿未定等）就停下这次接话，不退回开段（开出来的段没有主人，来源撤了也收不回）。
-async function openPreparation(ch, since, prep, way = null) {
+async function openPreparation(ch, since, prep, way = null, answered = false) {
     const c = ctx(), segs = (windowAnchors(c)?.[ch.avatar]?.segments) ?? [];
     const floor = Math.max(0, ...segs.filter(s => s && s.to != null && s.to > s.from).map(s => s.to));
     const at = Number.isInteger(since) && since >= floor ? since : c.chat.length;
@@ -6559,7 +6733,7 @@ async function openPreparation(ch, since, prep, way = null) {
     // 挂在触发楼（发令这一刻的最后一楼）；起点和它差几楼写在 opKey 尾巴上（接话进场的起点可以早于触发楼），不新造字段
     const carrier = c.chat.length - 1;
     const r = writePreparationOpen({ chat: c.chat, avatar: ch.avatar, way: ['消息', '电话'].includes(way) ? way : '当面' }, carrier,
-        { opKey: `prep:${prep.id}|${at - carrier}`, generating: activeGeneration({ readOnly: true }), newId: () => c.uuidv4?.() ?? crypto.randomUUID() });
+        { opKey: `prep:${prep.id}|${answered ? 'answered|' : ''}${at - carrier}`, generating: activeGeneration({ readOnly: true }), newId: () => c.uuidv4?.() ?? crypto.randomUUID() });
     if (r.status !== 'attached' && r.status !== 'replay') throw Error(`${ch.name}的进场记录写不上（${r.reason}），接话停下`);
     if (r.status === 'attached') await c.saveChat?.();
     prep.capture();
@@ -6605,7 +6779,7 @@ async function settleArrivals(key, list) {
             let board = null, why = null;
             try {
                 if (await syncNow(true) === false) why = '同步没成';
-                else if (here()) board = await api('board', { chatKey, present: presentNames(ctx()).filter(n => !people.some(p => p.name === n)), recentUser: [...(ctx().chat ?? [])].reverse().find(m => m.is_user)?.mes ?? '' });
+                else if (here()) board = await api('board', { chatKey, present: presentNames(ctx()).filter(n => !people.some(p => p.name === n)), recentUser: [...(ctx().chat ?? [])].reverse().find(m => m.is_user && !(m.is_system || m.extra?.rp_dm || m.extra?.rp_dm_unseen))?.mes ?? '' });
             } catch (e) { why = String(e?.message ?? e); }
             if (!here()) { console.warn('[RP：幕后] 拉进群：处理当中换了窗口，这批不再处理', people.map(p => p.name)); legacy.length = 0; return; }
             const sorted = why ? null : sortArrivals(ok, board);
@@ -6776,7 +6950,8 @@ async function writeLeaveFirst(c, group, ch, who) {
     if (!manualLeaveEnabled() || typeof unclaimedBranch === 'function' && unclaimedBranch(c)) return null;
     const chatKey = state.chatKey, epoch = state.epoch, chat = c.chat, at = chat.length - 1, { rosterMutation, leaveWindow } = state;
     const report = (reason, extra = {}) => { console.debug('[RP：幕后] 手动离场', { avatar: ch.avatar, at, status: reason === 'saved' ? 'saved' : 'uncovered', reason, ...extra }); return null; };
-    const roster = await confirmManualLeave(chatKey);
+    let roster = await confirmManualLeave(chatKey);
+    if (!roster && typeof offlineCast === 'function') roster = offlineCast(c);
     if (state.chatKey !== chatKey || state.epoch !== epoch || ctx().chat !== chat || chat.length - 1 !== at || at < 0) return report('window-changed');
     if (!Array.isArray(roster) || !manualLeaveEnabled() || state.leaveWindow !== leaveWindow || state.rosterPending || state.rosterMutation !== rosterMutation
         || !manualLeaveCardMatches({ characters: ctx().characters, members: group.members, roster, card: ch, who, resolved: cardNamed(ctx(), who) })) return report('ineligible');
@@ -6793,27 +6968,28 @@ async function writeLeaveFirst(c, group, ch, who) {
     return result;
 }
 // T169 第 2 组（二）：手动进场同法——在当时最后一楼挂一条 segment-open 进场事件，不开段；写不上（名册没回、卡不对、他已在场、楼不能挂、保存失败）返回 null，调用方照旧开段
-async function writeEnterFirst(c, group, ch, way) {
+async function writeEnterFirst(c, group, ch, way, dialed = false) {
     if (!manualLeaveEnabled() || unclaimedBranch(c)) return null;
     const chatKey = state.chatKey, epoch = state.epoch, chat = c.chat, at = chat.length - 1, { rosterMutation, leaveWindow } = state;
     const report = reason => { console.debug('[RP：幕后] 手动进场', { avatar: ch.avatar, at, reason }); return null; };
     if (at < 0 || presentAt(windowAnchors(c), ch.avatar, at + 1, presenceOptions(c) ?? {})) return report('already-present');
-    const roster = await confirmManualLeave(chatKey);
+    let roster = await confirmManualLeave(chatKey);
+    if (!roster && typeof offlineCast === 'function') roster = offlineCast(c);
     if (state.chatKey !== chatKey || state.epoch !== epoch || ctx().chat !== chat || chat.length - 1 !== at) return report('window-changed');
     if (!Array.isArray(roster) || state.leaveWindow !== leaveWindow || state.rosterPending || state.rosterMutation !== rosterMutation
         || roster.filter(p => p?.avatar === ch.avatar).length !== 1 || !inUse(roster.find(p => p.avatar === ch.avatar))) return report('ineligible');
     let result;
-    try { result = writeEnterEvent({ chat, avatar: ch.avatar, way }, { roster, generating: activeGeneration({ readOnly: true }), newId: () => c.uuidv4?.() ?? crypto.randomUUID() }); }
+    try { result = writeEnterEvent({ chat, avatar: ch.avatar, way, dialed }, { roster, generating: activeGeneration({ readOnly: true }), newId: () => c.uuidv4?.() ?? crypto.randomUUID() }); }
     catch { return report('writer-failed'); }
     if (result.status !== 'attached') return report(result.reason);
     try { await c.saveChat?.(); } catch { dropEnterEvent(chat, result); return report('save-failed'); }
     if (!presentAt(windowAnchors(c), ch.avatar, at + 1, presenceOptions(c) ?? {})) { dropEnterEvent(chat, result); await c.saveChat?.().catch(() => {}); return report('presence-unchanged'); }
     return result;
 }
-async function leaveChar(who, explicit = false) {
+async function leaveChar(who, explicit = false, hangup = false, avatar = null) {
     const c = ctx(), group = currentGroup(c);
     const origin = editOrigin();
-    const ch = cardNamed(c, who);
+    const ch = cardNamed(c, who, avatar);
     if (!group || !ch || !group.members.includes(ch.avatar)) { globalThis.toastr?.warning(`群里没有「${who}」。`, 'RP：幕后'); return false; }
     if (!localEdit(origin)) return false;
     const written = explicit ? await writeLeaveFirst(c, group, ch, who) : null;
@@ -6825,13 +7001,454 @@ async function leaveChar(who, explicit = false) {
     await syncNow(true).catch(() => {});
     if (!localEdit(origin)) return false;
     if (state.remote?.avatar === ch.avatar) state.remote = null;
+    // hangup 为 'sent'：他只是发了条消息（LX04），没有离开哪里，不问去向、不提示
+    if (hangup === 'sent') return true;
     // 他走前说了去哪、办什么：后台记下去向，回来的时机照它（D-169；在后台跑，不等）
     const rejected = reason => console.warn('[RP：幕后] 离场记录被拒绝', ch.name, reason || '后台拒绝了离场请求');
     api('leave', { chatKey: state.chatKey, who: ch.name, avatar: ch.avatar, manual: true }, 240000).then(reply => { if (reply?.ok === false) rejected(reply.why ?? reply.error); },
         error => { if (error?.status === 409) rejected(error.message); });
-    globalThis.toastr?.success(`${ch.name}离场了：从这条起${ch.name}不在场，之后的事${ch.name}不知道。${ch.name}办完手上的事，旁白会带${ch.name}回来；要${ch.name}现在来：/进场 ${ch.name}`, 'RP：幕后', { timeOut: 8000 });
+    globalThis.toastr?.success(hangup ? `和${ch.name}的电话挂了：从下一条起${ch.name}听不见这里。` : `${ch.name}离场了：从这条起${ch.name}不在场，之后的事${ch.name}不知道。${ch.name}办完手上的事，旁白会带${ch.name}回来；要${ch.name}现在来：/进场 ${ch.name}`, 'RP：幕后', { timeOut: 8000 });
     return true;
 }
+// T273：第 at 楼谁当面在场（提示给谁用）
+function inRoom(c) {
+    const anchors = windowAnchors(c), opts = presenceOptions(c) ?? {};
+    return (avatar, at) => presenceAt(anchors, avatar, at, opts).status === 'present';
+}
+// /trigger 会清空输入框：等对方开口那会儿新打的字保住
+async function keepDraft(work) {
+    const box = document.querySelector('#send_textarea'), held = String(box?.value ?? '');
+    try { return await work(); }
+    finally {
+        if (held && !String(box.value).startsWith(held)) { box.value = held + box.value; box.dispatchEvent(new Event('input', { bubbles: true })); }
+    }
+}
+// T274：按钮拨出、还没挂断的电话，按本窗区间认（断联时后台给不了远程名单）
+function dialedWay(c, avatar, at) {
+    if (typeof presenceAt !== 'function' || !avatar) return null;
+    const segment = presenceAt(windowAnchors(c), avatar, at, presenceOptions(c) ?? {}).segment;
+    return segment?.dialed || segment?.answered ? { who: c.chat[at]?.name, way: segment.way } : null;
+}
+// T274 出去打：此刻还静着的这一批（这通电话仍在、且仍是「私密」听法），否则空
+function stepOutMembers(c = ctx()) {
+    const call = c.chatMetadata?.rp_emergence?.stepOut;
+    if (!call || !Array.isArray(c.chat)) return [];
+    const here = presenceAt(windowAnchors(c), call.avatar, c.chat.length, presenceOptions(c) ?? {});
+    if (here.since !== call.from || here.segment?.way !== '电话') return [];
+    // 听法用后台按现有口径算好的那份；还没有这份（断联、刚刷新）按拨号时定下的私密
+    const rows = state.callAudience?.chat === c.chat ? [...state.callAudience.rows.values()] : [];
+    const mode = rows.flatMap(row => row.calls).findLast(x => x.avatar === call.avatar && x.since === call.from)?.mode;
+    return (mode ?? '私密') === '私密' ? call.members : [];
+}
+// 群静音是同群各聊天共用的：系统为出去打静了谁记在扩展设置里（按群），本聊天这会儿不需要的就解除，需要的就静上
+async function applyStepOut(c = ctx()) {
+    const group = currentGroup(c);
+    if (!group || group.id == null) return;
+    const all = settings().stepOutMuted ?? {}, held = all[group.id] ?? [], muted = a => !!currentGroup(ctx())?.disabled_members?.includes(a);
+    const next = stepOutMembers(c).filter(a => group.members.includes(a) && !c.chatMetadata.rpeManualMuted?.[a]);
+    const call = c.chatMetadata.rp_emergence?.stepOut, mine = new Set([...held, ...(call?.muted ? call.members : [])]);
+    for (const avatar of next) if (!muted(avatar)) await setMemberMuted(avatar, true);
+    for (const avatar of mine) if (!next.includes(avatar) && muted(avatar) && !c.chatMetadata.rpeManualMuted?.[avatar]) await setMemberMuted(avatar, false);
+    if (call && !!call.muted !== !!next.length) { call.muted = !!next.length; await c.saveMetadata(); }
+    if (next.join() !== held.join()) { (settings().stepOutMuted ??= {})[group.id] = next; c.saveSettingsDebounced?.(); }
+}
+// T273 电话按钮。通话中＝此刻远程参与、方式是电话的人
+function phoneCalls(c = ctx()) {
+    const group = currentGroup(c);
+    if (!group || !Array.isArray(c.chat)) return [];
+    const anchors = windowAnchors(c), opts = presenceOptions(c) ?? {};
+    // 场面纠正手动选的「远程＋电话」只记在消息上，和回复补记号同一个来源（choiceHere）
+    const marked = c.chat.some(m => m.extra?.rp_board?.people);
+    return group.members.flatMap(avatar => {
+        const here = presenceAt(anchors, avatar, c.chat.length, opts);
+        const choice = marked ? choiceHere(c, state, group, avatar, fallbackAvatar(c), c.chat.length - 1, { anchors, presence: opts }) : null;
+        const way = choice ? choice.way : here.segment?.way ?? auto.remote.get(avatar)?.way;
+        if (!['present', 'remote'].includes(here.status) || way !== '电话') return [];
+        const name = c.characters?.find(ch => ch.avatar === avatar)?.name;
+        return name ? [{ avatar, name }] : [];
+    });
+}
+// 输入框里有字：先作为现场内容发出。/send 只落消息，不叫任何人接话
+async function sendSceneText() {
+    const box = document.querySelector('#send_textarea'), text = String(box?.value ?? '');
+    if (!text.trim()) return true;
+    if (!stScript?.sendMessageAsUser) { globalThis.toastr?.warning('发送接口还没载入，刷新页面后再打电话。', 'RP：幕后'); return false; }
+    const set = value => { box.value = value; box.dispatchEvent(new Event('input', { bubbles: true })); };
+    const length = ctx().chat.length;
+    set('');
+    await stScript.sendMessageAsUser(text, '');
+    if (ctx().chat.length > length) return true;
+    set(text);
+    return false;
+}
+async function markCall(c, type, person) {
+    const message = c.chat.at(-1);
+    if (!message) return;
+    message.extra = { ...message.extra, rp_calls: [...(message.extra?.rp_calls ?? []), { type, avatar: person.avatar, name: person.name }] };
+    await c.saveChat?.();
+}
+// 这一轮让在场的人照常接话
+async function continueScene(absent = null) {
+    const c = ctx(), length = c.chat.length;
+    auto.sent = null;   // 这一句由这里叫人，后台断联时不再同时交给 ST 叫一遍
+    if (!auto.on || !auto.turnEnabled) return keepDraft(() => run('/trigger await=true'));   // 后台不接管时没人接，交给 ST
+    auto.lastTurn = null; auto.blocked = null;
+    await keepDraft(() => autoDrive('normal'));
+    if (!absent || c.chat.length > length || ctx().chat !== c.chat) return;
+    // 未接通而后台这一轮没排出人：叫一位当面在场的（最近说过话的优先）
+    const group = currentGroup(c), here = inRoom(c), camera = cameraOf(c)?.avatar;
+    const ready = group.members.filter(a => a !== absent && a !== camera && !group.disabled_members?.includes(a) && here(a, c.chat.length));
+    const next = [...c.chat].reverse().map(m => m.original_avatar).find(a => ready.includes(a)) ?? ready[0];
+    if (next) { state.resumeAuto = null; await keepDraft(() => run(`/trigger await=true ${group.members.indexOf(next)}`)); }
+}
+async function contactHangup(call) {
+    const c = ctx();
+    if (!await leaveChar(call.name, true, true, call.avatar)) return false;
+    auto.remote.delete(call.avatar);
+    auto.pending.delete(call.avatar);
+    await markCall(c, 'hangup', call);
+    if (typeof applyStepOut === 'function') await applyStepOut(c);
+    await syncNow(true).catch(() => {});
+    return true;
+}
+// T275：发私信。一次发送落成两条玩家消息：私信在前，现场在后（占位句由程序写）。
+// 先把要等的做完、核对还在同一个聊天，然后连着放进两条、不再等待，渲染后只保存一次——要么都在，要么都不在。
+// 消息的样子照 ST 的 sendMessageAsUser（正则、宏、时间戳、事件）
+// parts：[{ avatar, words }] 一人一段；show：这次给谁看（头像）；quiet：悄悄；unseen：只有玩家看得见的动作
+async function sendDm(parts, { show = [], quiet = false, unseen = '' } = {}) {
+    const c = ctx(), group = currentGroup(c);
+    const list = parts.map(p => ({ ch: c.characters?.find(x => x.avatar === p.avatar), words: String(p.words ?? '').trim() })).filter(p => p.words);
+    if (!group || !list.length || list.some(p => !p.ch) || !contactIdle()) return false;
+    if (!stScript?.addOneMessage || !stRegex || !stTime) { globalThis.toastr?.warning('发送接口还没载入，刷新页面后再发。', 'RP：幕后'); return false; }
+    const box = document.querySelector('#send_textarea'), scene = String(box?.value ?? '').trim();
+    const set = value => { box.value = value; box.dispatchEvent(new Event('input', { bubbles: true })); };
+    const make = (text, extra) => ({ name: c.name1, is_user: true, is_system: false, send_date: stTime.getMessageTimeStamp(),
+        mes: stScript.substituteParams(stRegex.getRegexedString(text, stRegex.regex_placement.USER_INPUT)), extra: { isSmallSys: false, ...extra },
+        ...(stScript.user_avatar && stPowerUser?.power_user?.personas?.[stScript.user_avatar] ? { force_avatar: c.getThumbnailUrl?.('persona', stScript.user_avatar) } : {}) });
+    const id = c.uuidv4();
+    // 收件人就在现场、或正在和玩家通话：不掷骰、不走回信，照常接话
+    const away = ch => !(typeof inRoom === 'function' && inRoom(c)(ch.avatar, c.chat.length) || phoneCalls(c).some(x => x.avatar === ch.avatar));
+    const viewers = show.map(a => c.characters.find(x => x.avatar === a)).filter(Boolean).map(x => ({ avatar: x.avatar, name: x.name }));
+    const rows = list.map(({ ch, words }) => make(words, { rpeSourceId: c.uuidv4(), rp_vis: { from: c.name1, way: '消息', to: ch.name, toAvatar: ch.avatar, ...(quiet ? { quiet: true } : {}) },
+        rp_dm: { id, ...(away(ch) ? { roll: scene ? rollReply(Number(settings().dmReplyOdds)) : true } : { done: true }) } }));
+    if (typeof markSeen === 'function') for (const row of rows) markSeen([...c.chat, ...rows], row, c.chatMetadata?.rp_emergence?.sharing, avatar => typeof inRoom === 'function' && inRoom(c)(avatar, c.chat.length), () => c.uuidv4());
+    // 只有玩家看得见的动作：一楼隐藏楼，和私信同批
+    if (unseen.trim()) rows.push({ ...make(unseen.trim(), { rpeSourceId: c.uuidv4(), rp_dm_unseen: { id } }), is_system: true });
+    // 现场楼：玩家自己写的现场内容前面加一句占位。整条都是私信时不落现场楼，只给在场的人一句提示
+    const names = list.map(p => p.ch.name), here = viewers.map(p => p.name);
+    if (scene) rows.push(make(`${dmNoteText(names, { shown: quiet ? [] : here, quiet })}${scene}`, { rp_dm_note: { id, avatar: list[0].ch.avatar, name: list[0].ch.name, ...(list.length > 1 ? { to: list.map(p => ({ avatar: p.ch.avatar, name: p.ch.name })) } : {}), ...(quiet ? { quiet: true } : {}) } }));
+    if (ctx().chat !== c.chat) return false;
+    state.holdTurn = true;
+    const first = c.chat.length, held = box.value;
+    try {
+        if (scene) set('');
+        for (const row of rows) c.chat.push(row);
+        for (const [i, row] of rows.entries()) {
+            await eventSource.emit(eventTypes.MESSAGE_SENT, first + i);
+            stScript.addOneMessage(row);
+            await eventSource.emit(eventTypes.USER_MESSAGE_RENDERED, first + i);
+        }
+        auto.sent = null;   // 这几楼由下面叫人，后台断联时不交给酒馆
+        await c.saveChat?.();
+    } catch (error) {
+        // 放进去以后出错：撤掉这几条、还原输入框。尾部不是这几条（聊天切走了）就什么都不动
+        if (ctx().chat === c.chat && c.chat.length === first + rows.length && rows.every((row, i) => c.chat[first + i] === row)) {
+            c.chat.length = first;
+            rows.forEach((_, i) => document.querySelector(`#chat .mes[mesid="${first + i}"]`)?.remove());
+            if (scene) set(held + box.value);
+            await eventSource.emit(eventTypes.MESSAGE_DELETED, first);
+            await c.saveChat?.();   // 中途有别的监听存过盘的话，盘上也撤掉
+        }
+        throw error;
+    } finally { state.holdTurn = false; }
+    if (viewers.length) {
+        const meta = (c.chatMetadata.rp_emergence ??= {}), since = rows.findLast(r => !r.is_system).extra.rpeSourceId ??= c.uuidv4();
+        for (const { ch } of list) for (const v of viewers) {
+            giveShare(c.chat, ch.avatar, v, { since, newId: () => c.uuidv4(), fresh: rows.filter(r => dmPeerOf(r) === ch.avatar) });
+            shareWith(meta, ch.avatar, { ...v, by: since }, true);
+        }
+        meta.shareHint = { at: since, to: viewers, peer: names.join('、'), quiet, noted: !!scene && !quiet };
+        await c.saveChat?.();
+    }
+    if (c.chatMetadata) { (c.chatMetadata.rp_emergence ??= {}).lastDm = list[0].ch.avatar; await c.saveMetadata?.()?.catch?.(() => {}); }   // 发成了才记，下次选人排最前
+    await syncNow(true).catch(() => {});
+    // 混写：在场的人先接话，收件人最后回；整条私信给不在的人：直接叫他回。断联时用酒馆的触发
+    const near = list.filter(p => !away(p.ch));
+    const turns = scene ? [] : near.map(p => currentGroup(ctx())?.members.indexOf(p.ch.avatar) ?? -1).filter(at => at >= 0);
+    for (const at of turns) await keepDraft(() => run(`/trigger await=true ${at}`));   // 别人读不到内容，接不上：由收件人逐个接
+    if (!turns.length && (scene || near.length)) await (auto.unavailable ? keepDraft(() => run('/trigger await=true')) : continueScene());
+    // 私信这时已经发出去了，叫人出错不能报成“没发出去”
+    await replyDue()?.catch(error => globalThis.toastr?.warning(`对方回信没叫成：${String(error.message).slice(0, 100)}`, 'RP：幕后'));
+    return true;
+}
+// 给看的开关：{ 收件人头像: [正在看的读者] }
+function shareWith(meta, peer, viewer, on) {
+    meta.sharing = { ...meta.sharing, [peer]: [...(meta.sharing?.[peer] ?? []).filter(x => x.avatar !== viewer.avatar), ...(on ? [viewer] : [])] };
+}
+// 私信、来信楼下面的按钮：给在场的某人看；停止给看；遮住或放开某一条（value＝读者头像|楼编号）
+async function dmShow(pos, action, value = null) {
+    const c = ctx(), row = c.chat[pos], peer = row && dmPeerOf(row);
+    if (!peer || !contactIdle()) return false;
+    const meta = (c.chatMetadata.rp_emergence ??= {});
+    if (action === 'give') {
+        const ch = c.characters.find(x => x.avatar === value);
+        if (!ch) return false;
+        const viewer = { avatar: ch.avatar, name: ch.name }, last = c.chat.findLast(m => m.is_user && !m.is_system) ?? row;
+        const since = (last.extra ??= {}).rpeSourceId ??= c.uuidv4();
+        const by = row.extra.rpeSourceId ??= c.uuidv4();   // 发起楼＝被点的那条，删掉它就撤回
+        giveShare(c.chat, peer, viewer, { since, by, newId: () => c.uuidv4() });
+        if (!row.extra.rp_vis.seen?.[viewer.avatar]) setSeen(row, viewer.avatar, { name: viewer.name, on: !quietLine(c.chat, row), since, by });
+        shareWith(meta, peer, { ...viewer, by }, true);
+        // 2. 提示从点的这一刻算：末尾楼（没编号当场写）
+        const tail = c.chat.at(-1), at = (tail.extra ??= {}).rpeSourceId ??= c.uuidv4();
+        meta.shareHint = { at, to: meta.sharing[peer], peer: row.is_user ? row.extra.rp_vis.to : row.extra.rp_vis.from, quiet: quietLine(c.chat, row) };
+    } else if (action === 'stop') {
+        meta.sharing = { ...meta.sharing, [peer]: (meta.sharing?.[peer] ?? []).filter(x => value && x.avatar !== value) };
+        delete meta.shareHint;
+    } else {
+        const cut = String(value).indexOf('|'), avatar = String(value).slice(0, cut), line = c.chat.find(m => m.extra?.rpeSourceId === String(value).slice(cut + 1));
+        const entry = line?.extra?.rp_vis?.seen?.[avatar];
+        if (!entry) return false;
+        setSeen(line, avatar, { ...entry, on: !entry.on });
+    }
+    await c.saveChat?.();
+    await syncNow(true).catch(() => {});
+    contactPanel?.render();
+    return true;
+}
+// 点给看以后在场的人下一次接话时得到一句；悄悄给看、现场已经写明的，只给被给看的人
+function showHint(c, character, through) {
+    const hint = c.chatMetadata?.rp_emergence?.shareHint, from = hint ? c.chat.findIndex(m => m.extra?.rpeSourceId === hint.at) : -1;
+    if (from < 0 || from > through) return '';
+    const mine = hint.to.some(p => p.avatar === character.avatar);
+    if (!mine && (hint.quiet || hint.noted) || !inRoom(c)(character.avatar, through + 1)
+        || c.chat.slice(from + 1, through + 1).some(m => !m.is_user && !m.is_system && m.original_avatar === character.avatar)) return '';
+    return showNotice(hint.to.map(p => p.name), mine ? character.name : null, c.name1, hint.peer);
+}
+// 给看后他还没回过话：只有这一次带“被挡住”的提示
+function coveredDue(c, character) {
+    const by = c.chat.findLastIndex(m => Object.hasOwn(m.extra?.rp_vis?.seen ?? {}, character.avatar) && m.extra.rp_vis.seen[character.avatar].since);
+    const from = c.chat.findIndex(m => m.extra?.rpeSourceId === c.chat[by]?.extra.rp_vis.seen[character.avatar].since);
+    return from >= 0 && !c.chat.slice(from + 1, -1).some(m => !m.is_user && !m.is_system && m.original_avatar === character.avatar);
+}
+// 私信、来信楼下面要画的东西：没在看的在场者给“给甲看”；这段往来最后一条下面另有状态、遮住、停止
+function dmShowView() {
+    const c = ctx();
+    if (!settings().enabled || !state.chatKey || !currentGroup(c) || typeof inRoom !== 'function') return [];
+    const here = inRoom(c), people = (c.characters ?? []).filter(ch => !isCamera(ch) && currentGroup(c).members.includes(ch.avatar) && here(ch.avatar, c.chat.length)).map(ch => ({ avatar: ch.avatar, name: ch.name }));
+    const latest = new Map(c.chat.flatMap((m, pos) => !m.is_system && dmPeerOf(m) ? [[dmPeerOf(m), pos]] : []));
+    return c.chat.flatMap((m, pos) => {
+        const peer = m.is_system ? null : dmPeerOf(m);
+        if (!peer) return [];
+        const active = (c.chatMetadata?.rp_emergence?.sharing?.[peer] ?? []).filter(v => !v.by || c.chat.some(x => x.extra?.rpeSourceId === v.by)), last = latest.get(peer) === pos && active.length > 0;
+        const items = !last ? [] : active.flatMap(v => c.chat.filter(x => dmPeerOf(x) === peer && x.extra.rp_vis.seen?.[v.avatar]).map(x =>
+            ({ id: `${v.avatar}|${x.extra.rpeSourceId}`, text: (active.length > 1 ? `${v.name}：` : '') + String(x.mes ?? '').slice(0, 24), hidden: !x.extra.rp_vis.seen[v.avatar].on })));
+        return [{ pos, give: people.filter(p => p.avatar !== peer && !active.some(v => v.avatar === p.avatar)), watchers: last ? active : [], shown: last ? active.map(v => v.name) : [], open: last, items }];
+    });
+}
+// 该回信的逐个叫：拉进群、开口、回退都用进场那一套（enterChar）。他回完就不在场，玩家点“消息”回他之前不接话
+async function replyDue() {
+    const c = ctx();
+    for (const item of dueReplies(waitingReplies(c.chat, { expectProxy: statusActive(c) }))) {
+        if (ctx().chat !== c.chat || state.holdTurn || activeGeneration({ readOnly: true })) return;
+        auto.sent = null;
+        if (!await enterChar(item.name, item.avatar, { mode: 'remote', way: '消息', reply: true })) continue;
+        // 叫进来了却没写出回信：收回去，小字还在
+        if (!await messageDelivered(item.avatar, item.name, item.row.extra.rp_dm.id)) await leaveChar(item.name, true, 'sent', item.avatar);
+    }
+}
+// T277：对方等久了追加一条。提示给前台模型，走收件人回信那条路；他决定打住就撤掉这一楼
+async function followUp() {
+    const c = ctx(), group = currentGroup(c), last = c.chat?.at(-1);
+    // 只在一轮说完以后（最后一条是角色回复）；刚发出的两条还没落稳、正在生成、正在拨号时不追加
+    if (!settings().enabled || !state.chatKey || !group || !last || last.is_user || last.is_system
+        || state.holdTurn || state.contactBusy || state.following || c.is_group_generating || activeGeneration({ readOnly: true })) return;
+    state.following = true;
+    try {
+        if (!followThreads(c.chat).length) return;
+        let rows = [], scale = null;   // 读不到剧情时段（断联）就只按条数
+        try { const r = await api('timeline', { chatKey: state.chatKey }); rows = r.rows ?? []; scale = r.scale ?? null; } catch {}
+        if (ctx().chat !== c.chat || c.chat.at(-1) !== last) return;
+        const rowAt = pos => rows.findLast(r => r.pos <= pos) ?? null;
+        const busy = new Set([typeof auto === 'object' ? auto.ringing?.avatar : null, ...phoneCalls(c).map(x => x.avatar), ...dueReplies(waitingReplies(c.chat)).map(x => x.avatar)]);
+        const next = followNext(c.chat, x => { const a = rowAt(x.at), b = rowAt(c.chat.length - 1); return a && b ? partsBetween(a, b, scale?.parts ?? []) : 0; },
+            x => busy.has(x.avatar) || !group.members.includes(x.avatar) || !!c.chatMetadata.rpeManualMuted?.[x.avatar] || inRoom(c)(x.avatar, c.chat.length));
+        if (!next) return;
+        const prompt = followPrompt({ userName: c.name1, span: followSpan(rowAt(next.at), rowAt(c.chat.length - 1), scale), last: c.chat[next.at].mes });
+        const length = c.chat.length;
+        state.followNotice = { avatar: next.avatar, text: prompt };
+        try { if (!await enterChar(next.name, next.avatar, { mode: 'remote', way: '消息', reply: true })) return; }
+        finally { state.followNotice = null; }
+        const row = c.chat[length];
+        if (row && !row.is_user && followStop(row.mes)) {
+            // 打住：撤掉这一楼，记在他上一条之后的最后一楼上
+            await run(`/cut ${length}`);
+            const own = c.chat[next.at];   // 记在他自己那条上：末尾楼左滑换稿会丢
+            own.extra = { ...own.extra, rp_follow_stop: [...(own.extra?.rp_follow_stop ?? []), next.avatar] };
+            await c.saveChat?.();
+            await leaveChar(next.name, true, 'sent', next.avatar);
+        } else if (row && !row.is_user && String(row.mes ?? '').trim()) {
+            row.extra = { ...row.extra, rp_follow: true, ...(next.quiet ? { rp_vis: { from: next.name, fromAvatar: next.avatar, way: '消息', quiet: true } } : {}) };
+            await messageDelivered(next.avatar, next.name);
+        } else await leaveChar(next.name, true, 'sent', next.avatar);   // 空内容不落楼
+    } finally { state.following = false; render(); }
+}
+// 消息送到就算这次来访结束（LX04）：他发来的、回给玩家的都走这里。玩家点“消息”回他之前，他不接话、不算在场、读不到现场
+async function messageDelivered(avatar, name, replyTo = null) {
+    const c = ctx(), last = c.chat.at(-1);
+    if (!last || last.is_user || speakerOf(last, fallbackAvatar(c)) !== avatar) return false;
+    last.extra = { ...last.extra, rp_vis: last.extra?.rp_vis ?? { from: name, fromAvatar: avatar, way: '消息' }, ...(replyTo ? { rp_dm_reply: replyTo } : {}) };
+    if (typeof markSeen === 'function') markSeen(c.chat, last, c.chatMetadata?.rp_emergence?.sharing, a => typeof inRoom === 'function' && inRoom(c)(a, c.chat.length - 1), () => c.uuidv4());
+    await c.saveChat?.();
+    auto.remote?.delete(avatar);
+    // 按现有的离场收掉区间。走手动离场那条路，不记“没人理”
+    await leaveChar(name, true, 'sent', avatar);
+    await syncNow(true).catch(() => {});
+    return true;
+}
+// 代回那一行只加给知道这条私信的在场角色（发送时就在场的）
+function dmProxyAsk(c, character) {
+    if (!statusActive(c)) return '';
+    const names = waitingReplies(c.chat).filter(x => !x.quiet && x.avatar !== character.avatar && inRoom(c)(character.avatar, x.at)).map(x => x.name);
+    return names.length ? PROXY_PROMPT(names).replace('{{user}}', () => c.name1) : '';
+}
+// T277：点掉「你还没有回复」只收起小字，不算回应
+async function dismissUnread(pos) {
+    const c = ctx(), row = c.chat[pos];
+    if (!row) return;
+    row.extra = { ...row.extra, rp_follow_seen: true };
+    await c.saveChat?.();
+}
+// T278 拟稿：只要一段字，不落楼、不接话、不同步。返回 null＝没成（框里恢复原样由面板做）
+async function draftDm(avatar, name, hint = '') {
+    const c = ctx();
+    if (state.drafting || activeGeneration({ readOnly: true })) { globalThis.toastr?.warning('等当前生成结束再拟稿。', 'RP：幕后'); return null; }
+    const { chatKey, epoch } = state;
+    state.drafting = true;
+    try {
+        const out = cleanDraft(await c.generateRaw(draftRequest({ chat: c.chat, peer: avatar, name, userName: c.name1, persona: c.powerUserSettings?.persona_description ?? '',
+            outside: String(document.querySelector('#send_textarea')?.value ?? ''), hint,
+            preset: c.mainApi === 'openai' ? presetText(c.chatCompletionSettings, c.substituteParams) : '' })));
+        if (state.chatKey !== chatKey || state.epoch !== epoch || ctx().chat !== c.chat) { globalThis.toastr?.warning('聊天切换了，这次拟稿没用上。', 'RP：幕后'); return null; }
+        if (!out) { globalThis.toastr?.warning('拟稿没有内容，再点一次试试。', 'RP：幕后'); return null; }
+        return out;
+    } catch (error) {
+        globalThis.toastr?.warning(`拟稿没成：${String(error.message ?? error).slice(0, 100)}`, 'RP：幕后');
+        return null;
+    } finally { state.drafting = false; }
+}
+// T278 按钮改名和隐藏：只影响按钮上的字和显不显示，记在这个聊天的元数据里
+async function setContactButton(kind, change) {
+    const c = ctx(), all = ((c.chatMetadata.rp_emergence ??= {}).buttons ??= {}), next = { ...all[kind], ...change };
+    next.label = String(next.label ?? '').trim().slice(0, 12);
+    if (!next.label) delete next.label;
+    if (!next.hidden) delete next.hidden;
+    all[kind] = next;
+    await c.saveMetadata();
+    render();
+}
+// 小字上的两个按钮
+async function dmAnswer(avatar, how) {
+    const c = ctx(), item = waitingReplies(c.chat).find(x => x.avatar === avatar);
+    if (!item || !contactIdle()) return;
+    item.row.extra.rp_dm = { ...item.row.extra.rp_dm, ...(how === 'done' ? { done: true } : { asked: true }) };
+    await c.saveChat?.();
+    if (how !== 'done') await replyDue();
+}
+// 一次发送的几条里删了一条：问要不要一起删。按 id 找，改稿、左滑换了指纹也认得
+const dmBatch = m => m.extra?.rp_dm?.id ?? m.extra?.rp_dm_note?.id ?? m.extra?.rp_dm_unseen?.id ?? null;
+function dmPairs(c = ctx()) {
+    const count = new Map();
+    for (const m of c.chat ?? []) { const id = dmBatch(m); if (id) count.set(id, (count.get(id) ?? 0) + 1); }
+    return new Map(count);
+}
+async function dmPairDeleted() {
+    if (state.dmDeleting) return;
+    const c = ctx(), before = state.dmPairs ?? new Map();
+    state.dmPairs = dmPairs(c);
+    for (const [id, had] of before) {
+        const left = state.dmPairs.get(id) ?? 0;
+        if (had < 2 || left >= had || !left || !c.callGenericPopup || !c.deleteMessage) continue;
+        if (!await c.callGenericPopup('刚删掉的这条是和别的几条一起发的。其余的也一起删吗？', c.POPUP_TYPE?.CONFIRM ?? 2)) continue;
+        state.dmPairs.delete(id);
+        state.dmDeleting = true;
+        try { for (let at = c.chat.length - 1; at >= 0; at--) if (dmBatch(c.chat[at]) === id) await c.deleteMessage(at); }
+        finally { state.dmDeleting = false; state.dmPairs = dmPairs(c); }
+    }
+}
+on('MESSAGE_DELETED', () => dmPairDeleted().catch(() => {}));
+for (const name of ['CHAT_CHANGED', 'MESSAGE_SENT', 'USER_MESSAGE_RENDERED', 'MORE_MESSAGES_LOADED']) on(name, () => { state.dmPairs = dmPairs(); });
+
+function contactIdle() {
+    if (!state.contactBusy && !activeGeneration({ readOnly: true })) return true;
+    globalThis.toastr?.warning('等当前回复结束再操作电话。', 'RP：幕后');
+    return false;
+}
+// kind：answer 接通 | missed 未接通
+async function contactDial(avatar, kind) {
+    const c = ctx(), group = currentGroup(c), ch = c.characters?.find(x => x.avatar === avatar);
+    if (!group || !ch || !contactIdle()) return;
+    // 打给正在响铃的人：和点来电提示一样（不发输入框里的字，免得这句算进「没理」把来电先作废）
+    if (auto.ringing?.avatar === avatar) return keepDraft(() => autoAnswer(ch.name, kind !== 'missed' ? '接' : '不接', avatar));
+    state.contactBusy = true;
+    state.holdTurn = true;
+    state.resumeAuto = null;
+    try {
+        const calls = phoneCalls();
+        if (calls.some(x => x.avatar === avatar)) { globalThis.toastr?.info(`正在和${ch.name}通话。`, 'RP：幕后'); return; }
+        const here = presentAt(windowAnchors(c), avatar, c.chat.length, { ...(presenceOptions(c) ?? {}), remote: false });
+        if (here) { globalThis.toastr?.info(`${ch.name}就在这儿，不用打电话。`, 'RP：幕后'); return; }
+        (c.chatMetadata.rp_emergence ??= {}).lastCall = avatar;
+        await c.saveMetadata();
+        if (!await sendSceneText()) return;
+        if (kind === 'missed') {
+            await markCall(c, 'missed', { avatar, name: ch.name });
+            await syncNow(true).catch(() => {});
+            state.holdTurn = false;
+            await continueScene(avatar);
+            return;
+        }
+        for (const call of calls) if (!await contactHangup(call)) return;
+        await enterChar(ch.name, avatar, { mode: 'remote', way: '电话', dialed: true, ...(kind === 'out' ? { out: true } : {}) });
+    } finally { auto.sent = null; state.contactBusy = false; state.holdTurn = false; render(); }
+}
+// send：「发送并挂断」带上输入框里的话；回复下面的「挂断」不动输入框
+async function contactSendHangup(avatar, send = false) {
+    const call = phoneCalls().find(x => x.avatar === avatar);
+    if (!call || !contactIdle()) return;
+    state.contactBusy = true;
+    state.holdTurn = true;
+    state.resumeAuto = null;
+    try {
+        const sent = send && !!String(document.querySelector('#send_textarea')?.value ?? '').trim();
+        if ((!send || await sendSceneText()) && await contactHangup(call) && sent) {
+            state.holdTurn = false;
+            await continueScene(call.avatar);
+        }
+    } finally { auto.sent = null; state.contactBusy = false; state.holdTurn = false; render(); }
+}
+// 按钮要画的东西；不是群聊、没接入＝不画
+function contactView() {
+    const c = ctx(), group = currentGroup(c);
+    if (!settings().enabled || !state.chatKey || !group || !Array.isArray(c.chat)) return null;
+    // 只列群成员和名册里在用的卡；名册里标了「不用」的一律不列
+    const cast = new Map((state.boardCast ?? []).map(p => [p.avatar, p])), members = new Set(group.members);
+    const last = c.chatMetadata?.rp_emergence?.lastCall;
+    const people = (c.characters ?? []).filter(ch => !isCamera(ch) && ch.name !== c.name1
+        && (cast.has(ch.avatar) ? inUse(cast.get(ch.avatar)) : members.has(ch.avatar)))
+        .map(ch => ({ avatar: ch.avatar, name: ch.name })).sort((a, b) => Number(b.avatar === last) - Number(a.avatar === last));
+    const calls = phoneCalls(c), tail = c.chat.at(-1);
+    const reply = tail && !tail.is_user && !tail.is_system ? calls.find(x => x.avatar === speakerOf(tail, fallbackAvatar(c))) ?? null : null;
+    const owed = typeof waitingReplies === 'function' ? waitingReplies(c.chat, { expectProxy: statusActive(c) }) : [];
+    const unread = typeof followThreads === 'function' ? followThreads(c.chat).filter(x => !x.stopped && !x.seen) : [];
+    const near = typeof inRoom === 'function' ? people.filter(p => group.members.includes(p.avatar) && inRoom(c)(p.avatar, c.chat.length)) : [];
+    const lastDm = c.chatMetadata?.rp_emergence?.lastDm;
+    return { here: near, people, names: c.chatMetadata?.rp_emergence?.buttons ?? {}, messageOrder: [...people].sort((a, b) => Number(b.avatar === lastDm) - Number(a.avatar === lastDm)).map(p => p.avatar),
+        call: calls.at(-1) ?? null, reply, replyAt: c.chat.length - 1, owed: owed.map(x => ({ avatar: x.avatar, name: x.name, unsure: x.unsure })),
+        unread: unread.map(x => ({ avatar: x.avatar, name: x.name, pos: x.at })) };
+}
+const contactPanel = typeof createContactPanel === 'function' ? createContactPanel({ document: globalThis.document, view: contactView, dial: contactDial, hangup: contactSendHangup, send: sendDm, draft: draftDm, stopDraft: () => ctx().stopGeneration?.(), answer: dmAnswer, dismiss: dismissUnread, shows: dmShowView, share: dmShow, escapeHtml }) : null;
+
 // 镜头写完了：问让不让他进场
 async function setUpCamera() {
     const c = ctx(), group = currentGroup(c);
@@ -6870,7 +7487,7 @@ async function setUpCamera() {
     render();
 }
 // 消息重新画过（新消息、往上翻加载更多、改稿）：日历按钮补上，标签按手上的重画
-for (const name of ['CHARACTER_MESSAGE_RENDERED', 'USER_MESSAGE_RENDERED', 'MORE_MESSAGES_LOADED', 'CHAT_CHANGED']) on(name, () => setTimeout(() => { addDayButtons(); drawDays(); }, 0));
+for (const name of ['CHARACTER_MESSAGE_RENDERED', 'USER_MESSAGE_RENDERED', 'MORE_MESSAGES_LOADED', 'CHAT_CHANGED']) on(name, () => setTimeout(() => { addDayButtons(); drawDays(); if (typeof contactPanel === 'object') contactPanel?.render(); }, 0));
 
 // 打字时预跑（D-100：前台速度）：停下来 2.5 秒，把草稿递给后台先配词、替在场的人组装；发出去的和草稿一样，轮到谁开口时就不用等。
 // 斜杠命令不算；后台一轮至多预跑两份草稿。
@@ -7325,7 +7942,7 @@ async function settleCutMutes(c, pending, here) {
     for (const avatar of pending.avatars) {
         if (!here() || !localHead(c)) return;
         if (!group?.members?.includes(avatar)) continue;
-        const mute = !!c.chatMetadata.rpeManualMuted?.[avatar] || knownAwayAt(c, avatar);
+        const mute = !!c.chatMetadata.rpeManualMuted?.[avatar] || knownAwayAt(c, avatar) || (typeof stepOutMembers === 'function' ? stepOutMembers(c) : []).includes(avatar);
         if (!!group.disabled_members?.includes(avatar) !== mute) await setMemberMuted(avatar, mute);
         if (!!group.disabled_members?.includes(avatar) !== mute) throw Error('截断后的静音核实失败');
     }
@@ -7374,9 +7991,9 @@ async function reconcileBoardState() {
     const covered=id=>Object.values(journal).some(r=>r.applied&&!r.undone&&r.takesOver?.includes(id));
     try{
         // 系统为自动准备解过的静音：叠好以后此刻不在、这次准备也不算了（没别的准备还撑着）就还原；此刻在场就解除。她手动静音的、旧账冻住的不碰
-        const anchorsNow=windowAnchors(c),optsNow=presenceOptions(c)??{};
+        const anchorsNow=windowAnchors(c),optsNow=presenceOptions(c)??{},outside=typeof stepOutMembers === 'function' ? stepOutMembers(c) : [];
         for(const {e,r,at} of automatic){
-            if(blocked.has(e.avatar)||!r.muteOwned||r.muteRelinquished||c.chatMetadata.rpeManualMuted?.[e.avatar]||group.members.indexOf(e.avatar)<0)continue;
+            if(outside.includes(e.avatar)||blocked.has(e.avatar)||!r.muteOwned||r.muteRelinquished||c.chatMetadata.rpeManualMuted?.[e.avatar]||group.members.indexOf(e.avatar)<0)continue;
             const present=presentAt(anchorsNow,e.avatar,c.chat.length,optsNow),disabled=!!group.disabled_members?.includes(e.avatar);
             if(!present&&at==null&&!disabled&&!automatic.some(x=>x.e.avatar===e.avatar&&x.at!=null&&x.r.muteOwned&&!x.r.muteRelinquished)){
                 await setMemberMuted(e.avatar,true);
@@ -7395,7 +8012,7 @@ async function reconcileBoardState() {
         const seen=state.boardMarked?.chatKey===chatKey?state.boardMarked.avatars:new Set();
         state.boardMarked={chatKey,avatars:marked};
         const touched=[...new Set([...marked,...seen])].filter(a=>group.members.includes(a)&&!c.chatMetadata.rpeManualMuted?.[a]&&!state.entering?.has(a)
-            &&!blocked.has(a)&&(marked.has(a)||!automatic.some(x=>x.e.avatar===a&&x.at!=null)));
+            &&!outside.includes(a)&&!blocked.has(a)&&(marked.has(a)||!automatic.some(x=>x.e.avatar===a&&x.at!=null)));
         if(touched.length){
             let sysMuted=[];
             if(state.sysMuteTrack&&group.id!=null)try{const l=await api('sys-muted',{groupId:String(group.id)});if(Array.isArray(l?.avatars))sysMuted=l.avatars;}catch{}
@@ -7416,7 +8033,9 @@ async function reconcileBoardState() {
         if(Number.isInteger(confirmed?.floor))for(const w of marks){
             const wantState=({'在场':'present','远程':'remote','不在':'absent','外头':'absent'})[w.status];
             // 这条标记以后已经记过一条（不管眼下有效没有，改稿会让它暂时失效）就不再记，同原来「纠正账里有这条就不重记」
+            // T272：远程标记以后他已经离场（挂断）也不再补记——电话改消息不写新记录，不拦的话挂断以后又被记回远程
             if(!wantState||w.pos<confirmed.floor||marks.some(m=>m.avatar===w.avatar&&m.pos>w.pos)
+                ||wantState==='remote'&&confirmed.view?.byAvatar?.[w.avatar]?.changes.some(x=>x.at>w.pos&&x.state==='absent')
                 ||c.chat.slice(w.pos).some(m=>(m?.extra?.rpePresence??[]).some?.(e=>e?.source==='manual'&&e.avatar===w.avatar)))continue;
             await recordManual({avatar:w.avatar,name:w.name},wantState);
         }
@@ -7459,7 +8078,7 @@ async function recoverOpeningMuted(valid = () => true) {
     const recovered=c.chatMetadata.rpeMuteRecovery??={};
     const frozen=frozenBoardAvatars(c.chatMetadata);
     for(const avatar of [...owned]){
-        if(frozen.has(avatar))continue;
+        if(frozen.has(avatar)||(typeof stepOutMembers === 'function' ? stepOutMembers(c) : []).includes(avatar))continue;
         const p=board.people?.find(p=>p.avatar===avatar);
         if(!p||!['present','remote'].includes(p.status)||c.chatMetadata.rpeManualMuted?.[avatar])continue;
         const at=group.members.indexOf(avatar);if(at<0)continue;

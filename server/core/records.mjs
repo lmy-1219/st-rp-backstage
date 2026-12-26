@@ -1,6 +1,6 @@
 import { freshChain, memberReaderKind } from './store.mjs';
 import { sameText } from '../extension/source-valid.mjs';
-import { callAudienceOf, isPrivate, visibilityTag, visOf, visibleTo } from './visibility.mjs';
+import { callAudienceOf, dmReaches, isPrivate, visibilityTag, visOf, visibleTo } from './visibility.mjs';
 import { activeRoster, isCard, isSelfLabel } from '../extension/sync.mjs';
 import { decodeOutput, parseOutput } from './extract-output.mjs';
 import { SITUATION_RECIPIENT, programMissedMenu, sourceRows, sourceProjection, presenceOpts, presentIn } from './landing.mjs';
@@ -565,7 +565,19 @@ export function openRecords(db) {
     // 窗口当前看得见的记录（消息还在序列里的）。带上出处位置。
     // 对账以后每条还带：closed_by（被看得见的"了结"或"回答"关上了：{id, pos}）、superseded_by（被看得见的"改掉"换掉了，以后不算数）。
     // 被改掉的默认不给（那一格、规划、账本都只拿活着的）；all=true 时连它们一起给（面板上划线显示）。
-    function visible(chatKey, { status = 'ok', type = null, all = false, rawBasis = false, through = null } = {}) { return memo('visible', `${chatKey}|${status}|${type ?? ''}|${all ? 1 : 0}|${rawBasis ? 1 : 0}|${through ?? ''}`, () => readVisible(chatKey, { status, type, all, rawBasis, through }), a => [...a]); }
+    // T275：记在玩家私信楼上的记录默认不给。参数同 store.currentMessages：reader＝他本人的材料，includePrivate＝记账和玩家自己看的
+    let dmFloors = () => null;
+    const setPrivateFloors = read => { dmFloors = read; };
+    function visible(chatKey, { reader = null, includePrivate = false, ...options } = {}) {
+        const rows = visibleAll(chatKey, options), dm = includePrivate ? null : dmFloors(chatKey);
+        if (!dm?.size) return rows;
+        const shown = floor => !!reader && floor.shownTo.some(x => x.avatar === reader.avatar && x.from <= (options.through ?? Infinity));
+        // 玩家私信楼（own）：收件人或给看的人。角色来信楼（own 为空）：照知情读，只是被给看的人在给看那一刻之前不算
+        const early = floor => !!reader && floor.shownTo.some(x => x.avatar === reader.avatar) && !shown(floor);
+        return rows.filter(r => { const floor = dm.get(r.fp); return !floor || (floor.own ? !!reader && floor.own.some(to => dmReaches(to, reader)) || shown(floor) : !early(floor)); })
+            .map(r => { const floor = dm.get(r.fp); return floor && shown(floor) && reader.name ? { ...r, audience: [...new Set([...r.audience, reader.name])] } : r; });
+    }
+    function visibleAll(chatKey, { status = 'ok', type = null, all = false, rawBasis = false, through = null } = {}) { return memo('visible', `${chatKey}|${status}|${type ?? ''}|${all ? 1 : 0}|${rawBasis ? 1 : 0}|${through ?? ''}`, () => readVisible(chatKey, { status, type, all, rawBasis, through }), a => [...a]); }
     const eventOriginal = (chatKey, through) => memo('event_original', JSON.stringify([chatKey, through]),
         () => readVisible(chatKey, { through, all: true, original: true }));
     function groupEvidence(chatKey, through) {
@@ -687,7 +699,7 @@ export function openRecords(db) {
     }
     function writeEventGroups({ store, chatKey, declarations, confirmations, deliveries }, accepted) {
         if (!accepted.length) return;
-        const messages = store.currentMessages(chatKey);
+        const messages = store.currentMessages(chatKey, { includePrivate: true });   // T275：记账读原样
         const byPos = new Map(messages.map(message => [message.pos, message]));
         const chat = store.requireChat(chatKey);
         const members = JSON.parse(chat.members || '[]');
@@ -900,14 +912,14 @@ export function openRecords(db) {
 
     // 还开着的想法：看得见的"想法"里，没被看得见的"了结"（或"回答"）对应上的；还有讲到一半停下的"说"（unfinished，讲完了由"了结"关上）、
     // 说定了要办的"说"（约定，N-268：办了、不办了、改了、没办成都由"了结"关上）。被"改掉"的也不算开着。
-    function openIdeas(chatKey, { through = null } = {}) {
-        const told = visible(chatKey, { type: '说', through }).filter(r => r.unfinished || r.promise);
-        return [...visible(chatKey, { type: '想法', through }), ...told].filter(r => !r.closed_by).sort((a, b) => a.pos - b.pos || a.id - b.id);
+    function openIdeas(chatKey, { through = null, reader = null, includePrivate = false } = {}) {
+        const told = visible(chatKey, { type: '说', through, reader, includePrivate }).filter(r => r.unfinished || r.promise);
+        return [...visible(chatKey, { type: '想法', through, reader, includePrivate }), ...told].filter(r => !r.closed_by).sort((a, b) => a.pos - b.pos || a.id - b.id);
     }
 
     // 还没答的问题和要求（待办的说、做；约定另算）：最近 window 条里的、没被关上的。
-    function openTodos(chatKey, { lastPos = null, window = 150, through = null } = {}) {
-        return visible(chatKey, { through }).filter(r => r.todo && ['说', '做'].includes(r.type) && !r.promise && !r.unfinished && !r.closed_by && (r.todo_kind === 'action' || lastPos == null || lastPos - r.pos <= window));
+    function openTodos(chatKey, { lastPos = null, window = 150, through = null, reader = null, includePrivate = false } = {}) {
+        return visible(chatKey, { through, reader, includePrivate }).filter(r => r.todo && ['说', '做'].includes(r.type) && !r.promise && !r.unfinished && !r.closed_by && (r.todo_kind === 'action' || lastPos == null || lastPos - r.pos <= window));
     }
 
     function jobs(chatKey, limit = 20) {
@@ -953,10 +965,11 @@ export function openRecords(db) {
                 return i < 0 ? null : existing.splice(i, 1)[0];
             };
             // 重核拿到的行认不出回包是否修补过，回到存下的原始输出上看；收件依据以这次重核为准，不沿用旧值。
+            // 联系经过（reach 里的对象）同样整批不采用；名字照旧保留。
             const storedRaw = q('select raw from extract_jobs where id = ?').get(jobId)?.raw;
             let repaired = false;
             try { repaired = storedRaw != null && decodeOutput(storedRaw).repaired; } catch {}
-            const values = (r, status, reason) => valuesOf(storyId, jobId, repaired ? { ...r, receiptClaim: null } : r, status, reason);
+            const values = (r, status, reason) => valuesOf(storyId, jobId, repaired ? { ...r, receiptClaim: null, reach: r.reach?.startsWith('{') ? null : r.reach } : r, status, reason);
             const insert = insertRecord();
             const update = q(`update records set ${COLUMNS.split(',').map(c => `${c.trim()} = ?`).join(', ')} where id = ?`);
             const unchanged = new Set(), keepLinks = new Map();
@@ -1127,5 +1140,5 @@ export function openRecords(db) {
         q('update chats set extract = ? where key = ?').run(on ? 1 : 0, chatKey);
     }
 
-    return { refusalBase, refusalSnapshot, eventGroups, eventGroupClaims, eventArrangements, eventArrangementWithdrawals, eventCorrections, correctEvent, eventCorrectionVersion, eventCorrectionHistory, hasRefusalBases, setRefusalBasisWriter, sourceDiagnostics: chatKey => sourceRows(db, chatKey).rejected, sourceRecord, setSourceLive, setPromise, correct, isDone, startJob, setServed, failJob, finishJob, replaceJobRecords, spentToday, spentTodayOn, logAssemble, assembleCalls, visible, openIdeas, openTodos, jobs, failures, recentFailures, skipped, unskip, skip, retireDerived, setKeys, setWide, setExtract, addDerived, seedsAt, retire, moveDerived };
+    return { setPrivateFloors, refusalBase, refusalSnapshot, eventGroups, eventGroupClaims, eventArrangements, eventArrangementWithdrawals, eventCorrections, correctEvent, eventCorrectionVersion, eventCorrectionHistory, hasRefusalBases, setRefusalBasisWriter, sourceDiagnostics: chatKey => sourceRows(db, chatKey).rejected, sourceRecord, setSourceLive, setPromise, correct, isDone, startJob, setServed, failJob, finishJob, replaceJobRecords, spentToday, spentTodayOn, logAssemble, assembleCalls, visible, openIdeas, openTodos, jobs, failures, recentFailures, skipped, unskip, skip, retireDerived, setKeys, setWide, setExtract, addDerived, seedsAt, retire, moveDerived };
 }
