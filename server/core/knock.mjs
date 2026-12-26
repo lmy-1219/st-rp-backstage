@@ -37,6 +37,8 @@ export const wayOf = w => (/电话|来电|通话/.test(w ?? '') ? '电话' : /�
 // 明说了不理：这一小句点了他、或者说的是那个东西（手机、门），又带这些字眼
 const IGNORE = /没理|不理|没搭理|不搭理|无视|懒得|没回(?!头)|不回(?!头)|没接|不接|不开门|没开门|不去开|没去开|不应|没应|装没听见|当没看见|当没听见|没看|不看|关掉|按掉|挂掉|静音|扣下|翻过去|放回|让[他她]等/;
 const MEDIUM = /手机|终端|电话|来电|消息|短讯|短信|屏幕|门|敲门|门铃|铃/;
+// 只认独立的短句，最后一句明确的拒绝或邀请作准。
+const ENTRY_REPLY = /(?:^|[，,。！？!?；;：:\n…])\s*[“「『"]?(?:(别进来|不要进来|不许进来|不准进来)|请进(?:来)?|进来(?:吧)?|开门|把门打开)\s*(?=[”」』"]?\s*(?:$|[。！!…]))/g;
 // 回应的动作，按方式分
 const ACT = {
     电话: /接起|接通|接听|接了(?:电话|起来|通话)|接电话|按下接听|按了接听|划开接听|点了接听|拿起(?:电话|终端|手机)|回拨|打回去|拨回去|拨了回去|按了接通/,
@@ -47,7 +49,8 @@ const GENERIC = /回应|应声|答道|答了|回了一?声|回话/;
 
 /**
  * 玩家这句算不算回应他。text 玩家这句；who 他的名字；aliases 他的又名；opts：{ way 他怎么来的（电话／消息／上门）, lastSpeaker 上一条是谁说的,
- * others 在场别人的名字（含又名）, userName }。返回 { responded, sure, why }：sure 为 false 的认不出（当场问一次便宜模型是 1b 的事）。
+ * others 在场别人的名字（含又名）, userName }。返回 { responded, sure, why }，明确拒绝进门另带 refusedEntry。
+ * sure 为 false 的认不出（当场问一次便宜模型是 1b 的事）。
  */
 export function respondedTo(text, who, aliases = [], { way = null, lastSpeaker = null, others = [], userName = null } = {}) {
     const s = String(text ?? '');
@@ -56,6 +59,11 @@ export function respondedTo(text, who, aliases = [], { way = null, lastSpeaker =
     const otherCalls = (others ?? []).flat().filter(Boolean).map(String).filter(c => !calls.includes(c) && c !== userName);
     const w = wayOf(way);
     const clauses = s.split(CLAUSE).map(c => c.trim()).filter(Boolean);
+    if (w === '上门' && !mentions(s, otherCalls)) {
+        const replies = [...s.matchAll(ENTRY_REPLY)];
+        if (replies.at(-1)?.[1]) return { responded: false, sure: true, refusedEntry: true, why: '玩家明说了不让进' };
+        if (replies.some(reply => reply[1])) return { responded: true, sure: true, why: '玩家改口请进' };
+    }
     // 1. 明说了不理他：这一小句点了他、或者说的是那个东西（手机、门）
     if (clauses.some(c => IGNORE.test(c) && (mentions(c, calls) || MEDIUM.test(c)))) return { responded: false, sure: true, why: '玩家明说了不理' };
     // 2. 点了他的名
@@ -119,9 +127,11 @@ export function knockState(knock, { messages = [], knocks = [], userName = null,
     for (const m of sorted.filter(x => x.pos > msg.pos)) {
         if (m.is_user) {
             const key = `${m.pos}:${m.fp}`;
-            const r = Object.prototype.hasOwnProperty.call(verdicts, key)
-                ? { responded: !!verdicts[key], sure: true, why: verdicts[key] ? '便宜模型判了是在回他' : '便宜模型判了不是' }
-                : respondedTo(m.text, knock.who, calls, { way, lastSpeaker, others, userName: user });
+            let r = respondedTo(m.text, knock.who, calls, { way, lastSpeaker, others, userName: user });
+            if (r.refusedEntry) return done('作废', r.why, m);
+            if (Object.prototype.hasOwnProperty.call(verdicts, key)) {
+                r = { responded: !!verdicts[key], sure: true, why: verdicts[key] ? '便宜模型判了是在回他' : '便宜模型判了不是' };
+            }
             if (r.responded) return done('进场', r.why, m);
             if (moved(m)) return done('作废', '换了时段', m);
             // 场合不合适（亲密戏、打着）：这句不算他没回，他候着；认不出的也不拿去问

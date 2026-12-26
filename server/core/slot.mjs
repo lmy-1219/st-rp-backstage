@@ -46,20 +46,21 @@ import { keepWay, wayOnly } from './fresh.mjs';
 import { factionLedger, factionSlotLines, factionBrief, nameResolver, samePerson } from './factions.mjs';
 import { situationReader, situationNow, dueEchoes, moveLive, situationPrompt, deliverDue, situationSlotLines, situationBrief, repLines, situationAftermathCheck, situationRecipients } from './situation.mjs';
 import { closeness, roleOf, BOND_DEFAULT, mentionedIn, resolveIdentity, sameIdentity, messageIsPerson } from './cast.mjs';
-import { slotLines, sameName, reserveOpen, toText as setupText, backstoryText, staleBackstory, heldBackstory, activeIntimate, checkIntimate } from './setup.mjs';
+import { slotLines, sameName, reserveOpen, toText as setupText, splitReserve, reserveLabel, backstoryText, staleBackstory, heldBackstory, activeIntimate, checkIntimate } from './setup.mjs';
 import { heldLines, activeLeaks, withSecretLeaks, secretLeakLines, effectivePlanNode, nodeContext, nodeProjection, correctionRev } from './held.mjs';
 import { STAGE_RECEIPT } from './stage-receipt.mjs';
-import { openingLines, bodyRows, OPEN_SCENE } from './opening.mjs';
+import { openingLines, bodyRows, OPEN_SCENE, SEED } from './opening.mjs';
 // 规划简报里的主角团、还没下文的口子（章程 K1）
 import { crewTies } from './relations.mjs';
-import { openGaps, CLOSE_UNITS, intimatePair, responseResultLine, responseSummary, hasScopedResponse } from './planner.mjs';
-import { toText as relationsText } from './relations.mjs';
+import { openGaps, CLOSE_UNITS, intimatePair, responseResultLine, responseSummary, hasScopedResponse, knownNote, planEventLines, mindCells } from './planner.mjs';
+import { sharedNote } from './prep.mjs';
+import { toText as relationsText, planRoster } from './relations.mjs';
 import { normalizeRelations, slotLines as relationLines, leaderOf, followersOf, personOf, givesWork, giverLine, mentionLines, currentRelations } from './relations.mjs';
 import { pickSeed, seedLines, storyYear } from './world.mjs';
 import { verificationSnapshot, selectVerification, deliveryVerified, retryKnob, evaluationState, saveEvaluation, signalEvaluation, planningDecision, beatsInPeriod, evaluationBasis, commitVerification, verificationAgenda, firstVerificationDue, verificationMaterial, exhaustedSupply, askableAgenda, classifySupply, supplyVerdict, verificationSpent, EXPIRY_REVIEW, expiryNeedsVerification } from './planner.mjs';
 import { hasOnlyExclusiveResponse, OFFER_HOLD_SPAN } from './menu-evidence.mjs';
 import { picksOf } from './guide.mjs';
-import { SIGN_PICKS_MAX, NOW_MOTIF, placesIn, buildBrief, needsPlan, stepPocket, stackedHere, reachedFor, awaitingExtract, AWAIT_SPAN, pocketLines, respondLines, shownLines, priorIntentNote, knowLine, knownOnly, sinkLines, storyDigest, WORLD, OFFSCREEN_FIT, entryOf, nearPlace, atEventPlace, timePassed, offscreenLines, errandLines, entryProjection, ifSunkOf, expiredPocket, premiseGone, storyLayers, layerNote, briefBlocks, BRIEF_CHARS, BRIEF_SHARES, UNSQUEEZED, categoryCounts, draggingLines, overdueAhead, LOOKBACK_PLANS } from './planner.mjs';
+import { SIGN_PICKS_MAX, NOW_MOTIF, placesIn, buildBrief, needsPlan, stepPocket, stackedHere, reachedFor, awaitingExtract, AWAIT_SPAN, pocketLines, respondLines, shownLines, priorIntentNote, knowLine, knownOnly, sinkLines, storyDigest, WORLD, OFFSCREEN_FIT, entryOf, nearPlace, atEventPlace, timePassed, offscreenLines, errandLines, entryProjection, ifSunkOf, expiredPocket, premiseGone, storyLayers, layerNote, briefBlocks, briefPrep, BRIEF_CHARS, BRIEF_SHARES, UNSQUEEZED, categoryCounts, draggingLines, overdueAhead, LOOKBACK_PLANS } from './planner.mjs';
 import { foldState, stateLines, herOwnOnly, stateCleared, stateRead } from './state.mjs';
 import { clockNow, dateIn, dayNumber, weekdayIndex, PARTS, timeTag, historyTime } from './timeline.mjs';
 import { confirmedDayFor as sharedConfirmedDayFor, nameFinder, promiseDependency, scaleFor, timeMarksFor, timelineFor as sharedTimelineFor } from './plan-fulfillment.mjs';
@@ -2256,6 +2257,8 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
     const scenePlace = pocketScenePlace(store, chatKey, board, menuMessages);
     const skipNotices = new Set();
     let skipBlock = null;
+    // T283：为某件事登门、还没开过口（左滑重写时他那条不算）——进场记录上记着是哪件
+    const visitFirst = !camera && scene.arr?.visitItem != null && !scene.spoke && !isRemote(scene.arr.how) && lastPos - scene.arr.at <= ARRIVAL_SPAN ? scene.arr.visitItem : null;
     const menuLines = () => drama && store.menuOf ? menuFor(store, chatKey, { records, isCarded: who => !!cardOf(who), speaker: camera ? CAMERA_NAME : name, camera, present, recentUser, userName, today, start: historyTimeline.start, dayOf, firm: { today, dayOf }, at: lastPos, passive: passiveUser(messages), record: planner?.record !== false, carry, followers: who => (rel ? followersOf(rel, who, rosterNames) : []), face: who => roleOf(roster, who)?.role === '新面孔', stranger: strangerCall(roster, messages),
         faceCard: who => (e => !!e && String(e.avatar).startsWith('face:') && inUse(e))(roleOf(roster, who)),
         giver: who => (p => (givesWork(p) ? giverLine(p, priceOf) : null))(rel ? personOf(rel, who, rosterNames) : null),
@@ -2282,6 +2285,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
         },
         // 不在场的有卡的人牵头的那件：镜头不替他演，也不在这儿递——它在门的名单里（door.mjs），他来了自己拿出来
         arrive: camera ? () => {} : null,
+        visitItem: visitFirst,
         project: guard.candidate, skipNotices, arrangementOf }) : [];
     // 玩家交代跳过的一段（skip.mjs，章程 G1）：空白过后头一个开口的人多一块"这段时间"——纯程序拼，只给这一回（按消息认：他这条删了就再给）。
     // 旁白拿全部；有卡的人只拿他知道的：他自己办到哪儿、他找过没人应的、"世界"那边的、外面看得到的、他有份的约定
@@ -2470,6 +2474,7 @@ function extrasFor(store, records, { chatKey, speaker, speakerName, anchor = nul
             const remoteRecipient = recipientRemote(board, name, (a, b) => sameName(a, b, rosterNames));
             for (const { event, lead } of notice) {
                 if (optionalWaitBlocked(event) || optionalWaitBlocked(lead)) continue;
+                if (visitFirst != null && lead.id !== visitFirst && resolveIdentity(activeRoster(roster), { name: lead.who }).person?.avatar === scene.person?.avatar) continue;
                 if (remoteRecipient && lead.who !== name) continue;
                 if (lead.who === WORLD && !camera && !present.some(n => sameName(n, name, rosterNames))) continue;
                 if (lead.who !== WORLD && !(camera ? !cardOf(lead.who) && present.some(n => sameName(n, lead.who, rosterNames)) : sameName(name, lead.who, rosterNames))) continue;
@@ -4434,7 +4439,7 @@ function menuGoer(m, { speaker, named, same }) {
     return names.some(s => s === speaker || (named(s).filter(n => same(n, s)).length === 1 && same(s, speaker)));
 }
 
-export function menuFor(store, chatKey, { records = null, isCarded = () => false, scene = '', partAt = () => null, awaySince = () => false, speaker, present, recentUser, userName, today, start = null, dayOf = null, firm = null, at = 0, passive = false, record, carry = null, followers = () => [], giver = () => null, face = () => false, faceCard = () => false, player = [], hold = null, keep = () => false, stranger = () => null, named = () => [], same = () => false, camera = false, carded = () => false, arrive = null, board = null, speakerRow = null, wentOff = null, anchorAt = null, anchorMsg = null, upto = null, given = null, project = null, skipNotices = new Set(), selection = null, speakerAvatar = null, anchor = null, arrangementOf = () => null }) {
+export function menuFor(store, chatKey, { records = null, isCarded = () => false, scene = '', partAt = () => null, awaySince = () => false, speaker, present, recentUser, userName, today, start = null, dayOf = null, firm = null, at = 0, passive = false, record, carry = null, followers = () => [], giver = () => null, face = () => false, faceCard = () => false, player = [], hold = null, keep = () => false, stranger = () => null, named = () => [], same = () => false, camera = false, carded = () => false, arrive = null, board = null, speakerRow = null, wentOff = null, anchorAt = null, anchorMsg = null, upto = null, given = null, project = null, skipNotices = new Set(), selection = null, speakerAvatar = null, anchor = null, arrangementOf = () => null, visitItem = null }) {
     // 在同一条上换了个人开口：前一个人那一步（他那条回复删了）不算，那件回到之前那一步（store.menuOf）
     const allowed = intimateAllowed(store, records, chatKey, { present });
     const uptoMsgs = upto ?? store.currentMessages?.(chatKey) ?? [];
@@ -4453,7 +4458,9 @@ export function menuFor(store, chatKey, { records = null, isCarded = () => false
         menu: allMenu, messages: uptoMsgs, anchor, board, place: scene,
         reader: speakerAvatar ?? speakerRow?.avatar, readerName: camera ? userName : speaker, camera,
     });
-    const menu = allMenu.filter(m => !hide(m) && (m.purpose !== '亲密' || (!camera && m.who === speaker && isCarded(m.who) && allowed(m)))).filter(contact);
+    // 他为某件事登门后的头一回开口（T283，visitItem）：他自己另外牵头的事这一轮不给，留在口袋里；引他来的那件失效了也不拿别的顶
+    const otherOfHis = m => visitItem != null && m.id !== visitItem && resolveIdentity(activeRoster(roster), { name: m.who }).person?.avatar === (speakerAvatar ?? speakerRow?.avatar);
+    const menu = allMenu.filter(m => !hide(m) && !otherOfHis(m) && (m.purpose !== '亲密' || (!camera && m.who === speaker && isCarded(m.who) && allowed(m)))).filter(contact);
     if (!menu.length) return [];
     const node = focusNodeFor(store, chatKey);
     // 交给他的这一步：挂在被回的那条上，等他这条回复（store.menuOf 的 pending）
@@ -4723,7 +4730,7 @@ export function menuFor(store, chatKey, { records = null, isCarded = () => false
                     if (record && !redo(pocket)) store.updateMenu(chatKey, pocket.id, step('used'));
                 },
             }, null, true);
-        } else if ((!hold || hold.related(pocket) || pocket.motif === NOW_MOTIF) && mayTake(pocket) && !awaiting(pocket) && !(camera && (pocket.offscreen || OFFSCREEN_FIT.test(pocket.fit ?? '')))) offered.push({ pocket, shown });   // 今天有说好的事：和它无关的先放着（N-268）；镜头跟着玩家，玩家不在时发生在别人身上的不归它
+        } else if ((!hold || hold.related(pocket) || pocket.motif === NOW_MOTIF || pocket.id === visitItem) && mayTake(pocket) && !awaiting(pocket) && !(camera && (pocket.offscreen || OFFSCREEN_FIT.test(pocket.fit ?? '')))) offered.push({ pocket, shown });   // 今天有说好的事：和它无关的先放着（N-268）；镜头跟着玩家，玩家不在时发生在别人身上的不归它
     }
     // 一轮只给一件（用户 10/1：给了几件"挑合适的用"，前台常是件件都用）：他自己牵头的优先；再是已经递给他的、冲着他来的；没有就给一件别人的（玩家那边的事算别人的）
     // 刚闹出的动静引来的后续（D-170）排在最前：它就是冲着眼前这一摊来的
@@ -4742,6 +4749,7 @@ export function menuFor(store, chatKey, { records = null, isCarded = () => false
         const candidate = { kind: 'pocket', sourceKey: sourceKey(pocket), contactFollowup, promised: !!hold?.related(pocket),
             rank: [pocket.motif === NOW_MOTIF && (pocket.who === speaker || !present.includes(pocket.who)) ? 0 : 1, recent ? 0 : 1, focusLine(pocket, node) && !(pocket.offered_n > 0) ? 0 : 1, ownRank, pocket.offered_n ?? 0, order],
             commit: shown.surface ? () => { if (record) store.updateMenu(chatKey, pocket.id, step('offered')); } : null };
+        if (pocket.id === visitItem) candidate.rank[0] = -1;   // 引他登门的那件排在刚闹出的动静前面（T283）
         const arrangement = arrangementOf(pocket);
         if (contactFollowup) {
             candidate.contactDelivery = contactDeliveryEvidence(pocket, action, playerAt);
@@ -4750,7 +4758,7 @@ export function menuFor(store, chatKey, { records = null, isCarded = () => false
             return;
         }
         // 一轮就这一件：超长让位时排在背景、关系这些常备的后面才让（试玩 10/1：今天有约、此刻的样子又长，老维那件被长度挤掉了）
-        add(1, !shown.surface ? content : [...content, ...aside(pocket),
+        add(pocket.id === visitItem ? 0 : 1, !shown.surface ? content : [...content, ...aside(pocket),
             ...(hold?.related(pocket) && hold.label(pocket) ? [`  （这件和${hold.today?.(pocket) ? '今天' : ''}说好的「${hold.label(pocket)}」是一回事：办那件事的时候用得上）`] : []),
             // "世界"只留给真没人牵头的；新面孔没有卡，由前台把他写出来（D-107：以前这类事都挂"世界"，递成"从新闻、广播里冒出来"，和"房东端来一盘菜"对不上）
             ...(isPlayer(pocket.who) ? [camera ? `  （这是${userName ?? '玩家'}那边的事：别替${userName ?? '玩家'}做、别替${userName ?? '玩家'}说和想；只写眼前确实看得见、听得见的迹象，做不做由${userName ?? '玩家'}）`
@@ -4968,7 +4976,7 @@ export function requestPlanNow(store, records, chatKey, planner, { reason = 'use
     store.setPlanSource?.(id, source ?? (reroll ? 'button' : entry));
     if (retry) { store.setPlanBrief(id, brief, responseBasis); if (previous) store.setMeta(`replan_of:${id}`, String(previous.id)); }
     // rebrief：备料、参谋备忘回来以后带上它们按同样的参数重攒（备料也算进预算，章程 H4）
-    planner.onRequest?.({ id, chatKey, brief, reason, verdict, thread, source, entry: reroll ? 'button' : entry, responseBasis, rebrief: (prep, onResponseBasis) => planBrief(store, records, chatKey, { ...opts, prep, onResponseBasis }), ...(force ? { force } : {}) });
+    planner.onRequest?.({ id, chatKey, brief, reason, verdict, thread, source, entry: reroll ? 'button' : entry, responseBasis, rebrief: (prep, onResponseBasis, onPrepNote) => planBrief(store, records, chatKey, { ...opts, prep, onResponseBasis, onPrepNote }), ...(force ? { force } : {}) });
     return id;
 }
 
@@ -4990,7 +4998,7 @@ function rhythmFor(store, chatKey, plan, { timeline, dayOf }) {
 // 这一局此刻的规划简报（要规划时攒一次；"再试一次"、重启补包时按此刻的账重攒，别拿要规划那会儿的旧简报）。
 // prep：规划前备料、参谋备忘（各一段文字），放在设定之后、局面之前
 // budget：简报至多多少字（章程 H4，planner.briefChars）；超了按远近压（squeezeBrief），没超一个字不动
-export function planBrief(store, records, chatKey, { present = null, reason = null, rerollOf = null, verdict = null, thread = null, stageVerdict = null, factionNet = null, sit = null, prices = null, facts = null, prep = [], budget = BRIEF_CHARS, seeds = [], through = null, onResponseBasis = null } = {}) {
+export function planBrief(store, records, chatKey, { present = null, reason = null, rerollOf = null, verdict = null, thread = null, stageVerdict = null, factionNet = null, sit = null, prices = null, facts = null, prep = [], budget = BRIEF_CHARS, seeds = [], through = null, onResponseBasis = null, onBase = null, onPrepNote } = {}) {
     const sourceStore = store, sourceRecords = records;
     const pulseOptions = promptOptionsFor(store, chatKey);
     ({ store, records } = planningView(store, allRecords(records, chatKey), chatKey, through));
@@ -5104,7 +5112,7 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
         dice: rollDice(`${chatKey}:${s.lastPos}:${ready.length}`, 3, { ...pulseOptions, turn: !!pulse.turn }),   // 同一处再要一份（比如弄断后接着要）也换一组骰子
         motifs: motifLedger((store.menuOf?.(chatKey) ?? []).filter(m => !unseen(m) && (m.plan_id === last?.id || m.status !== 'waiting'))),
         day: s.today, ...(() => { try { const tl = s.timeline; return { start: tl.start, part: tl.part ?? null, clock: clockNow(tl.start, { today: tl.today, part: tl.part ?? tl.coarsePart, seed: tl.seed }) }; } catch { return { clock: null }; } })(),
-        prep: prep.filter(Boolean), userName: s.userName, present: [s.userName, ...cast.filter(e => e.status === 'present').map(e => e.name)].filter(Boolean), notes: notes.filter(n => n.kind !== '聊' || n.used_in_plan == null),
+        userName: s.userName, present: [s.userName, ...cast.filter(e => e.status === 'present').map(e => e.name)].filter(Boolean), notes: notes.filter(n => n.kind !== '聊' || n.used_in_plan == null),
         cast,
         // 想法和办事请求一直保留到真正了结；只等答复的待办仍限最近 120 条。
         open: supply.filter(r => (r.type === '想法' && s.openIdeaIds.has(r.id)) || (r.todo && !r.closed_by && (r.todo_kind === 'action' || s.lastPos - r.pos <= 120))).map(r => ({ ...r, when: s.when(r) })),
@@ -5123,7 +5131,7 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
         setup,
         intimateProgress: intimateProgressFor(store, records, chatKey, s, { items: intimateItems, responses }),
         // 储备线平时只给名字和条件（O-22）；转向对得上、手上的线在用、最近聊到了的给全文
-        openReserve: reserveOpen(setup, { thread, lines: [...(lastNode?.线 ?? []).map(l => l.名), ...menu.map(m => m.line)],
+        openReserve: reserveOpen(setup, { note: onPrepNote, thread, lines: [...(lastNode?.线 ?? []).map(l => l.名), ...menu.map(m => m.line)],
             text: [...s.messages.slice(-40).map(m => m.text), ...s.visible.filter(r => r.type === '想法' && s.openIdeaIds.has(r.id)).map(r => r.text)].join(' ') }),
         relations: rel,
         promises: (() => { try { return promiseBrief(store, records, chatKey, { ...s, visible: supply }); } catch { return []; } })(),
@@ -5141,8 +5149,12 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
         // 前台最后几条原文（T-23 实测：卡和书都没写多少的局，账本里只有"说"，规划者看不到谁开店、谁是来客，把两个人的身份整个弄反了）。
         scene: s.messages.filter(m => !m.playerDm).slice(-SCENE_MESSAGES).map(m => `[${m.name ?? m.speaker}] ${String(m.text).replace(/<#[0-9.]+#>/g, '').replace(/\s+/g, ' ').trim().slice(0, SCENE_CHARS)}`),
     };
+    // 备料、参谋备忘：点名按现在的开局单认；原规则已给全文的不占名额
+    const extras = briefPrep(prep, { setup, open: base.openReserve, half: halfText, note: onPrepNote });
+    Object.assign(base, { prep: extras.prep, pointed: extras.pointed });
+    if (onBase) return onBase(base, { supply, board: planningBoard, setupKey: setupKeyOfChat(store, s.chat), isPlayer });   // 规划前备料只取材料：不压缩、不记 meta
     let intimateIds = [], historyStageVerdicts = [];
-    const brief = withOptionalWait(store.optionalWaitMaterial?.(chatKey, cutoff) ?? [], budget, room => squeezeBrief(store, chatKey, { ...s, visible: supply }, base, { budget: room, last, lastNode, menu,
+    const brief = withOptionalWait(store.optionalWaitMaterial?.(chatKey, cutoff) ?? [], budget, room => squeezeBrief(store, chatKey, { ...s, visible: supply }, base, { budget: room, last, lastNode, menu, extras,
         onIntimateHistory: onResponseBasis ? ids => { intimateIds = ids; } : undefined,
         onStageHistory: onResponseBasis ? sources => { historyStageVerdicts = sources; } : undefined }));
     if (onResponseBasis) {
@@ -5176,7 +5188,9 @@ export function sofarMatches(store, chatKey, earlier, sofar, through = Infinity)
 
 // 规划简报超了预算（章程 H4，用户 10/11）：按"远的先压"收。压的先后、各块配额见 planner.BRIEF_SHARES 那段注释。
 // 没超：原样返回（和以前一字不差）。压过、或者压不下去的块超了：meta brief_cut:<窗口> 记一句，面板顶上提示一回（notice:<窗口>）。
-function squeezeBrief(store, chatKey, s, base, { budget, last, lastNode, menu, onIntimateHistory, onStageHistory }) {
+// 备料截后半（参谋备忘、只有背景的备料）
+const halfText = p => { const t = String(p); const cut = t.lastIndexOf('\n', Math.ceil(t.length / 2)); return `${t.slice(0, cut > 0 ? cut : Math.ceil(t.length / 2))}\n（太长，后半截略去了）`; };
+function squeezeBrief(store, chatKey, s, base, { budget, last, lastNode, menu, extras, onIntimateHistory, onStageHistory }) {
     const stageSources = (nodes, earlier = []) => onStageHistory?.([...earlier, ...nodes.map(node => stageVerdictRef(node.verdict)).filter(Boolean)]);
     let openEvidenceBlock;
     const full = buildBrief(base, { onIntimateHistory, onOpenEvidence: block => { openEvidenceBlock = block; } });
@@ -5196,7 +5210,8 @@ function squeezeBrief(store, chatKey, s, base, { budget, last, lastNode, menu, o
     const named = new Set(s.roster.filter(e => e.role === '主要' || e.role === '常联系').map(e => e.name));
     const inNode = new Set([...menu.filter(m => last && m.plan_id === last.id).map(m => m.who), ...(lastNode?.关系 ?? []).flatMap(r => [r.谁, r.对谁])]);
     const crew = new Set(base.crew?.names ?? []);   // 主角团（章程 K1）一直算活着
-    const alive = name => !!name && (named.has(name) || crew.has(name) || s.present.includes(name) || name === s.userName || inNode.has(name) || speakers.has(name) || (name.length >= 2 && blob.includes(name)));
+    const same = nameFinder(base.relations, s.roster.map(e => e.name)).same;   // 备料候选写到的人按名册和关系表认，也算活着
+    const alive = name => !!name && (extras.people.some(n => same(n, name) || same(n.replace(/\s*[（(][^（()）]*[）)]$/, ''), name)) || named.has(name) || crew.has(name) || s.present.includes(name) || name === s.userName || inNode.has(name) || speakers.has(name) || (name.length >= 2 && blob.includes(name)));
     const castView = { cast: base.cast.filter(e => alive(e.name)), castQuiet: base.cast.filter(e => !alive(e.name)), relKeep: p => [p.名, ...(p.又名 ?? [])].some(alive) };
     // 这一局到现在：最近 R 格逐条（R 从节奏表取，格＝这一局的单位），再往前到上一个节点开始按场次
     const recentMax = paceOf(store.setupOf?.(setupKeyOfChat(store, s.chat))?.data ?? null, s.ts).recent;
@@ -5208,9 +5223,8 @@ function squeezeBrief(store, chatKey, s, base, { budget, last, lastNode, menu, o
     const sofar = sofarOf(store, progressKeyOfChat(store, s.chat));
     const sofarOk = earlier.length > 0 && sofarMatches(store, chatKey, earlier, sofar, s.lastPos);
     const pastView = sofarOk ? { pastSofar: { text: sofar.text, count: sofar.ids.length }, pastNodes: base.pastNodes.slice(sofar.ids.length) } : {};
-    const half = p => { const t = String(p); const cut = t.lastIndexOf('\n', Math.ceil(t.length / 2)); return `${t.slice(0, cut > 0 ? cut : Math.ceil(t.length / 2))}\n（太长，后半截略去了）`; };
     const lv = { cast: 0, story: 0, past: 0, prep: 0 };
-    const render = () => buildBrief({ ...base, ...(lv.cast ? castView : {}), ...(lv.story ? storyView(recentMax - lv.story + 1) : {}), ...(lv.past ? pastView : {}), ...(lv.prep ? { prep: base.prep.map(half) } : {}) }, { onIntimateHistory });
+    const render = () => buildBrief({ ...base, ...(lv.cast ? castView : {}), ...(lv.story ? storyView(recentMax - lv.story + 1) : {}), ...(lv.past ? pastView : {}), ...(lv.prep ? { prep: extras.slim } : {}) }, { onIntimateHistory });
     const steps = [
         { blocks: ['名册', '关系表'], go: () => !lv.cast && (lv.cast = 1) },
         ...Array.from({ length: recentMax }, (_, i) => ({ blocks: ['这一局到现在'], go: () => lv.story === i && (lv.story = i + 1) })),
@@ -5235,7 +5249,8 @@ function squeezeBrief(store, chatKey, s, base, { budget, last, lastNode, menu, o
         lv.cast && '名册、关系表只给最近露过面的人，其余只列名字',
         lv.story && `这一局到现在只有最近 ${recentMax - lv.story + 1} ${s.ts.word}逐条，再往前按场次经过`,
         lv.past && `之前的节点只有最近 ${RECENT_NODES} 个一行，更早的并成一段大意`,
-        lv.prep && '备料截了一半',
+        lv.prep && extras.dropped && '备料省去背景说明',
+        lv.prep && extras.halved && '备料截了一半',
     ].filter(Boolean);
     const info = { at: s.lastPos, before: full.length, after: text.length, budget, steps: done, over, excess, affected,
         text: `规划简报 ${full.length} 字，超了预算 ${budget}：${done.length ? `${done.join('；')}，压到 ${text.length} 字` : '能压的都没压下去'}${over.length ? `；${over.join('、')}超了配额，不压，照给` : ''}` };
@@ -5282,28 +5297,62 @@ export function nodeCheckTaken(store, records, chatKey, planId) {
 }
 
 // 离开期间推演（away.mjs）要的材料：这一局此刻的账，外加最后那一幕的原文、程序按亲疏算的"谁找过用户"。
-// 规划前备料的材料（prep.mjs）：整张卡（主要、常联系、新面孔在前）、关系表、开局单、账本（新的在前）、最近 40 条原文、素材资料、兴头。
-export function prepMaterial(store, records, chatKey, { library = [], through = null } = {}) {
-    ({ store, records } = planningView(store, records, chatKey, through));
+// 规划前备料的材料（prep.mjs）：选题依据、全部在用人物、整张卡（主要、常联系、新面孔在前）、关系表、开局单、账本（新的在前）、最近 40 条原文、兴头。
+// planId：这次要规划的那一条（原因、判断依据、重排都从它来）。记录和认人都用规划简报那一份。
+export function prepMaterial(store, records, chatKey, { library = [], through = null, planId = null } = {}) {
+    const plan = planId == null ? null : store.planById(planId), sourceStore = store;
+    let v = null;
+    try { v = JSON.parse(store.getMeta?.(`plan_verdict:${planId}`) ?? 'null'); } catch {}
+    const { base, supply, board, setupKey, isPlayer } = planBrief(store, records, chatKey, { reason: plan?.reason ?? null, rerollOf: Number(store.getMeta?.(`replan_of:${planId}`)) || null, through,
+        onBase: (base, more) => ({ base, ...more }) });
+    ({ store, records } = planningView(store, allRecords(records, chatKey), chatKey, through));
     const s = storyContext(store, records, chatKey);
     const order = { 主要: 0, 常联系: 1, 新面孔: 2, 可能登场: 3, 路过: 4 };
-    const seen = new Set();
-    const cards = s.roster.filter(e => inUse(e) && !seen.has(e.name) && seen.add(e.name)).sort((a, b) => (order[a.role] ?? 9) - (order[b.role] ?? 9))
-        .map(e => {
-            const card = store.profileOf?.(e.avatar)?.card_text ?? '';
-            const text = [card.slice(0, 6000), e.hook && `是谁：${e.hook}`, e.interests && `兴趣和习惯：\n${e.interests}`].filter(Boolean).join('\n');
-            return text ? { name: e.name, role: e.role, text } : null;
-        }).filter(Boolean);
-    const rel = store.relationsOf?.(setupKeyOfChat(store, s.chat));
-    const setup = store.setupOf?.(setupKeyOfChat(store, s.chat))?.data;
+    const inPlay = s.roster.filter(inUse).sort((a, b) => (order[a.role] ?? 9) - (order[b.role] ?? 9));
+    const rel = base.relations, names = inPlay.map(e => e.name);
+    const row = name => personOf(rel, name, names);
+    const person = e => ({ name: e.name, role: e.role, now: row(e.name)?.现在 || '', hook: e.hook ?? '', when: row(e.name)?.何时来 || '' });
+    const cards = inPlay.map(e => {
+        const card = store.profileOf?.(e.avatar)?.card_text ?? '';
+        const text = [card.slice(0, 6000), e.hook && `是谁：${e.hook}`, e.interests && `兴趣和习惯：\n${e.interests}`].filter(Boolean).join('\n');
+        return text ? { name: e.name, role: e.role, text } : null;
+    }).filter(Boolean);
+    const setup = store.setupOf?.(setupKey)?.data;
+    const split = setup ? splitReserve(setup, { omitTheme: true }) : { rest: '', reserve: '' };
+    // 进没进过场看实际记录（场面表、开过口、账本里玩家知道的他说的做的；开局单预置的不算），不看档位。同名分不清是哪张卡的不算
+    const state = new Map((board?.people ?? []).map(p => [p.avatar, p]));
+    const here = e => state.get(e.avatar)?.status === 'present';
+    const entered = e => (p => ['present', 'remote', 'away'].includes(p?.status) || p?.status === 'absent' && !p.plan?.seed)(state.get(e.avatar)) || s.messages.some(m => !m.is_user && m.speaker === e.avatar)
+        || supply.some(r => (r.type === '说' || r.type === '做') && !r.known?.some(k => String(k?.key ?? '').startsWith(SEED))
+            && resolveIdentity(inPlay, r.holder_name).person === e && knownIn(r.audience, s.userName ?? '玩家', (a, b) => a === b || isPlayer(a)));   // 玩家还没发言时认不出名字，按默认称呼认
+    const node = base.lastNode;
+    const byId = new Map(records.visible(chatKey, { all: true, through: s.messages.at(-1)?.pos ?? -1 }).map(r => [r.id, r]));   // 合成条目引到的旧记录也要查得到
+    const basis = {
+        reason: plan?.reason ?? null, verdict: v?.verdict ?? null, thread: v?.thread ?? null,
+        past: sourceStore.pastIdeas?.(chatKey, { through: through ?? Infinity, replacing: Number(store.getMeta?.(`replan_of:${planId}`)) || null }) ?? [],
+        notes: base.notes.map(n => ({ kind: n.kind, text: n.text })),
+        foreign: planRoster(store, setupKey, { chatKey }).foreign,
+        place: board?.camera?.place ?? null,
+        categories: setup?.类别 ?? [],
+        lines: [...new Set([...(node?.线 ?? []).map(l => l.名), ...base.menu.map(m => m.line)].filter(Boolean))],
+        reserves: (setup?.储备线 ?? []).map(reserveLabel),
+        wishes: [...(node?.主角团 ?? []), ...(node?.要紧的人 ?? [])].filter(p => p?.谁 && !isPlayer(p.谁))
+            .map(p => ({ name: p.谁, text: [p.想干 && `想干：${p.想干}`, p.下一步 && `下一步：${p.下一步}`, ...mindCells(p.心思, ['想要', '出发点', '打算'])].filter(Boolean).join('；') })).filter(w => w.text),
+        crew: (base.crew?.names ?? []).map(n => ({ name: n, turf: row(n)?.地盘, skill: row(n)?.本事 })).filter(c => c.turf || c.skill),
+        open: [...base.open.map(r => ({ text: `${r.when} ${r.holder_name ?? r.holder}：${r.text}`, note: knownNote(r) })),
+            ...(base.eventGroups?.open ?? []).map(item => ({ text: planEventLines([item])[0].slice(2), note: sharedNote(item.ids.map(id => byId.get(id))) }))],
+        close: inPlay.filter(e => !isPlayer(e.name) && (here(e) || e.role === '主要' || e.role === '常联系'))
+            .map(e => ({ name: e.name, role: e.role, here: here(e), hook: e.hook, likes: profileParts(e.interests)['兴趣和习惯'].join('；') })),
+        never: inPlay.filter(e => !isPlayer(e.name) && !entered(e)).map(person),
+    };
     let impulses = [];
-    try { impulses = JSON.parse(store.getMeta?.(`impulses:${chatKey}`) ?? '[]').slice(-6); } catch {}
+    try { impulses = JSON.parse(store.getMeta?.(`impulses:${chatKey}`) ?? '[]').filter(x => stillThere(x.at, s.messages, (a, b) => !!store.sameMessage?.(a, b))).slice(-6); } catch {}   // 先滤掉截止以后冒的，再取最近几条
     return {
-        userName: s.userName ?? '玩家', cards, library, impulses,
-        relations: rel ? relationsText(normalizeRelations(rel)) : '',
-        setup: setup ? setupText(setup, { omitTheme: true }) : '',
-        story: [...s.visible].reverse().map(r => `· ${s.when(r)} ${r.holder_name ?? r.holder}〔${r.type}〕：${r.text}`),
-        scene: s.messages.slice(-40).map(m => `[${m.name ?? m.speaker}] ${String(m.text).replace(/<#[0-9.]+#>/g, '').trim().slice(0, 800)}`),
+        userName: s.userName ?? '玩家', persona: base.persona, basis, people: inPlay.map(person), cards, library, impulses,
+        relations: rel ? relationsText(rel) : '',
+        setup: split.rest, reserve: split.reserve, reserves: setup?.储备线 ?? [],
+        story: [...supply].reverse().map(r => `· ${s.when(r)} ${r.holder_name ?? r.holder}〔${r.type}〕：${r.text}${knownNote(r)}`),
+        scene: s.messages.filter(m => !m.hidden && !m.playerDm).slice(-40).map(m => `[${m.name ?? m.speaker}] ${String(m.text).replace(/<#[0-9.]+#>/g, '').trim().slice(0, 800)}`),
     };
 }
 

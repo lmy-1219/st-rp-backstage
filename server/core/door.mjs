@@ -13,6 +13,7 @@ import { absentPeople, pickContact } from './contacts.mjs';
 import { sharedMatter } from './matters.mjs';
 import { refusalState } from './refusal-dependencies.mjs';
 import { travelContactFor } from './travel-contact.mjs';
+import { visOf } from './visibility.mjs';
 import { narrationOf, canonicalPart, PARTS } from './timeline.mjs';
 // slot.mjs 也 import 这里（旁白那一格读名单）：两边都只在调用时用对方，循环引用没事
 import { timelineFor, playModeOf, menuDays, paceFor, supplyEligibility, pocketTime, candidateProjection, pocketAvailabilityFor, playerEntryMenuAt } from './slot.mjs';
@@ -231,7 +232,13 @@ export function doorAt(input = {}) {
                     [clean.title, clean.surface].filter(Boolean).join('：'), '', '', pocketAt(m), { ways: [way] });
                 continue;
             }
-            const way = m.entry === '电话' ? '打来电话' : m.entry === '消息' ? '发来消息' : wayOf(`${m.title ?? ''}${m.surface ?? ''}`);
+            // 写明当面来访的（T283）：方式不看题和露面里的字；只认交付记录——它落着的那一楼是他发来的消息、来电（楼上的记号），或叩门记录记着这件用消息、电话递过
+            const visit = m.visit === '当面';
+            const sentFloor = visit && m.status === 'shown' ? visOf(messages.find(x => x.pos === m.settled_pos)) : null;
+            const knocked = visit && m.status === 'shown' ? list(input.knocks).findLast(k => !k.ringing && k.source?.type === 'pocket' && k.source.id === m.id && ownIdentity(k)) : null;
+            const delivered = sentFloor && uniqueName(sentFloor.from) ? sentFloor.way : knocked?.way;
+            const way = visit ? ({ 电话: '打来电话', 消息: '发来消息' })[delivered] ?? ''
+                : m.entry === '电话' ? '打来电话' : m.entry === '消息' ? '发来消息' : wayOf(`${m.title ?? ''}${m.surface ?? ''}`);
             // 旁白已经替他把消息、来电递出来了（拿出来了、不是他自己当面拿的）：门上写"发来过消息：露面那句"，方式只给那一种；
             // 进场那份接着这条说（main.arrive 看 sent：露面原文、应答带过去，别重发一遍）（场记章程 B1）
             if (m.status === 'shown' && way && !same(m.settled_by, who)) {
@@ -241,13 +248,13 @@ export function doorAt(input = {}) {
                 continue;
             }
             const saysArrival = m.entry === '找上门' && surfaceSaysWay(m.surface, who, m.entry, '上门');
-            const label = way === '打来电话' ? '来电' : way === '发来消息' ? '发来短讯' : saysArrival || /上门|来找|敲门/.test(`${m.title ?? ''}${m.surface ?? ''}`) ? '上门' : '可能会来';
+            const label = way === '打来电话' ? '来电' : way === '发来消息' ? '发来短讯' : saysArrival || visit || /上门|来找|敲门/.test(`${m.title ?? ''}${m.surface ?? ''}`) ? '上门' : '可能会来';
             // 活动快到了、替它挂上门的引子，引子自己没到点（doorFor 标 early）；或递出后那条回复还没记账（标 awaiting，T081）：门上列着，但不算到时候了（T073/T081）
             // 门上的候选还没有发生：只给方式，不把有卡人的动作、私下打算或亲密原文预先交给镜头。
             const displayWay = label === '来电' ? '想打电话' : label === '发来短讯' ? '想发消息' : label === '上门' ? '可能上门' : '可能来联系';
             const surface = clean.surface || clean.title || '';
             const alreadySaysWay = surfaceSaysWay(surface, who, m.entry, label);
-            add('pocket', m.id, !m.early && !m.awaiting && !earlyPart(m), false, label, [clean.title, clean.surface].filter(Boolean).join('：'), way, clean.surface, pocketAt(m), { ...(!way && m.entry === '找上门' ? { preferredWay: '上门' } : {}), display: alreadySaysWay ? surface : `${displayWay}：${surface}` });
+            add('pocket', m.id, !m.early && !m.awaiting && !earlyPart(m), false, label, [clean.title, clean.surface].filter(Boolean).join('：'), way, clean.surface, pocketAt(m), { ...(!way && m.entry === '找上门' ? { preferredWay: '上门' } : {}), ...(!way && visit ? { visit: '当面' } : {}), display: alreadySaysWay ? surface : `${displayWay}：${surface}` });
         }
         if (reached) add('reach', reach.id ?? who, true, false, reach.matter ? `可能来联系：${reach.matter}` : '可能来联系', [...new Set([reach.matterText, reach.hook, ...(reach.threads ?? []).map(r => r.text)].filter(Boolean))].join('；'));
         candidates.sort((a, b) => Number(b.ready) - Number(a.ready) || rank(a) - rank(b));

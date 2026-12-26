@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { liveEpisodes } from './episodes.mjs';
 import { arrivalBasis, sourceProjection, sourceRows, liveAnchors, cutBranchAnchors, setSourceContext, presenceOpts, presentIn, situationReceiptBounds, situationReceiptIndex, situationReceiptMessage } from './landing.mjs';
 import { identifyNode, createMenuVerifier, effectivePlanNode } from './held.mjs';
+import { sourceVersion } from './board.mjs';
 import { bindHistoricalMenuSource, bindResponsePartsVersion, currentMenuRecords, matchesResponsePartsVersion, menuEvidenceVersion, menuRecordVersion, menuSource, shownMenuProofLive } from './menu-evidence.mjs';
 import { readResponseFacts, responseBasisLive } from './response-facts.mjs';
 import { requestSourceContext } from './request-source.mjs';
@@ -100,8 +101,9 @@ export function planFailure(error) {
 // 再加一格类别（章程 J1）：列名、读出来都是 category——撑的是开局单类别里的哪一样（简报数最近两份各类别排了几件）；没有这一格的旧件是空的
 // 再加收尾、变数（章程 K1）：列名 close_text、twist；读出来 close_text 和 closeText 都有（K2 读 m.close_text ?? m.closeText），twist 原样
 // 再加引子（章程 L1）：列名、读出来都是 lead——有日子的现场活动配的那件找上门的题；没有的是空的
-const CELL_COLS = 'purpose, trig, ttl, premise, if_taken, if_sunk, category, close_text, twist, lead, intimate';
-const cellValues = m => [m.purpose || null, m.trigger ? JSON.stringify(m.trigger) : null, m.ttl ? JSON.stringify(m.ttl) : null, m.premise || null, m.ifTaken || null, m.ifSunk || null, m.category || null, m.closeText || null, m.twist || null, m.lead || null, m.intimate ? JSON.stringify(m.intimate) : null];
+// 再加来访（T283）：列名、读出来都是 visit，只有「当面」一个值；没写明的读出来没有这一格
+const CELL_COLS = 'purpose, trig, ttl, premise, if_taken, if_sunk, category, close_text, twist, lead, intimate, visit';
+const cellValues = m => [m.purpose || null, m.trigger ? JSON.stringify(m.trigger) : null, m.ttl ? JSON.stringify(m.ttl) : null, m.premise || null, m.ifTaken || null, m.ifSunk || null, m.category || null, m.closeText || null, m.twist || null, m.lead || null, m.intimate ? JSON.stringify(m.intimate) : null, m.visit || null];
 const CELL_MARKS = CELL_COLS.split(',').map(() => '?').join(', ');
 const fromJson = v => { if (v == null || v === '') return null; try { return JSON.parse(v); } catch { return null; } };
 const storedVisibilityTag = value => value === 'null' ? null : visibilityTag(value);
@@ -126,6 +128,7 @@ function readCells(m) {
     m.ifSunk = m.if_sunk ?? null;
     m.closeText = m.close_text ?? null;
     if (m.intimate) m.intimate = fromJson(m.intimate); else delete m.intimate;
+    if (!m.visit) delete m.visit;   // 来访（T283）：没写明的件读出来和以前一样，没有这一格
     return m;
 }
 // 同一拍子（章程 F1 重复不收）：同线、同用意、题相近（互相包含，或有两个实在的两字词一样）
@@ -382,7 +385,7 @@ export function openStore(file) {
     try { db.exec('alter table menu_log add column by_name text'); } catch {}
     try { db.exec('alter table menu_log add column pending integer not null default 0'); } catch {}
     // 六格（章程 F1）：用意、触发（JSON）、时效（JSON）、前提、接了会怎样、没接会怎样；菜单项上读作 purpose、trigger、ttl、premise、ifTaken、ifSunk
-    for (const col of ['purpose', 'trig', 'ttl', 'premise', 'if_taken', 'if_sunk', 'category', 'close_text', 'twist', 'lead', 'intimate']) { try { db.exec(`alter table menu add column ${col} text`); } catch {} }   // intimate：亲密线四格 JSON，旧件为 null
+    for (const col of ['purpose', 'trig', 'ttl', 'premise', 'if_taken', 'if_sunk', 'category', 'close_text', 'twist', 'lead', 'intimate', 'visit']) { try { db.exec(`alter table menu add column ${col} text`); } catch {} }   // intimate：亲密线四格 JSON，旧件为 null
     try { db.exec('alter table menu_log add column why text'); } catch {}   // 这一步为什么（过期了"没赶上：……"、前提不成立、被新规划替换）
     try { db.exec('alter table menu_log add column basis_part text'); } catch {}
     try { db.exec('alter table menu_log add column by_plan integer'); } catch {}
@@ -1591,8 +1594,15 @@ export function openStore(file) {
             // 消息取证只看能覆盖实际楼位的进场，准备中的记录还不能影响已采用的消息。
             const reachesHistory = entry => arrivalThrough == null || (Number(entry?.at) <= arrivalThrough
                 && (!entry.source_basis || entry.source_basis.delivery != null));
-            const filtered = Array.isArray(data) ? data.filter(entry => reachesHistory(entry) && live(entry))
-                : live(basis ? { ...data, source_basis: basis } : data) ? data : null;
+            // 换稿后只保留来访身份和事件，不能把旧稿的简报、派生记录带回场记。
+            const view = entry => {
+                const saved = entry.source_basis?.delivery;
+                if (!saved || messageBasis(saved, sourceProjection(db, knock[2]).index, arrivalThrough ?? Infinity).state === 'live') return entry;
+                const { source_basis, who, avatar, at, fp, basisDay, sourceStep, how, knock: knocking, visitItem } = entry;
+                return { source_basis, who, avatar, at, fp, basisDay, sourceStep, how, knock: knocking, visitItem };
+            };
+            const filtered = Array.isArray(data) ? data.filter(entry => reachesHistory(entry) && live(entry)).map(view)
+                : live(basis ? { ...data, source_basis: basis } : data) ? view(data) : null;
             return JSON.stringify(filtered);
         }
         const match = /^(settled|settled_contact|crew_pushed):([^:]+):/.exec(key);
@@ -2153,7 +2163,7 @@ export function openStore(file) {
             requirePlanAttemptInput(attempt, records, brief);
         }
         const rerollOf = Number(getMeta(`replan_of:${id}`)) || null;
-        return rerollOf ? tx(() => submitPlanCore(id, args, rerollOf)) : submitPlanCore(id, args);
+        return rerollOf ? tx(() => submitPlanCore(id, args, rerollOf, brief)) : submitPlanCore(id, args, null, brief);
     }
     // 只认当前窗口仍看得见、没有被改掉的事实。菜单结果另查真正落下的「碰上的事」，
     // 单靠 shown/used 的菜单步骤不能证明那件事已有结果。
@@ -2327,8 +2337,8 @@ export function openStore(file) {
     // 交回的菜单落账。旧菜单里还没放出来的由新菜单接手（见 menuOf），口袋里那一样留着。
     // crew、romance、gaps（章程 K1）：规划交回的"主角团""感情线""口子"，存进 node（node.主角团、node.感情线、node.口子；没写的不加这一格）
     // keyPeople（用户 10/12，M 数据约定第 2 条）：规划交回的"要紧的人"（主角团以外有自己打算的，带心思），存进 node.要紧的人；没写的不加这一格
-    function submitPlanCore(id, args, rerollOf = null) {
-        const { goal, node: planNode = null, items: offeredItems, bringNext, raw, dropped = [], olds = [], warnings = [], crew = [], keyPeople = [], romance = '', gaps = [], intimateProgress = [] } = args;
+    function submitPlanCore(id, args, rerollOf = null, brief = null) {
+        const { answerCheck = null, ideaAnswers = [], goal, node: planNode = null, items: offeredItems, bringNext, raw, dropped = [], olds = [], warnings = [], crew = [], keyPeople = [], romance = '', gaps = [], intimateProgress = [] } = args;
         const node = planNode ? identifyNode({ ...planNode, ...(crew?.length ? { 主角团: crew } : {}), ...(keyPeople?.length ? { 要紧的人: keyPeople } : {}), ...(romance ? { 感情线: romance } : {}), ...(gaps?.length ? { 口子: gaps } : {}) }, id) : null;
         const plan = planById(id);
         if (!plan) throw new Error('no_such_plan');
@@ -2407,6 +2417,19 @@ export function openStore(file) {
         // "推完以后的读数"排上了，"三天后的读数"还挂在门上）。这一步记在要这份规划的那条消息上：那条删了，规划退了，旧件也回来
         // 只看新规划落账以后还留着的旧件（旧规划没放出来的本来就由新规划接手，见 menuOf；这里收的是还挂着的口袋、局势排的后续）
         // 规划者答过的旧件照它的答办，不再按这条猜
+        // 候选资料的回答（WZ05）：旧件留撤换、去重、链检查都办完了，才核"落在"指的那件这一份里有没有收下。
+        // 按外援包交回的，认那个包里存的那批备料；没按包的认 plan_prep。brief 是交回的那份规划看到的简报
+        const packet = q("select payload from handoffs where kind = 'plan' and key = ? and chat_key = ? order by id desc").all(String(id), plan.chat_key)
+            .map(row => fromJson(row.payload)).find(p => p?.user === brief);
+        const memo = packet?.meta && 'prep' in packet.meta ? packet.meta.prep : getMeta(`plan_prep:${id}`);
+        const note = line => log(plan.chat_key, 'plan_warnings', { plan: id, warnings: [`候选资料${line}`] });
+        if (node && memo && !answerCheck) note('核对函数没带来，这次不记回答');   // 漏传要看得见
+        const ideas = node && answerCheck?.({ answers: ideaAnswers, memo: memo ?? null, brief, note,
+            landing: [...items.map(n => n.title), ...open.filter(m => answer.get(m.id)?.how === '留').map(m => m.title)],
+            lines: [...new Set([...(Array.isArray(node.线) ? node.线.map(l => l.名) : []), ...items.map(n => n.line)].filter(Boolean))],
+        });
+        // 读的时候按同一算法重算：截止楼以前的正文改过、删过、藏过，这一份的候选就不再带进下一次备料
+        if (ideas) Object.assign(node, { 候选: ideas, 候选来源: sourceVersion(api, plan.chat_key, plan.anchor_pos, { rowsOnly: true }) });
         (rerollOf ? (fn => fn()) : tx)(() => {
             const ownerOf = menuOwnerAtWrite(plan.chat_key);
             const ins = q(`insert into menu(plan_id, chat_key, who, title, surface, respond, sink, fit, weight, know, line, after_title, motif, promise_ref, offscreen, ready_day, updated_at, entry, place, goer, errand, origin, signpost, cause_ref, entry_basis, ${CELL_COLS}) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${CELL_MARKS})`);
@@ -2512,6 +2535,20 @@ export function openStore(file) {
     // 交给某人那一格里的一步（pending）挂在它真正落到纸面上的那条（方案 删消息等于没发生过，10/9）：被回的那条后面紧跟着的就是他这条回复，
     // 这一步才算数；回复删了、换成了别人在这条后面开口，这一步就撤，那件回到之前那一步。还没回（被回的那条就是最后一条）照算——他正在写；
     // speaker 给了（组那一格时）：在同一条上换了个人开口，别人那一步不算。settledOnly：还没回的不算（对账用）。logUpTo：只认到这一步为止（对账用）
+    // 这个窗口认得的、没被重新规划替换掉的规划（早的在前）
+    // 前几份规划的候选与回答（WZ06）：不算被替换掉的、replacing 这一串、来源那一段已经变过的
+    function pastIdeas(chatKey, { through = Infinity, replacing = null, max = 2 } = {}) {
+        const gone = replacing ? rerollChain(replacing, new Set(readyPlans(chatKey).map(p => p.id))) : new Set();
+        return unreplacedPlans(chatKey, { through }).filter(p => !gone.has(p.id)).slice(-max).map(p => {
+            const node = fromJson(p.node);
+            return node?.候选来源 === sourceVersion(api, chatKey, p.anchor_pos, { rowsOnly: true }) ? node.候选 ?? [] : [];
+        });
+    }
+    function unreplacedPlans(chatKey, options) {
+        const plans = readyPlans(chatKey, options), live = new Set(plans.map(p => p.id)), replaced = new Set();
+        for (const p of plans) for (const old of rerollChain(Number(getMeta(`replan_of:${p.id}`)), live)) replaced.add(old);
+        return plans.filter(p => !replaced.has(p.id));
+    }
     function rerollChain(id, live) {
         const chain = new Set();
         while (live.has(id) && !chain.has(id)) { chain.add(id); id = Number(getMeta(`replan_of:${id}`)); }
@@ -3216,6 +3253,6 @@ export function openStore(file) {
         memberNameIndex, recordKnowledgeFor, heardBy, arrivalsAt, menuAppearances, setPlanEchoReader, planEchoMenuVersion, commitPlanEchoConsumptions, planEchoConsumptions,
         responseBasisLive: responseStillLive, samePlanResponseBasis, planResponseBasis, planResponseCutoff, planInputVersion, planDirectInput, requireLegacyPlanResponse, planAttemptInput, bindPlanAttemptInput, requirePlanAttemptInput, clearPlanRepair,
         optionalWaitMaterial, commitOptionalWaitChange,
-        deriveReader, setRefusalState, receiptRosterOf, stageReceiptOf, arrivalBasis: (chatKey, input) => arrivalBasis({ currentMessages }, chatKey, input), menuEvidenceRecords, recordEvidenceLive, setConfirmedDayOf, confirmedDayAt: (chatKey, pos) => confirmedDayOf?.(chatKey, pos) ?? null, basisLive, sourceLive, sourceReader, knockLive, knockLiveFor, sourceStateFor, getRawMeta, responseMenuHistory, setupKeyOf, setupIdMap, progressKeyOf, setAbsenceMode, planAttemptTimings, planNumber, setPlanSource, abandonPlan, savePlanPartial, planAttemptText, planRepairCandidate, intimateProgressOf, putIntimateProgress, logIntimateStop, intimateStopsOf, beginPlanAttempt, activePlanAttempt, ownsPlanAttempt, updatePlanAttempt, finishPlanAttempt, planAttempts, planningState, moveMenu, putSnapshot, snapshotOf, logEvent: log, menuLogMax, settledSince, putGiven, seeLore, loreOf, setLore, db, markFreshened, sameMessage, historyOf, inheritedMeta, playerNames, putEpisodes, episodesOf, editEpisode, putStateNotes, stateNotesOf, join, open, autoExtract, setEnabled, setOptions, putMessages, sync, syncRevision, alignCastToGroup: (storyId, members, chatKey = null) => tx(() => alignCastToGroup(storyId, members, chatKey)), currentMessages, playerDmFloors, getSlot, getSlotParts, putSlot, recentSlotIds, putCarry, carryBefore, contactOffers, putContactOffer, getCast, putCast, profileOf, putProfile, putCardText, setInterests, absences, putAbsence, markAbsenceSeen, setAbsenceStory, setAbsenceDays, getMeta, setMeta, lastPlan, lastReadyPlan, readyPlans, planById, setPlanBrief, pendingPlans, requestPlan, failPlan, submitPlan, appendMenu, menuOf, menuFulfillmentKnown, menuResponseOwner, menuResponseParts, menuHandovers, planUsageSet, planItems, updateMenu, addHandoff, handoffById, pendingHandoff, pendingHandoffs, closeHandoff, relationsOf, putRelations, setupOf, setupAt, setupDraft, startSetup, finishSetup, markSetupHandoff, failSetup, saveSetupDraft, confirmSetup, updateSetupData, discardSetupDraft, addNote, clearNotes, notesOf, status, requireChat, close: () => db.close() };
+        deriveReader, setRefusalState, receiptRosterOf, stageReceiptOf, arrivalBasis: (chatKey, input) => arrivalBasis({ currentMessages }, chatKey, input), menuEvidenceRecords, recordEvidenceLive, setConfirmedDayOf, confirmedDayAt: (chatKey, pos) => confirmedDayOf?.(chatKey, pos) ?? null, basisLive, sourceLive, sourceReader, knockLive, knockLiveFor, sourceStateFor, getRawMeta, responseMenuHistory, setupKeyOf, setupIdMap, progressKeyOf, setAbsenceMode, planAttemptTimings, planNumber, setPlanSource, abandonPlan, savePlanPartial, planAttemptText, planRepairCandidate, intimateProgressOf, putIntimateProgress, logIntimateStop, intimateStopsOf, beginPlanAttempt, activePlanAttempt, ownsPlanAttempt, updatePlanAttempt, finishPlanAttempt, planAttempts, planningState, moveMenu, putSnapshot, snapshotOf, logEvent: log, menuLogMax, settledSince, putGiven, seeLore, loreOf, setLore, db, markFreshened, sameMessage, historyOf, inheritedMeta, playerNames, putEpisodes, episodesOf, editEpisode, putStateNotes, stateNotesOf, join, open, autoExtract, setEnabled, setOptions, putMessages, sync, syncRevision, alignCastToGroup: (storyId, members, chatKey = null) => tx(() => alignCastToGroup(storyId, members, chatKey)), currentMessages, playerDmFloors, getSlot, getSlotParts, putSlot, recentSlotIds, putCarry, carryBefore, contactOffers, putContactOffer, getCast, putCast, profileOf, putProfile, putCardText, setInterests, absences, putAbsence, markAbsenceSeen, setAbsenceStory, setAbsenceDays, getMeta, setMeta, lastPlan, lastReadyPlan, readyPlans, unreplacedPlans, pastIdeas, planById, setPlanBrief, pendingPlans, requestPlan, failPlan, submitPlan, appendMenu, menuOf, menuFulfillmentKnown, menuResponseOwner, menuResponseParts, menuHandovers, planUsageSet, planItems, updateMenu, addHandoff, handoffById, pendingHandoff, pendingHandoffs, closeHandoff, relationsOf, putRelations, setupOf, setupAt, setupDraft, startSetup, finishSetup, markSetupHandoff, failSetup, saveSetupDraft, confirmSetup, updateSetupData, discardSetupDraft, addNote, clearNotes, notesOf, status, requireChat, close: () => db.close() };
     return api;
 }

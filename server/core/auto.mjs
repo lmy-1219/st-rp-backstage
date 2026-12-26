@@ -384,6 +384,12 @@ export function unrequestedFollower(store, chatKey, person, { through = Infinity
     return !playerRequestFor(store, chatKey, person, { through });
 }
 const sameHandoff = (a, b) => !!a && !!b && !b.reason && a.avatar === b.avatar && sameSource(a, b) && a.revision === b.revision && a.way === b.way;
+// 引他来的是写明当面来访的那件（T283），登门前它已经撤了、过期、沉底、被回绝了：这次叩门不算，照现有规则重新判来不来
+const visitGone = (store, chatKey, k, held = () => false) => {
+    const item = k?.source?.type === 'pocket' && store.menuOf?.(chatKey, { all: true }).find(m => m.id === k.source.id);
+    return !!item && item.visit === '当面' && !store.currentMessages(chatKey).some(m => m.pos >= k.at)   // 他那条已经落下的不追溯
+        && (/^(void|expired|sunk)/.test(item.status) || candidateBlocked(item) || held(item.id));
+};
 export const pendingKnock = (store, chatKey) => {
     const k=read(store,PENDING(chatKey),null);
     const handoff = narratorHandoff(store, chatKey);
@@ -404,6 +410,7 @@ export const pendingKnock = (store, chatKey) => {
     }
     const follower = k && unrequestedFollower(store, chatKey, k);
     if(k&&(!valid||follower||k.playerRequest&&!playerRequestFor(store,chatKey,k))){store.logEvent?.(chatKey,'auto_stale_result',{avatar:k.avatar,reason:follower?'依附角色没有玩家请求，旧叩门失效':'叩门来源版本已改变'});write(store,PENDING(chatKey),null);dropKnockArrival(store,chatKey,k);return null;}
+    if(k&&visitGone(store,chatKey,k)){store.logEvent?.(chatKey,'auto_stale_result',{avatar:k.avatar,reason:'引出来访的事件已失效，叩门作废'});write(store,PENDING(chatKey),null);dropKnockArrival(store,chatKey,k);return null;}
     return blockedKnock(store,chatKey,k) ? null : k;
 };
 export const writeKnocks = (store, chatKey, knocks) => {
@@ -440,6 +447,7 @@ export function wayFor(item, plan = null) {
     // 门上只给了一种方式的才是说好的（doorAt：说好了消息、电话的 ways 只有那一个；默认的那一串里也有消息、电话，不算）
     const ways = item?.ways ?? [];
     if (ways.length === 1 && /消息|电话/.test(ways[0])) return /电话/.test(ways[0]) ? '电话' : '消息';
+    if (item?.visit === '当面') return '上门';   // 规划写明当面来访的那件（T283，doorAt 带上）
     const type = item?.source?.type;
     if (type === 'errand') return /上门/.test(plan?.back ?? '') ? '上门' : /电话/.test(plan?.back ?? '') ? '电话' : '消息';
     if (type === 'promise' || type === 'contact' || type === 'named') return '上门';
@@ -519,8 +527,12 @@ export function knockCandidate(store, records, chatKey, { present = [], timeline
     const eligible = item => (!pausedAvatar || item.avatar !== pausedAvatar || ['电话','消息'].includes(item.playerRequest?.way))
         && (!occasion || !!item.playerRequest || item.source.type === 'named' || textOnly(item)
             || !!handoff && item.avatar === handoff.avatar || intimate.has(item.avatar));
-    const items = capFresh(store, records, chatKey, { present, recentUser, timeline: tl, litPerson, automatic: true, eligible }).filter(i => i.ready);
     const lapsed = new Set(knocks.filter(k => k.lapsed && k.source).map(k => `${k.source.type}:${k.source.id}`));
+    // T283：门上每人只带一项。自动来访时，他手上若有写明当面来访、到时候了的一件，就由那一件引来——
+    // 玩家点名、递过的消息、约定、外出回程和结算联系引来的照旧
+    const visitFirst = item => [item, ...(item.alternatives ?? [])].find(c => c.ready && c.visit && !lapsed.has(`pocket:${c.source.id}`) && eligible(c));
+    const items = capFresh(store, records, chatKey, { present, recentUser, timeline: tl, litPerson, automatic: true, eligible }).filter(i => i.ready)
+        .map(i => (!i.playerRequest && !i.sent && !i.visit && i.source.type === 'pocket' && visitFirst(i)) || i);
     const fresh = items.filter(i => !(i.source && lapsed.has(`${i.source.type}:${i.source.id}`)));
     const item = handoff ? fresh.find(i => sameIdentity(i, litPerson, scope)) : (litPerson ? fresh.find(i => sameIdentity(i, litPerson, scope)) : null) ?? fresh[0] ?? null;
     if (handoff && !item) {
@@ -692,7 +704,7 @@ export function dropAwayPlan(store, chatKey, who, by, avatar = null) {   // 导�
 }
 
 // 作废了（他没进过场）：结算写的"要联系"、旁白替他递过的那条回到没用掉——门上那一项回来，等着没人接那条路接着走；
-// 他这回的来意过去了；他心里记一笔没人理（只他知道，挂在定下作废的那条上，删了就没这回事）
+// 他这回的来意过去了；他心里记一笔结果（只他知道，挂在定下作废的那条上，删了就没这回事）
 function lapseKnock(store, records, chatKey, k, { chat, messages, names, userName }) {
     const same = (a, b) => sameName(a, b, names);
     const at = cardMeta(store.getMeta, 'settled_contact', chat, k.who, k.avatar, store.getCast(setupKeyOfChat(store, chat)));
@@ -706,7 +718,8 @@ function lapseKnock(store, records, chatKey, k, { chat, messages, names, userNam
     if (decided) {
         try { closeIntents({ records, chatKey, storyId: chat.story_id, who: k.who, fp: decided, same }); } catch {}
         const way = k.way === '电话' ? '打过电话' : k.way === '上门' ? '去找过' : '发过消息';
-        if (records?.addDerived) try { records.addDerived({ storyId: chat.story_id, fp: decided, type: '心里', text: `${k.who}${way}${userName}，没人理。`.slice(0, 200), holder: k.avatar ?? `name:${k.who}`, holderName: k.who, audience: [k.who], about: k.who }); } catch {}
+        const text = k.lapsed?.why === '玩家明说了不让进' ? `${k.who}去敲门，${userName}没让他进门。` : `${k.who}${way}${userName}，没人理。`;
+        if (records?.addDerived) try { records.addDerived({ storyId: chat.story_id, fp: decided, type: '心里', text: text.slice(0, 200), holder: k.avatar ?? `name:${k.who}`, holderName: k.who, audience: [k.who], about: k.who }); } catch {}
     }
     const arrived = read(store, `arrived:${chatKey}`, null);
     if (arrived && sameFor(store,chatKey,arrived, k) && num(arrived.at) === k.at) write(store, `arrived:${chatKey}`, null);
@@ -726,7 +739,11 @@ export async function knockAdvance(store, records, chatKey, { arrive = null, jud
     const { chat, messages, tl, rowAt, roster, relations, names, userName } = ctx;
     let knocks = knocksOf(store, chatKey);
     // 1. 候着的那条写出来了没有：写出来了就记成叩门、进场那份接上（他从那条起远程、或在门口候着）；挂的那条没了、或者那儿换成了别人在说，就没发生过
-    const pending = pendingKnock(store, chatKey);
+    let pending = pendingKnock(store, chatKey);
+    // 玩家在他登门前回绝了引他来的那件（T283）：同样不算
+    if (pending && visitGone(store, chatKey, pending, id => refusalState(store, records, chatKey, { through: messages.at(-1)?.pos ?? -1 }).hold(id))) {
+        write(store, PENDING(chatKey), null); dropKnockArrival(store, chatKey, pending); pending = null;
+    }
     const raw = store.getRawMeta ?? store.getMeta;
     const version = sourceVersion(store, chatKey);
     let savedPending = raw(PENDING(chatKey)), savedKnocks = raw(KNOCKS(chatKey));

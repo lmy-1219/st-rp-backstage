@@ -10,7 +10,7 @@ import { registerPromptDefaults, promptText, promptTier } from './prompt-slots.m
 // 谁来写可换：测试期"排队"（写成外援包，由 AI 窗口写好交回）；api＝调 Fable（按钱封顶），没响应再交给窗口。
 // 上菜归程序：到时候的、前面那件已经了结的才进口袋，同时最多一样；过两个剧情日没人碰就沉底。
 import { createHash } from 'node:crypto';
-import { briefSection, activeIntimate, checkIntimate } from './setup.mjs';
+import { briefSection, activeIntimate, checkIntimate, reserveKey, reserveLabel, oneLabel, NAMELESS } from './setup.mjs';
 import { HOLD_KEYS, holdOf, heldStateOf, effectivePlanNode, nodeContext, nodeBasis, confirmedFacts, factKnownTo, validNodeRevision, verificationProofLive, correctionRev, possessionLossBases } from './held.mjs';
 import { briefSection as relationsSection } from './relations.mjs';
 import { repairQuotes } from './extract-output.mjs';
@@ -96,6 +96,7 @@ export const PLAN_EVENT_EXAMPLE = {
     "跟着约定": "",
     "用在": "角色甲与角色乙在地点乙闲下来时",
     "进场": "找上门",
+    "来访": "",
     "在哪": "",
     "谁去": "",
     "由头": "",
@@ -132,13 +133,14 @@ export const PLAN_EVENT_EXAMPLE = {
     "收尾": "角色甲把这份资料交还角色乙，交接完成就收。",
     "变数": ""
 };
-export const EVENT_FIELDS = [
+// ideas：完整规划用，放开候选资料里写明出处的素材和外界有痕迹的过往（WZ13）；近期事件补充不带。
+export function eventFields({ ideas = false } = {}) { return [
     '每件事写：哪条线；谁牵头（名册或关系表里的人；这个节点要用到名册里没有的人——一个房东、一个同行、一个新搬来的——先在"新面孔"里列出名字、一句是谁：这个人自己是做什么的、过着什么日子，不只写和〔玩家〕的关系、熟不熟（街坊熟人／生人）、没名字时怎么叫（称呼："街角面摊的老板""柜台后那个女人"），就能写他，程序会记进名册；',
     '  生人在露面、应答、知情里只用称呼，不写名字——城里没人知道每个陌生人叫什么，名字留在后台，主角那边问了、查了、看见名牌才用；街坊熟人可以直接叫名字；',
-    '只为这一局编，别借原作或别的故事里的人；真不是哪个人牵头的——传闻、某个势力的动静、这个地方本身的变化——才写"世界"）；露面——一句可以被看见的事（它冒出来的样子，不写它怎么收场）；应答——只写这件事给出的内容（带来的东西、查到的事、说出的话的意思）。别排要看玩家怎么接才发生的后续，牵头的人怎么回应交给前台照角色卡演；',
+    '只为这一局编，' + (ideas ? '别借原作或别的故事里的人（候选资料里写明出处的素材人物可以用，没有角色卡的照新面孔登记，沿用素材里的姓名和身份；凭记忆写的不算出处）' : '别借原作或别的故事里的人') + '；真不是哪个人牵头的——传闻、某个势力的动静、这个地方本身的变化——才写"世界"）；露面——一句可以被看见的事（它冒出来的样子，不写它怎么收场）；应答——只写这件事给出的内容（带来的东西、查到的事、说出的话的意思）。别排要看玩家怎么接才发生的后续，牵头的人怎么回应交给前台照角色卡演；',
     '沉底——没人理会时世界或局面会怎样，一句，不责备，别写牵头的人怎么退让或体谅；第几天后（今天为0）；用在什么场面（在场的人在哪、干什么时看见它）、分量多大（一句/半轮/一整轮）；',
     '屋里或手边已经有的东西，顺着这幕戏能带上一句的，进场写「眼前」，谁写在场的人或「世界」，其余照下面三种进场方式写。',
-    '进场——这件事怎么来到眼前，三选一：找上门（来电、敲门、楼下撞见、捎来的话，到了日子就能冒出来）；到现场（得有人去了那个地方才碰得上：看房碰上的中介、零件摊、包厢里等着的人）——再写"在哪"（几个字）、"谁去"（实际会去的人）、"由头"（这个人凭眼下知道的事，为什么想去；写本人需要，不预告现场的遭遇）、"路标"（玩家已经知道的去处和理由；还不知道就空着）。到场前需要递由头时，"入戏依据"写 {"本人打算":"姓名"}，或 {"记录":[本次材料中的编号]}；自己的打算只交给本人，已有消息保留是谁怎样知道的；镜头外（玩家不在的时候发生在牵头的人身上，他一个人去办事撞上的——那就是他自己的经历，剧情时间真过去了才算发生，提不提、怎么提由他）。能当着玩家发生的，别写成镜头外。',
+    '进场——这件事怎么来到眼前，三选一：找上门（来电、敲门、楼下撞见、捎来的话，到了日子就能冒出来）；到现场（得有人去了那个地方才碰得上：看房碰上的中介、零件摊、包厢里等着的人）——再写"在哪"（几个字）、"谁去"（实际会去的人）、"由头"（这个人凭眼下知道的事，为什么想去；写本人需要，不预告现场的遭遇）、"路标"（玩家已经知道的去处和理由；还不知道就空着）。到场前需要递由头时，"入戏依据"写 {"本人打算":"姓名"}，或 {"记录":[本次材料中的编号]}；自己的打算只交给本人，已有消息保留是谁怎样知道的；镜头外（玩家不在的时候发生在牵头的人身上，他一个人去办事撞上的——那就是他自己的经历，剧情时间真过去了才算发生，提不提、怎么提由他）。能当着玩家发生的，别写成镜头外。找上门的事，要本人到〔玩家〕面前的，"来访"写"当面"；只是捎个话、发个消息就行的留空。',
     LEAD_NOTE,
     '每件事再说清它是干什么用的、什么时候冒出来、什么时候作废、靠什么还成立、接了不接各落下什么、最多走到哪就算完（用意、触发、时效、前提、接了会怎样、没接会怎样、收尾，写法看最后的样例）——用意只写主线／关系／意外／氛围四个词之一，别写句子；其余几格各一两句，写实在的，别复述露面和触发。没接会怎样也照沉底写，写这件事给局面留下什么。',
     '触发里的时间照简报写日期和大概时段，比如「11月5日上午」；只写「上午」就是当天上午。',
@@ -151,7 +153,7 @@ export const EVENT_FIELDS = [
     '照牵头的人的性子排：他真不在乎的事（按名册里他的做派、聊天习惯），别写成他的难题——写成世界怎么对他，他怎么接由前台；他在乎的事，他会自己出手（找人、去办、开口、准备），写成他自己的事；',
     '写到开局单、世界书、账里已经有的事，时间、数目、谁、什么东西照原文写，别换说法、别改数（"将近半年里陆续……"别写成"半年前……"）：你写的会一字不差递给前台，换一个说法前台就跟着换，再被记成新的事实。',
     '知情——牵头的人凭自己的经历、收到的话和眼前所见，能知道哪一截，连着来路写。到了现场才会知道的，留到现场；来由——幕后为什么会有这件事，写给后续规划保持一致，不当作人物已经知道；母题——几个字，这件事是哪一类。',
-    '新编的隐情可以写进这一份的来由，先在同一份的「心里压着的事」或认知错位线里写清谁知道哪一版、什么在维持、什么会捅破，来由里沿用登记的人名和那件事的原话。账上已经发生的事照旧，不能抵触；没登记的隐情和其他新编的大设定只在整份规划的“下次带上”里当提议；短拍不新编大设定，沿用材料里已确立的设定。别把提议直接写进来由和知情。',
+    '新编的隐情可以写进这一份的来由，' + (ideas ? '先在同一份的「心里压着的事」或认知错位线里写清谁知道哪一版、什么在维持、什么会捅破（记在真正知情的人名下，不记在只掌握线索的人名下），' : '先在同一份的「心里压着的事」或认知错位线里写清谁知道哪一版、什么在维持、什么会捅破，') + '来由里沿用登记的人名和那件事的原话。账上已经发生的事照旧，不能抵触；没登记的隐情和其他新编的大设定只在整份规划的“下次带上”里当提议；短拍不新编大设定，沿用材料里已确立的设定。别把提议直接写进来由和知情。',
     '事情拿出来以后不会就这么完了：它会挂在知道的人心里，直到正文里有了着落（解决了、弄清了、放下了），或者过了一阵没人追，照"收尾"那句落地；有人问起、去查，就顺着来由往下。所以露面、应答只写这一拍，别替它收尾——它最多走到哪写在"收尾"里。',
     '一件事写一个拍子：露面、应答里别替场面收尾——谁什么时候走、一场戏什么时候散，看玩家和场面；别把离开、道别、"聊到后面"写进去。',
     '【说好的事】是角色和玩家自己定下的：排事以它们为骨架——到了那天会遇上什么、办的时候会撞见谁，排成跟着它的事（"跟着约定"写它的编号）；别排会把它挤掉的事。办不办、怎么办由前台和玩家；',
@@ -159,11 +161,11 @@ export const EVENT_FIELDS = [
     '已经有了结果的（办了、改了、没办成、就这么过去了），按结果排后续：谁因此高兴、失望、起疑、借机、找上门，小事也算，不带责备。有人没去的，他错过了什么、后来从谁那里怎么知道的，也是后续的来路。几件事可以撞在同一天，让人分身乏术——先顾哪件、不顾哪件是角色自己的选择，都会有后果。',
     '【用过的母题】里多的，这一份少用，要用就换个角度；【这一份的骰子】骰子只给你起念头，用得上就用，别为凑数硬排（骰子上的词换成这一局里说得通的样子，怎么长由你）。各格里别提"骰子"。',
     '',
-    "玩家的角色的底细（前史里只有〔玩家〕自己知道的那些）是给你安排剧情用的：把冲突、危险卡在〔玩家〕的本事应付得来、或者刚好应付不了的地方，从别的角色眼里、从场面上带出来；别交给任何角色，别写进知情。",
+    "玩家的角色的底细（前史里只有〔玩家〕自己知道的那些）是给你安排剧情用的：把冲突、危险卡在〔玩家〕的本事应付得来、或者刚好应付不了的地方，从别的角色眼里、从场面上带出来；" + (ideas ? "别直接交给任何角色。别人凭外界确有的痕迹（有人亲眼见过、留下了记录）查到的那一截，可以写进他的知情，连着来路写成证人说的、记录上写的或他猜的，不能写成他已经确认；没确认的写“像是”“还没确认”，别写“不知道”；露面、应答也只写到查到的那一截。没有外界痕迹的，不能让他知道。找上门的事，牵头人来之前的查访写进知情，不另排一件镜头外的事；见面以后才能弄清的，留给以后。" : "别交给任何角色，别写进知情。"),
     // 她的身体不排事（章程 J1）：以前"她的身体能由别的角色牵头"等于把她的伤病交给别人一轮轮端上来，越端越重
     "〔玩家〕的钱、〔玩家〕要去找谁这类事能由别的角色或\"世界\"牵头就别写〔玩家〕；〔玩家〕的身体不排事（伤病归〔玩家〕自己写）。非写〔玩家〕不可的，露面和应答写成别人看得见的迹象、别人提起的由头，别替〔玩家〕做决定——程序会交给在场开口的角色，从他眼里带出来。",
     '每一格（露面、应答、知情、来由、用在）单拿出来也得看得懂：前台一次只拿到这一格，看不到你写的别的格和前后文。谁（名字；生人写称呼）对谁、在哪（具体哪一处：谁家、哪条街、哪家店）、什么东西（谁的、从哪来的、是什么）都写出来；别写"那只箱子""那张脸""一个人来""电话这头""要人"这种只有你自己知道指什么的说法——写成"甲从乙那儿拿回来的那只箱子""别带甲来""要乙今晚独自来某处"。"外面""外头""楼下""这边"也是：写哪儿外头（"某楼外头""某店门口"）；东西现在在谁手上、是谁开来的、带来的写明（别写"甲的车停在外头"——写"乙开着甲那辆车来的，停在某店门口"），不然前台会当成眼前这地方、当成甲也来了。',
-    '别写台词，别替玩家说、做、想、选；别用原作或设定里的冷门细节（拿不准就写"街角那家"、用新面孔，或者问参谋）；已经发生的事按账本来，别改。',
+    '别写台词，别替玩家说、做、想、选；' + (ideas ? '别用原作或设定里的冷门细节（候选资料里写明出处的细节可以用，凭记忆写的不算出处）' : '别用原作或设定里的冷门细节') + '（拿不准就写"街角那家"、用新面孔，或者问参谋）；已经发生的事按账本来，别改。',
     '露面、应答、知情、来由里不写给后台或程序的话（"由系统推演""前台不用管""由骰子生成"、文件名、编号说明都不写）：这几格是故事里的事，迟早原样递到角色手上。',
     '人物从自己的处境出发：知道的有来路，想做的有自己的理由；没收到的话、还没去过的现场，仍是未知。来路接不上时，可以让事情换个合理方式来到眼前，也可以先留着。提议、猜想和已发生的事，沿用材料里的语气。',
     '有【势力账】时，各方的动向照它来：不知道实情的一方，照它以为的那样行事（被瞒着的照样信、照样合作，直到有人把事传到它那里）；没了结的约定两边都记着，谁违约、谁翻脸都要有缘由；',
@@ -171,7 +173,8 @@ export const EVENT_FIELDS = [
     '写了"什么时候才会来"的，条件没到别排。',
 
     EVENT_CONTRACT_NOTE,
-].join('\n');
+].join('\n'); }
+export const EVENT_FIELDS = eventFields();
 
 export const PLAN_SYSTEM = [
     '你在给一部长篇角色扮演做幕后规划。前台是另一个模型，它演角色、写正文，原作（这一局有的话）和设定的细节它比你熟；你写的东西会被程序拆成一格一格，',
@@ -220,18 +223,18 @@ export const PLAN_SYSTEM = [
     // 怎么排才好看（章程 J1，见 PLAN_TASTE）；简报里程序另给三样对账：类别排了几件、拖着的线、该来的还没来（见 buildBrief）
     ...PLAN_TASTE,
     '',
-    EVENT_FIELDS,
+    eventFields({ ideas: true }),
     '【上一个节点里的事】带着先前的走向；已发生的结果照事实接。没下文的口子逐件答收或续：收写一句落地；续在这一份排接着处理它的事，续成写题。一件最多续一次，标了这次只能收的就收；过程性的、玩家没再追的，收。沉了的事也可以留下影响。',
     '那里面还排着、在口袋里的，每件在“旧件”里按材料给的编号答一句：留（照旧留着，这一份别再写它）、撤（不合眼下了，写依据）、换（这一份里有一件接替它，“换成”写那件唯一的题，写依据）。不按题认旧件，同题的几件也分别答；留只表示保留，不代表前提已经核过。',
     '',
-    "{\n  \"局面\": \"角色甲借阅的资料已经看完，正准备与角色乙见面。\",\n  \"节点\": {\n    \"目标\": \"让这次借阅有着落\",\n    \"算成\": \"资料交还，双方确认这次借阅已结束\",\n    \"落空\": \"资料无法归还，双方明确放弃原交接\",\n    \"焦点\": \"角色甲如何解释资料中的分歧\",\n    \"焦点线\": \"线甲\"\n  },\n  \"线\": [\n    {\n      \"名\": \"线甲\",\n      \"走向\": \"从借阅后的分歧走到当面确认\",\n      \"收在\": \"资料交接和分歧有明确结果\"\n    }\n  ],\n  \"往后\": [\n    \"照这次交接的结果决定下一段\"\n  ],\n  \"下次带上\": [],\n  \"关系现状\": [\n    {\n      \"谁\": \"角色甲\",\n      \"对谁\": \"角色乙\",\n      \"现在\": \"角色甲想当面说明自己的看法\",\n      \"界线\": \"\"\n    }\n  ],\n  \"这一段留下的\": [],\n  \"主角团\": [\n    {\n      \"谁\": \"角色甲\",\n      \"想干\": \"把资料归还清楚\",\n      \"下一步\": \"与角色乙当面见面\",\n      \"拉她\": \"邀请玩家一起查看资料\",\n      \"团里\": [\n        {\n          \"跟谁\": \"角色乙\",\n          \"什么\": \"对资料内容仍有分歧\"\n        }\n      ],\n      \"心思\": {\n        \"想要\": \"这两天想听角色乙承认自己没有看过那页批注；再拖下去，他就没有借还资料当面问明白的机会了\",\n        \"出发点\": \"角色甲重视这次借阅的信任\",\n        \"打算\": \"见面时说明看法\",\n        \"瞒着\": \"\",\n        \"识破了\": \"\",\n        \"到哪为止\": \"双方明确彼此的看法\"\n      }\n    }\n  ],\n  \"感情线\": \"从各自猜测到听清彼此的看法\",\n  \"要紧的人\": [],\n  \"心里压着的事\": [\n    {\n      \"谁\": \"角色甲\",\n      \"事\": \"角色甲想说明对资料的一处疑虑\",\n      \"对谁\": \"角色乙\",\n      \"处置\": \"挑时候说\",\n      \"开口条件\": \"双方能单独谈话\",\n      \"说的场合\": \"地点乙没有其他人在场时\",\n      \"为什么\": \"角色甲不想让角色乙当众难堪\",\n      \"沿用\": \"\"\n    }\n  ],\n  \"假设\": [\n    {\n      \"内容\": \"角色乙可能仍愿意听角色甲说明\",\n      \"依据\": \"这是待确认的推想，尚未当面问过\"\n    }\n  ],\n  \"新面孔\": [],\n  \"旧件\": [],\n  \"口子\": [],\n  \"事件\": [\n    {\n      \"线\": \"线甲\",\n      \"谁\": \"角色甲\",\n      \"题\": \"归还资料\",\n      \"露面\": \"角色甲带着角色乙借出的资料来到地点乙。\",\n      \"应答\": \"角色甲带来了资料，也说明了查到的内容。\",\n      \"沉底\": \"角色甲先保管资料，等合适时再联系角色乙。\",\n      \"知情\": \"角色甲先前从角色乙处收到这份资料。\",\n      \"来由\": \"角色乙先前把资料借给角色甲查看。\",\n      \"第几天后\": 0,\n      \"跟着约定\": \"\",\n      \"用在\": \"角色甲与角色乙在地点乙闲下来时\",\n      \"进场\": \"找上门\",\n      \"在哪\": \"\",\n      \"谁去\": \"\",\n      \"由头\": \"\",\n      \"路标\": \"\",\n      \"入戏依据\": null,\n      \"引子\": \"\",\n      \"分量\": \"半轮\",\n      \"母题\": \"归还借物\",\n      \"类别\": \"日常\",\n      \"用意\": \"关系\",\n      \"触发\": {\n        \"场景\": \"角色甲能当面见到角色乙\",\n        \"目标\": \"角色甲已经看完资料\",\n        \"时间\": \"\"\n      },\n      \"时效\": {\n        \"直到\": \"角色甲已把这份资料交还角色乙\"\n      },\n      \"前提\": \"角色甲仍保管着角色乙借出的这份资料。\",\n      \"起因\": {\n        \"记录\": 1\n      },\n      \"持续条件\": [\n        {\n          \"条件\": \"角色甲仍保管着这份资料\",\n          \"依据\": {\n            \"记录\": 1\n          }\n        }\n      ],\n      \"接了会怎样\": \"这次借阅有了着落。\",\n      \"没接会怎样\": \"角色甲暂时继续保管资料。\",\n      \"露面条件\": \"角色甲带着资料在角色乙面前提起归还。\",\n      \"收尾\": \"角色甲把这份资料交还角色乙，交接完成就收。\",\n      \"变数\": \"\"\n    }\n  ]\n}",
+    "{\n  \"局面\": \"角色甲借阅的资料已经看完，正准备与角色乙见面。\",\n  \"节点\": {\n    \"目标\": \"让这次借阅有着落\",\n    \"算成\": \"资料交还，双方确认这次借阅已结束\",\n    \"落空\": \"资料无法归还，双方明确放弃原交接\",\n    \"焦点\": \"角色甲如何解释资料中的分歧\",\n    \"焦点线\": \"线甲\"\n  },\n  \"线\": [\n    {\n      \"名\": \"线甲\",\n      \"走向\": \"从借阅后的分歧走到当面确认\",\n      \"收在\": \"资料交接和分歧有明确结果\"\n    }\n  ],\n  \"往后\": [\n    \"照这次交接的结果决定下一段\"\n  ],\n  \"下次带上\": [],\n  \"关系现状\": [\n    {\n      \"谁\": \"角色甲\",\n      \"对谁\": \"角色乙\",\n      \"现在\": \"角色甲想当面说明自己的看法\",\n      \"界线\": \"\"\n    }\n  ],\n  \"这一段留下的\": [],\n  \"主角团\": [\n    {\n      \"谁\": \"角色甲\",\n      \"想干\": \"把资料归还清楚\",\n      \"下一步\": \"与角色乙当面见面\",\n      \"拉她\": \"邀请玩家一起查看资料\",\n      \"团里\": [\n        {\n          \"跟谁\": \"角色乙\",\n          \"什么\": \"对资料内容仍有分歧\"\n        }\n      ],\n      \"心思\": {\n        \"想要\": \"这两天想听角色乙承认自己没有看过那页批注；再拖下去，他就没有借还资料当面问明白的机会了\",\n        \"出发点\": \"角色甲重视这次借阅的信任\",\n        \"打算\": \"见面时说明看法\",\n        \"瞒着\": \"\",\n        \"识破了\": \"\",\n        \"到哪为止\": \"双方明确彼此的看法\"\n      }\n    }\n  ],\n  \"感情线\": \"从各自猜测到听清彼此的看法\",\n  \"要紧的人\": [],\n  \"心里压着的事\": [\n    {\n      \"谁\": \"角色甲\",\n      \"事\": \"角色甲想说明对资料的一处疑虑\",\n      \"对谁\": \"角色乙\",\n      \"处置\": \"挑时候说\",\n      \"开口条件\": \"双方能单独谈话\",\n      \"说的场合\": \"地点乙没有其他人在场时\",\n      \"为什么\": \"角色甲不想让角色乙当众难堪\",\n      \"沿用\": \"\"\n    }\n  ],\n  \"假设\": [\n    {\n      \"内容\": \"角色乙可能仍愿意听角色甲说明\",\n      \"依据\": \"这是待确认的推想，尚未当面问过\"\n    }\n  ],\n  \"新面孔\": [],\n  \"旧件\": [],\n  \"口子\": [],\n  \"候选\": [\n    {\n      \"编号\": 1,\n      \"处理\": \"采用\",\n      \"落在\": \"归还资料\",\n      \"说明\": \"\"\n    }\n  ],\n  \"事件\": [\n    {\n      \"线\": \"线甲\",\n      \"谁\": \"角色甲\",\n      \"题\": \"归还资料\",\n      \"露面\": \"角色甲带着角色乙借出的资料来到地点乙。\",\n      \"应答\": \"角色甲带来了资料，也说明了查到的内容。\",\n      \"沉底\": \"角色甲先保管资料，等合适时再联系角色乙。\",\n      \"知情\": \"角色甲先前从角色乙处收到这份资料。\",\n      \"来由\": \"角色乙先前把资料借给角色甲查看。\",\n      \"第几天后\": 0,\n      \"跟着约定\": \"\",\n      \"用在\": \"角色甲与角色乙在地点乙闲下来时\",\n      \"进场\": \"找上门\",\n      \"来访\": \"\",\n      \"在哪\": \"\",\n      \"谁去\": \"\",\n      \"由头\": \"\",\n      \"路标\": \"\",\n      \"入戏依据\": null,\n      \"引子\": \"\",\n      \"分量\": \"半轮\",\n      \"母题\": \"归还借物\",\n      \"类别\": \"日常\",\n      \"用意\": \"关系\",\n      \"触发\": {\n        \"场景\": \"角色甲能当面见到角色乙\",\n        \"目标\": \"角色甲已经看完资料\",\n        \"时间\": \"\"\n      },\n      \"时效\": {\n        \"直到\": \"角色甲已把这份资料交还角色乙\"\n      },\n      \"前提\": \"角色甲仍保管着角色乙借出的这份资料。\",\n      \"起因\": {\n        \"记录\": 1\n      },\n      \"持续条件\": [\n        {\n          \"条件\": \"角色甲仍保管着这份资料\",\n          \"依据\": {\n            \"记录\": 1\n          }\n        }\n      ],\n      \"接了会怎样\": \"这次借阅有了着落。\",\n      \"没接会怎样\": \"角色甲暂时继续保管资料。\",\n      \"露面条件\": \"角色甲带着资料在角色乙面前提起归还。\",\n      \"收尾\": \"角色甲把这份资料交还角色乙，交接完成就收。\",\n      \"变数\": \"\"\n    }\n  ]\n}",
 ].join('\n');
 
 // 调 API 写的规划附这一段：每格写短些，一次写得完、不被截断。
 // 件数（至多几件）、怎么摊只在 system 里说一遍（三家对比：两处说法打架，有的理解成"只排今天"），这里只管每格多长。
 export const BEAT_INTRO = "眼下这个节点照旧。下面先给正在演的这一场和刚发生的结果，再给这个节点的目标和已有的算成、落空条件，最后给还挂着的事、相关人物和他们各自知道的来路。先看接下来几场缺不缺事：正在演的戏自己有劲，或当前正在占着场面、马上要接的那件约定还在推进，就不补，交回 {\"事件\": []}；几天后的约定照日子等，不占住眼下。\n节点的算成、落空只供接续参考，和单件的收尾各管各的。没依据就别猜哪部分办成了、哪部分还没办成，时段过去不等于拒绝或双方取消。阶段结果仍由原核验决定，人物也得有自己的消息来路。\n缺的话，补零到三件此刻就用得上的，从刚发生的结果和已有来由里长出来，接住眼前的冲突，不替往后几天排。这次材料已证实办完的部分就别重排，有依据可以接还没办完的部分或写别的事，也可以交空表。不写“在哪件之后”。\n顶层只写“事件”，需要新增人物时可另写“新面孔”；不写节点、线、旧件、口子、下次带上、关系现状、这一段留下的、亲密线进度或其他顶层格。事件为空数组时，新面孔也不带来任何旧状态的修改。只输出 JSON。";
 export const INTIMATE_MODE_NOTE = "这里的一到两件是整个节点合计的数，已经排了的不重新配；短拍先看输入里的本节点已排亲密件和当前进度，只接眼下有依据的下一拍，不另交“亲密线进度”。";
-export const BEAT_EXAMPLE = "{\n  \"事件\": [\n    {\n      \"线\": \"线甲\",\n      \"谁\": \"角色甲\",\n      \"题\": \"归还资料\",\n      \"露面\": \"角色甲带着角色乙借出的资料来到地点乙。\",\n      \"应答\": \"角色甲带来了资料，也说明了查到的内容。\",\n      \"沉底\": \"角色甲先保管资料，等合适时再联系角色乙。\",\n      \"知情\": \"角色甲先前从角色乙处收到这份资料。\",\n      \"来由\": \"角色乙先前把资料借给角色甲查看。\",\n      \"第几天后\": 0,\n      \"跟着约定\": \"\",\n      \"用在\": \"角色甲与角色乙在地点乙闲下来时\",\n      \"进场\": \"找上门\",\n      \"在哪\": \"\",\n      \"谁去\": \"\",\n      \"由头\": \"\",\n      \"路标\": \"\",\n      \"入戏依据\": null,\n      \"引子\": \"\",\n      \"分量\": \"半轮\",\n      \"母题\": \"归还借物\",\n      \"类别\": \"日常\",\n      \"用意\": \"关系\",\n      \"触发\": {\n        \"场景\": \"角色甲能当面见到角色乙\",\n        \"目标\": \"角色甲已经看完资料\",\n        \"时间\": \"\"\n      },\n      \"时效\": {\n        \"直到\": \"角色甲已把这份资料交还角色乙\"\n      },\n      \"前提\": \"角色甲仍保管着角色乙借出的这份资料。\",\n      \"起因\": {\n        \"记录\": 1\n      },\n      \"持续条件\": [\n        {\n          \"条件\": \"角色甲仍保管着这份资料\",\n          \"依据\": {\n            \"记录\": 1\n          }\n        }\n      ],\n      \"接了会怎样\": \"这次借阅有了着落。\",\n      \"没接会怎样\": \"角色甲暂时继续保管资料。\",\n      \"露面条件\": \"角色甲带着资料在角色乙面前提起归还。\",\n      \"收尾\": \"角色甲把这份资料交还角色乙，交接完成就收。\",\n      \"变数\": \"\"\n    }\n  ],\n  \"新面孔\": []\n}";
+export const BEAT_EXAMPLE = "{\n  \"事件\": [\n    {\n      \"线\": \"线甲\",\n      \"谁\": \"角色甲\",\n      \"题\": \"归还资料\",\n      \"露面\": \"角色甲带着角色乙借出的资料来到地点乙。\",\n      \"应答\": \"角色甲带来了资料，也说明了查到的内容。\",\n      \"沉底\": \"角色甲先保管资料，等合适时再联系角色乙。\",\n      \"知情\": \"角色甲先前从角色乙处收到这份资料。\",\n      \"来由\": \"角色乙先前把资料借给角色甲查看。\",\n      \"第几天后\": 0,\n      \"跟着约定\": \"\",\n      \"用在\": \"角色甲与角色乙在地点乙闲下来时\",\n      \"进场\": \"找上门\",\n      \"来访\": \"\",\n      \"在哪\": \"\",\n      \"谁去\": \"\",\n      \"由头\": \"\",\n      \"路标\": \"\",\n      \"入戏依据\": null,\n      \"引子\": \"\",\n      \"分量\": \"半轮\",\n      \"母题\": \"归还借物\",\n      \"类别\": \"日常\",\n      \"用意\": \"关系\",\n      \"触发\": {\n        \"场景\": \"角色甲能当面见到角色乙\",\n        \"目标\": \"角色甲已经看完资料\",\n        \"时间\": \"\"\n      },\n      \"时效\": {\n        \"直到\": \"角色甲已把这份资料交还角色乙\"\n      },\n      \"前提\": \"角色甲仍保管着角色乙借出的这份资料。\",\n      \"起因\": {\n        \"记录\": 1\n      },\n      \"持续条件\": [\n        {\n          \"条件\": \"角色甲仍保管着这份资料\",\n          \"依据\": {\n            \"记录\": 1\n          }\n        }\n      ],\n      \"接了会怎样\": \"这次借阅有了着落。\",\n      \"没接会怎样\": \"角色甲暂时继续保管资料。\",\n      \"露面条件\": \"角色甲带着资料在角色乙面前提起归还。\",\n      \"收尾\": \"角色甲把这份资料交还角色乙，交接完成就收。\",\n      \"变数\": \"\"\n    }\n  ],\n  \"新面孔\": []\n}";
 
 export const API_PLAN_NOTE = '【这次的篇幅】少而准：名册里的人自己想干、和节点目标不相干的事也要有份（按兴趣和习惯，别全给主线）；露面一两句，应答至多 60 字，知情一两句，沉底一句，后果两格各一句。';
 
@@ -830,7 +833,7 @@ export const NODE_CHECK_SYSTEM = [
 ].join('\n');
 
 const knowersOf = r => [...new Set([r.holder_name, ...(r.audience ?? [])].filter(Boolean))].join('、');
-const knownNote = r => knowersOf(r) ? `（可知：${knowersOf(r)}）` : '';
+export const knownNote = r => knowersOf(r) ? `（可知：${knowersOf(r)}）` : '';
 const personSituation = e => e?.status ? `；处境：${e.status === 'away' ? '外头' : e.status}${e.way ? `，${e.way}` : ''}${e.place ? `，确知在${e.place}` : ''}` : '';
 const lineOf = r => `· [${r.id}] ${r.when} ${r.holder_name ?? r.holder}：${r.text}${knownNote(r)}`;
 
@@ -865,10 +868,14 @@ export function planSystem(options = {}) {
 }
 
 // 上一份心思只供规划接着排事。输入顺序是主角团在前、要紧的人在后，超预算从末尾删。
-export function previousMindLines(minds = []) {
+// 心思那几格写成一段文字：空格省略。规划简报和规划前备料共用。
+export function mindCells(mind, keys = MIND_KEYS) {
     const cell = value => typeof value === 'string' ? value.trim() : '';
+    return keys.filter(k => cell(mind?.[k])).map(k => `${k}${cell(mind[k]).slice(0, 80)}`);
+}
+export function previousMindLines(minds = []) {
     const rows = minds.flatMap(p => {
-        const cells = MIND_KEYS.filter(k => cell(p?.心思?.[k])).map(k => `${k}${cell(p.心思[k]).slice(0, 80)}`);
+        const cells = mindCells(p?.心思);
         return p?.谁 && cells.length ? [`· ${p.谁}${p.心思.小心思 === true ? '（小心思）' : ''}：${cells.join('；')}`] : [];
     });
     const head = ['【上一份写的心思】', '上一份给这些人写的心思（角色只拿到想要和出发点；其余供你排事）：这一份接着往下写，走到了就换新的，别原样再抄一遍。'];
@@ -904,7 +911,7 @@ function clippedOpenEventText({ text, ids, required = [] }, max) {
     return kept;
 }
 
-function planEventLines(items = [], max = Infinity, onOpenEvidence) {
+export function planEventLines(items = [], max = Infinity, onOpenEvidence) {
     return items.map(item => {
         const text = item.text.length <= max ? item.text : clippedOpenEventText(item, max);
         if (text.length > max) onOpenEvidence?.(OPEN_BRIEF_BLOCK);
@@ -929,7 +936,7 @@ export function buildBrief(s, { onIntimateHistory, onOpenEvidence } = {}) {
     const part = s.part ?? (start ? null : s.clock?.now ?? null);
     if (scaleNote(ts)) out.push(scaleNote(ts), '');
     // 节奏口味只在 planSystemOf 的 system 中追加。
-    if (setup) out.push(...briefSection(checkIntimate(setup, { names: [...(s.cast ?? []).map(x => x.name), s.userName].filter(Boolean) }), { open: s.openReserve ? x => s.openReserve.has(x.名) : null, skipShut: true }), ...(setup.玩家性别 === '其他' ? ["玩家的角色不用'他''她'称呼，直接叫名字。"] : []), '');
+    if (setup) out.push(...briefSection(checkIntimate(setup, { names: [...(s.cast ?? []).map(x => x.name), s.userName].filter(Boolean) }), { open: s.openReserve ? x => s.openReserve.has(x.名 || reserveKey(x)) || !!s.pointed?.has(reserveKey(x)) : null, skipShut: true }), ...(setup.玩家性别 === '其他' ? ["玩家的角色不用'他''她'称呼，直接叫名字。"] : []), '');
     // 各条线现状（T076）：开局单里的主线、储备线，加上最近几份规划里各排了几件；只摆事实，不评语不命令
     const lineRows = lineStatusLines(s.setup, s.lineHist, { names: (s.cast ?? []).map(x => x.name) });
     if (lineRows.length) out.push(LINES_TITLE, ...lineRows, '');
@@ -1125,11 +1132,106 @@ export function openGaps(menu, visible, { dayOf = () => 0, today = 0, close = CL
 export const PREP_NOTE = '【下面是规划前另查的备料】（从开局单、卡、资料里挑的候选，里面的说法可能还是开局时的样子；和账本、局面对不上的，以账本为准）';
 // 已经攒好的简报（要规划那一下攒的）补上备料：插在【本局此刻】前面；找不到就接在末尾
 export function placePrep(brief, extras = []) {
-    const add = extras.filter(Boolean);
+    const add = extras.filter(Boolean).map(x => placedPrep(x, String(brief))).filter(Boolean);
     if (!add.length) return brief;
     const block = [PREP_NOTE, ...add.flatMap(p => [p, ''])].join('\n');
     const at = String(brief).indexOf('【本局此刻】');
     return at < 0 ? `${brief}\n\n${block}` : `${brief.slice(0, at)}${block}\n${brief.slice(at)}`;
+}
+// 备料存的结构（prep.prepResult）；以前存的纯文字和参谋备忘认不成结构，原样用。
+export function prepData(stored) {
+    if (!String(stored ?? '').startsWith('{"备料":')) return null;
+    try { return JSON.parse(stored); } catch { return null; }
+}
+const ANSWER_NOTE = '上面每一条候选，在交回的"候选"里逐条回答：处理写采用、改用或不用；采用、改用的"落在"写这一份里事件的题或线名，改用的"说明"写改了什么，不用的"说明"写一句理由。不要求用几条，全部不用也行，别为了答"采用"硬排事件。';
+// 规划对候选资料的回答（WZ05）：[{编号, 处理, 落在, 说明}]；是否认得、落没落实，落账时再核（answerIdeas）
+export function ideaAnswersOf(v) {
+    const str = (x, max) => (typeof x === 'string' ? x.trim().slice(0, max) : '');
+    return (Array.isArray(v) ? v : []).map(a => ({ 编号: Number(a?.['编号']), 处理: str(a?.['处理'], 10), 落在: str(a?.['落在'], 60), 说明: str(a?.['说明'], 200) })).slice(0, 24);
+}
+// landing 收新事件题和答“留”的旧件题，保留重名；没有事件对上时才查线名。
+// 落账时的核对。候选以交回的那份规划实际看到的为准：memo＝那一批备料（外援包里存的那批，别的路用 plan_prep），
+// 每条设想都得在 brief 里，对不上整批不认（宁可不显示，也不能对错）。存储不引规划模块（T242），由 parsePlan 带给 submitPlan。
+// 函数本身固定是这一个（两次解析的结果要能比相等），回答走 parsePlan 的 ideaAnswers
+function answerCheck({ answers = [], memo, brief, landing, lines, note }) {
+    const ideas = prepData(memo)?.候选;
+    // 有回答、这一批里却没有候选：多半是按旧包交回的，一样记一笔
+    if (!ideas?.length) { if (answers.length) note('这一批和这次看到的简报对不上（那时还没有候选），不记回答'); return null; }
+    if (!ideas.every(c => String(brief ?? '').includes(`  设想：${c.设想}\n`))) { note('这一批和这次看到的简报对不上，不记回答'); return null; }
+    return answerIdeas(ideas, answers, landing, note, lines);
+}
+// "落在"和题、线名怎么算同一个，分两步。先两边只去标点、符号和空格比完整题名（有对上的就以此为准，几件算几件）；
+// 一件都没对上，才去掉回答这一侧多写的："姓名："“线名：”前缀、末尾括号、书名号或「」外的字。题名一侧始终不去。
+const bareName = value => String(value ?? '').replace(/[\p{P}\p{S}\s]/gu, '');
+function landingHits(answer, names) {
+    const same = value => (bareName(value) ? names.filter(x => bareName(x) === bareName(value)).length : 0);
+    const whole = same(answer);
+    if (whole) return whole;
+    let s = String(answer ?? '').trim().replace(/^[^：:]{1,20}[：:]/, '').trim().replace(/\s*[（(][^（()）]*[）)]\s*$/, '');
+    return same(s) || same(/[「《]([^」》]+)[」》]/.exec(s)?.[1]);
+}
+export function answerIdeas(ideas, answers, landing, note = () => {}, lines = []) {
+    const given = new Map(), repeated = [], unknown = [], odd = [];
+    for (const a of answers ?? []) {
+        if (!Number.isInteger(a.编号) || a.编号 < 1 || a.编号 > ideas.length) unknown.push(a.编号);
+        else if (given.has(a.编号)) repeated.push(a.编号);
+        else if (!['采用', '改用', '不用'].includes(a.处理)) odd.push(a.编号);
+        else given.set(a.编号, a);
+    }
+    const rows = ideas.map((c, i) => {
+        const a = given.get(i + 1);
+        const 落在 = a && a.处理 !== '不用' ? a.落在 : '';
+        const hits = landingHits(落在, landing) || landingHits(落在, lines);
+        return { 编号: i + 1, 人物: c.人物 ?? [], 依据: c.依据, 出处: c.出处 ?? '', 设想: c.设想, 经过: c.经过, 处理: a?.处理 ?? '', 落在, 说明: a?.说明 ?? '', 是否落实: hits === 1 };
+    });
+    const missing = rows.filter(r => !r.处理).map(r => r.编号);
+    for (const [label, list] of [['重复作答', repeated], ['编号不存在', unknown], ['处理认不出', odd], ['没有回答', missing]]) if (list.length) note(`${label}：${list.join('、')}`);
+    const unmet = rows.filter(r => ['采用', '改用'].includes(r.处理) && !r.是否落实).map(r => r.编号);
+    if (unmet.length) note(`采用未落实：${unmet.join('、')}`);
+    return rows;
+}
+// 结构 → 简报里的文字。points：这一份给全文的点名；withText：全文一起写在理由下面（退回插入时简报里没有别处可给）。
+export function prepText(d, { points = [], background = true, withText = false } = {}) {
+    const out = ['【Gemini 备料】（规划前读了整张卡、账本、原文、资料；下面都不是事实，用不用由你定）'];
+    if (background && d.背景) out.push(d.背景);
+    if (d.候选?.length) out.push('候选资料（在已有依据上提出的设想，还没有发生；用不用、怎么用由你定）', ...d.候选.flatMap((c, i) => [
+        `· 候选${i + 1}${c.人物?.length ? `｜人物：${c.人物.join('、')}` : ''}`,
+        `  依据：${c.依据}${c.出处 ? `（出处：${c.出处}）` : ''}`, `  设想：${c.设想}`, `  经过：${c.经过}`]), ANSWER_NOTE);
+    if (points.length) out.push('点名的储备剧情线（给全文只是让你读到，出现条件和门槛照旧要核）', ...points.flatMap(p => [
+        `· 「${reserveLabel(p)}」${p.理由 ? `：${p.理由}` : ''}`, ...(withText ? [`  全文：${p.全文}`] : [])]));
+    return out.length > 1 ? out.join('\n') : '';
+}
+// 点名里去掉原规则已经给了全文的，取前 2 条
+export const POINT_MAX = 2;
+function placedPrep(stored, brief) {
+    const d = prepData(stored);
+    if (!d) return stored;
+    return prepText(d, { points: (d.点名 ?? []).filter(p => !brief.includes(`${p.名 || NAMELESS}：${p.内容}`)).slice(0, POINT_MAX), withText: true });
+}
+// 规划简报用：点名按现在的开局单认（名称和内容都一致），认不出、改成终局专用的忽略；open＝原规则已给全文的线名。
+// slim＝压缩时用的写法：有候选或点名的省去背景，别的交给 half 截后半。
+export function briefPrep(extras, { setup = null, open = new Set(), half = x => x, note = () => {} } = {}) {
+    const prep = [], slim = [], pointed = new Set(), people = [];
+    let dropped = false, halved = false;
+    for (const stored of extras.filter(Boolean)) {
+        const d = prepData(stored);
+        if (!d) { prep.push(stored); slim.push(half(stored)); halved = true; continue; }
+        const found = (d.点名 ?? []).flatMap(p => {
+            const x = setup?.储备线?.find(x => reserveKey(x) === reserveKey(p));
+            if (!x || x.终局) { note(`plan prep 点名的「${reserveLabel(p)}」在开局单里认不出（改过、删掉了或改成终局专用），不给全文`); return []; }
+            return open.has(x.名 || reserveKey(x)) ? [] : [p];
+        });
+        if (found.length > POINT_MAX) note(`plan prep 点名超过 ${POINT_MAX} 条，略去 ${found.slice(POINT_MAX).map(p => `「${reserveLabel(p)}」`).join('')}`);
+        const points = found.slice(0, POINT_MAX);
+        for (const p of points) pointed.add(reserveKey(p));
+        people.push(...(d.候选 ?? []).flatMap(c => c.人物 ?? []));
+        const full = prepText(d, { points });
+        if (!full) continue;
+        prep.push(full);
+        if (d.候选?.length || points.length) { slim.push(prepText(d, { points, background: false })); dropped ||= !!d.背景; }
+        else { slim.push(half(full)); halved = true; }
+    }
+    return { prep, slim, pointed, people, dropped, halved };
 }
 // "这一局到现在"按（谁、哪句）去重，只留头一回；去完空了的那天不列
 export function dedupeStory(days) {
@@ -1245,15 +1347,15 @@ export function lineCounts(plans, name, { names = [] } = {}) {
     return { plans: recent.length, total, last: at < 0 ? null : at + 1 };
 }
 export function lineStatusLines(setup, plans, { names = [] } = {}) {
-    const tail = x => {
-        const c = lineCounts(plans, x.名, { names });
+    const tail = (x, name = x.名) => {
+        const c = lineCounts(plans, name, { names });
         if (!c) return null;
         return c.total ? `最近 ${c.plans} 份排过 ${c.total} 件，最近一次是${c.last === 1 ? '上一份' : `往前第 ${c.last} 份`}` : `最近 ${c.plans} 份没排过`;
     };
     const cell = (k, v) => clip(v, LINE_CLIP[k]);
     const main = (setup?.主线 ?? []).filter(x => x?.名).map(x => `· 主线「${x.名}」：${[cell('内容', x.内容), tail(x)].filter(Boolean).join('；')}`);
-    const reserve = (setup?.储备线 ?? []).filter(x => x?.名).map(x => `· 储备线「${x.名}」：${[cell('内容', x.内容), x.条件 ? `条件：${cell('条件', x.条件)}` : '条件没写',
-        x.门槛 && `门槛：${cell('门槛', x.门槛)}`, x.露法 && `露法：${cell('露法', x.露法)}`, x.可选 ? '可选' : '必用', x.终局 && '终局专用', !x.可选 && tail(x)].filter(Boolean).join('；')}`);
+    const reserve = (setup?.储备线 ?? []).filter(x => x?.名 || x?.内容).map(x => `· 储备线「${reserveLabel(x)}」：${[cell('内容', x.内容), x.条件 ? `条件：${cell('条件', x.条件)}` : '条件没写',
+        x.门槛 && `门槛：${cell('门槛', x.门槛)}`, x.露法 && `露法：${cell('露法', x.露法)}`, x.可选 ? '可选' : '必用', x.终局 && '终局专用', !x.可选 && (x.名 ? tail(x) : oneLabel(setup.储备线, x) && tail(x, reserveLabel(x)))].filter(Boolean).join('；')}`);
     return [...main, ...reserve];
 }
 
@@ -1378,7 +1480,7 @@ export function sofarPrompt(prev, node) {
 }
 export const parseSofar = text => String(text ?? '').replace(/^\s*```[a-z]*\s*|\s*```\s*$/gi, '').replace(/^【[^】]*】\s*/, '').trim().slice(0, 800);
 
-const REASONS = {
+export const REASONS = {
     first: '这一局还没有规划：从开场出发，规划第一个节点。',
     node_done: '上一个节点算成了：规划下一个节点。',
     node_failed: '上一个节点明显落空了：从眼下的局面重新规划一个节点。',
@@ -1398,7 +1500,7 @@ const REASONS = {
 };
 
 // 规划的 JSON：先原样，再修正文里的半角引号。
-function looseJson(body) {
+export function looseJson(body) {
     try { return JSON.parse(body); } catch {}
     try { return JSON.parse(repairQuotes(body)); } catch {}
     return null;
@@ -1925,7 +2027,7 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
             line: str(m['线'], 30), after: str(m['在哪件之后'], 30), motif: str(m['母题'], 12),
             promiseRef: Number(String(m['跟着约定'] ?? '').replace(/^\D+/, '')) || null,
             offscreen: !near && (m['镜头外'] === true || m['进场'] === '镜头外' || OFFSCREEN_FIT.test(str(m['用在'], 120))),
-            ...(ENTRIES.includes(m['进场']) ? { entry: m['进场'] } : {}), place: str(m['在哪'], 40), goer: str(m['谁去'], 40), errand: str(m['由头'], 200), signpost: str(m['路标'], 80),
+            ...(ENTRIES.includes(m['进场']) ? { entry: m['进场'] } : {}), ...(m['进场'] === '找上门' && m['来访'] === '当面' ? { visit: '当面' } : {}), place: str(m['在哪'], 40), goer: str(m['谁去'], 40), errand: str(m['由头'], 200), signpost: str(m['路标'], 80),
             category: str(m['类别'], 20), purpose: purposeOf(m['用意']), trigger: triggerOf(m['触发']), ttl: ttlFrom(m['时效'], [...names, ...faces.map(f => f.name), ...player]), premise: clean(m['前提']).slice(0, 200),
             ifTaken: clean(m['接了会怎样']).slice(0, 200), ifSunk: clean(m['没接会怎样']).slice(0, 200),
             // 收尾（最多走到哪就算完、完了落下什么）、变数（打的戏会出的意外）：章程 K1
@@ -1954,6 +2056,8 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
             item.conditions = [{ condition: relation.row.条件.trim(), basis: conditionReference(relation.row, sourceIds, relation),
                 relation: relation.kind, promiseVersion: relation.version }];
         }
+        // 来访只认「当面」、只给找上门的件（T283）：写了别的当没写明，记一笔、不退件
+        if (m['进场'] === '找上门' && m['来访'] != null && m['来访'] !== '' && !item.visit) warnings.push(`「${item.title}」来访：原写${String(JSON.stringify(m['来访'])).slice(0, 60)}，当没写明`);
         if (echoCause) echoSources.set(item, echoCause);
         if (responseParts) diagnosticParts.set(item, responseParts);
         const access = parsePlayerEntry(given.起步, { player, contactTarget: sourceIds?.contactTarget, sourcePlayer: sourceIds?.sourcePlayer });
@@ -2056,7 +2160,7 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
     dropped.push(...progress.dropped);
     const faceMaterial = kept.map(item => item[PARSED_RESPONSE_PARTS] ? { ...item, respond: publicResponse(item[PARSED_RESPONSE_PARTS]) } : item);
     return { ...(contract ? { mode, empty: events.length === 0, ok: events.length === 0 || kept.length > 0, ...(events.length && !kept.length ? { failure: 'plan_all_rejected' } : {}) } : {}), written: events.length, warnings, goal: str(n?.['目标'] ?? raw['目标'], 300), node, items: kept, bringNext: list(raw['下次带上'], 8, 200), dropped: dropped.map(note => publicResponseNote(note, diagnosticParts.get(note.item))), faces: faces.filter(f => faceMaterial.some(i => i.who === f.name || JSON.stringify(i).includes(f.name))), olds: oldsOf(raw['旧件'], { byId: contract }),
-        crew: crewPlan, keyPeople, romance, gaps, ...(progress.items.length ? { intimateProgress: progress.items } : {}),
+        crew: crewPlan, keyPeople, romance, gaps, ...(mode !== 'beat' ? { ideaAnswers: ideaAnswersOf(raw['候选']), answerCheck } : {}), ...(progress.items.length ? { intimateProgress: progress.items } : {}),
         ...(kept.some(item => echoSources.has(item)) ? { echoSources: new Map(kept.filter(item => echoSources.has(item)).map(item => [item, echoSources.get(item)])) } : {}) };
 }
 

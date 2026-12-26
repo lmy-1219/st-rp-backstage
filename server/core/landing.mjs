@@ -125,7 +125,7 @@ function readSourceProjection(db, chatKey) {
     const limits = context?.limits ?? new Map();
     const meta = key => json(q('select value from meta where key = ?').get(key)?.value);
     const drafts = meta(`door_handoffs:${chatKey}`) ?? [];
-    const messages = q(`select s.pos, s.fp, s.sid, s.hidden, s.sw, s.sent_at, m.is_user, m.speaker, m.name from chat_seq s
+    const messages = q(`select s.pos, s.fp, s.sid, s.hidden, s.sw, s.swipes, s.sent_at, m.is_user, m.speaker, m.name from chat_seq s
         join chats c on c.key = s.chat_key join messages m on m.story_id = c.story_id and m.fp = s.fp where s.chat_key = ? order by s.pos`).all(chatKey)
         .map(m => ({ ...m, doorRevision: drafts.find(d => sameSource(d, m))?.revision ?? null }));
     const entries = chats.flatMap(c => (meta(`arrivals:${c.key}`) ?? []).map(e => ({ ...e, origin: c.key })));
@@ -189,9 +189,25 @@ function readSourceProjection(db, chatKey) {
             if (!b.incomplete && !dependencies.has(b.id)) dependencies.set(b.id, context?.dependencies(b, options));
         return projectSource(basis, { ...index, dependencies }, options);
     };
+    // 同窗上门只把“来过”挂在叩门楼。原稿仍在这楼的版本表里，且叩门本身仍成立，才认同卡换稿。
+    const swipedKnock = (entry, basis, through) => {
+        const saved = basis.delivery;
+        if (!saved || chat.parent_key || basis.origin !== chatKey || saved.pos !== entry.at || saved.pos > through) return null;
+        const current = messages[saved.pos];
+        if (!current || current.hidden || !Number.isInteger(current.sw) || current.sw === saved.sw
+            || !sameText(json(current.swipes)?.[saved.sw], saved.fp)) return null;
+        const visit = adapted.find(e => e.knock && e.source_basis?.id === basis.id && e.avatar === basis.avatar && e.at === saved.pos);
+        if (!visit) return null;
+        const knock = (meta(`knocks:${chatKey}`) ?? []).find(k => k.way === '上门' && !k.lapsed && k.avatar === visit.avatar
+            && k.at === visit.at && sameText(k.fp, visit.fp) && isDeepStrictEqual(k.sourceStep, visit.sourceStep));
+        return knock && arrivalState(knock, messages, [knock]) === 'live' ? current : null;
+    };
     const arrival = (entry, options) => {
         const basis = arrivalBasis(entry);
-        return basis ? evaluate(basis, options) : { state: 'unknown', reason: '缺唯一进场来源', pos: null };
+        if (!basis) return { state: 'unknown', reason: '缺唯一进场来源', pos: null };
+        // 只在本次进场读取中核当前稿的交付身份，其余来源照核。事实、菜单和原始回执始终用保存稿。
+        const current = options?.phase === 'prepare' && swipedKnock(entry, basis, options.through);
+        return evaluate(current ? { ...basis, delivery: sourceMessage(current) } : basis, options);
     };
     let bySid, receiptIndex, legacyDeliveries, receiptPeople;
     const readLegacyDeliveries = () => {

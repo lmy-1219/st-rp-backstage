@@ -114,7 +114,8 @@ function terms(text) {
     return out;
 }
 
-export function pickChunks(chunks, query, { budget = 40000 } = {}) {
+// size：一段按多长算（默认只算正文）
+export function pickChunks(chunks, query, { budget = 40000, size = c => c.text.length } = {}) {
     const q = terms(query);
     if (!q.size || !chunks.length) return [];
     const docs = chunks.map(c => ({ c, t: terms(`${c.title}\n${c.text}`) }));
@@ -129,9 +130,9 @@ export function pickChunks(chunks, query, { budget = 40000 } = {}) {
     const out = [];
     let used = 0;
     for (const { c } of ranked) {
-        if (used + c.text.length > budget) continue;
+        if (used + size(c) > budget) continue;
         out.push(c);
-        used += c.text.length;
+        used += size(c);
     }
     return out;
 }

@@ -295,6 +295,26 @@ export function toText(data, { omitTheme = false } = {}) {
     return out.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n';
 }
 
+// 简报里没有名称的储备剧情线给全文时的开头
+export const NAMELESS = '（没有名称）';
+// 储备剧情线认哪一条：名称和内容都一致（没有名称的靠内容区分）。
+export const reserveKey = x => `${x?.名 ?? ''}\u0000${x?.内容 ?? ''}`;
+// 显示用的名字：没有名称的取内容开头 24 字。
+export const reserveLabel = x => x?.名 || String(x?.内容 ?? '').replace(/\s+/g, ' ').trim().slice(0, 24);
+export const oneLabel = (list, x) => list.filter(y => reserveLabel(y) === reserveLabel(x)).length === 1;
+// 储备线的文字版（toText 那一种写法）按开局单次序编号。
+export function reserveRows(list = []) {
+    return list.map((x, i) => {
+        const only = toText({ 储备线: [x] }), at = only.indexOf('\n', only.indexOf('【储备线】')) + 1;
+        return only.slice(at, only.indexOf('\n\n【亲密线】', at)).replace(/^- /, `${i + 1}. `);
+    });
+}
+// 规划前备料：储备线从开局单文字版里拿出来另列，带编号（没有名称的也在）。
+export function splitReserve(data, options) {
+    const rest = toText({ ...data, 储备线: [] }, options).replace(/^【储备线】[^\n]*\n+/m, '');
+    return { rest, reserve: reserveRows(data.储备线).join('\n') };
+}
+
 // 用户改过的文本 → 开局单（用户确认过的每条都算数）。
 export function fromText(text, { names: roster = null } = {}) {
     const data = blankSetup();
@@ -596,7 +616,7 @@ export function briefSection(data, { open = null, skipShut = false } = {}) {
     each('主线（只当主题）：', data.主线.map(x => `${x.名}：${x.内容}`));
     // 9/27 审计：储备线每次整份给，规划者看见什么就倾向于用什么，设定满的局会变成推任务。平时只给名字和条件；
     // 开了的（玩家碰到了、转向对得上、手上的线已经在用）才给全文。条件看着已经对上了，可以先起这条线（"线"里写它的名字），下一次给全文。
-    const full = x => [`${x.名}：${x.内容}`, x.可选 ? '可选' : '必用', x.条件 && `条件：${x.条件}`, x.露法 && `露法：${x.露法}`, x.门槛 && `门槛：${x.门槛}`, x.终局 && '终局专用', x.拉扯 && `拉扯：${x.拉扯}`].filter(Boolean).join('；');
+    const full = x => [`${x.名 || (open ? NAMELESS : '')}：${x.内容}`, x.可选 ? '可选' : '必用', x.条件 && `条件：${x.条件}`, x.露法 && `露法：${x.露法}`, x.门槛 && `门槛：${x.门槛}`, x.终局 && '终局专用', x.拉扯 && `拉扯：${x.拉扯}`].filter(Boolean).join('；');
     const shut = x => [`${x.名}`, x.可选 ? '可选' : '必用', x.条件 ? `条件：${x.条件}` : '条件：没写', x.门槛 && `门槛：${x.门槛}`, x.终局 && '终局专用'].filter(Boolean).join('；');
     // skipShut（规划简报用，T076）：没开的储备线在【各条线现状】里已经一行带齐条件、门槛、露法，这里不再重复一份简写；开了的全文照给
     const hidden = open && skipShut ? data.储备线.filter(x => !open(x)) : [];
@@ -611,10 +631,17 @@ export function briefSection(data, { open = null, skipShut = false } = {}) {
 
 // 这回哪几条储备线给全文（O-22）：转向对得上的；手上的线（上一个节点的线、菜单里的线）已经在用的；
 // 最近的聊天、还开着的想法里碰到了它（名字去掉"线"字，至少两个字）的。
-export function reserveOpen(data, { thread = null, lines = [], text = '' } = {}) {
+// 没有名称的线，规划照【各条线现状】写的是显示名；显示名在本局储备线里只对得上一条时才认（回的 Set 里放空名称那一条本身的键）。
+export function reserveOpen(data, { thread = null, lines = [], text = '', note = () => {} } = {}) {
     const core = n => String(n ?? '').replace(/(支线|路线|线)$/, '').trim();
     const hit = n => lines.some(l => l && (l === n || (core(l).length >= 2 && core(l) === core(n))));
-    return new Set((data?.储备线 ?? []).filter(x => x.名 && (x.名 === thread || hit(x.名) || (core(x.名).length >= 2 && String(text).includes(core(x.名))))).map(x => x.名));
+    const open = new Set((data?.储备线 ?? []).filter(x => x.名 && (x.名 === thread || hit(x.名) || (core(x.名).length >= 2 && String(text).includes(core(x.名))))).map(x => x.名));
+    for (const x of data?.储备线 ?? []) {
+        if (x.名 || !lines.includes(reserveLabel(x))) continue;
+        if (oneLabel(data.储备线, x)) open.add(reserveKey(x));
+        else note(`储备剧情线的显示名「${reserveLabel(x)}」对得上不止一条，不给全文`);
+    }
+    return open;
 }
 
 // 参谋的本局前提（程序自动带上，问的人不用再写）。

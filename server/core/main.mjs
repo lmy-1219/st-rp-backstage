@@ -20,8 +20,8 @@ import { SCENE_SYSTEM, OUTING, scenePrompt, parseScene, admitImpulse, stillThere
 import { periodGapOpen } from './tempo.mjs';
 import { STATE_SYSTEM, statePrompt, parseState, foldState, grounded, dropRemoteHere, herOwnOnly, stateRead } from './state.mjs';
 import { parseGlance, completeGlance } from './glance.mjs';   // 看一眼：此刻的样子＋兴头并成一次调用（用户 10/16）
-import { PREP_SYSTEM, PREP_BUDGET, prepPrompt, prepMemoText } from './prep.mjs';
-import { loadLibrary, pickChunks } from './advisor.mjs';
+import { PREP_SYSTEM, prepPrompt, prepResult, prepLibrary, prepBasisText } from './prep.mjs';
+import { loadLibrary } from './advisor.mjs';
 import { createVectors } from './vectors.mjs';
 import { createPresets } from './presets.mjs';
 import { createTuning } from './tuning.mjs';
@@ -52,7 +52,7 @@ import { unansweredLine, promisesFor, pullOf, placeNow } from './waiting.mjs';
 import { doorFor, narratorHandoff, doorHandoffLive, fallbackPick } from './door.mjs';
 import { knockNow, knockCandidate, beginKnock, knockAdvance, answerKnock, turnFor, autoLeave, markLeft, waitingKnock, pendingKnock, ringKnock, ringingKnock, takeRing, dropPendingKnock, knocksOf, sourceStep, recentLapsed, leaveDoubts, answerLeaves, cameDoubts, answerCame, takePendingLeft, acknowledgeLeaves, KNOCK_JUDGE_SYSTEM, knockJudgePrompt, parseKnockJudge } from './auto.mjs';   // 自动进离场与调度（D-201）
 import { pendingFor } from './pending.mjs';
-import { beatBrief, planningInput, startPlanningBeat, completePlanningBeat, receivePlanningCheck, planningCheckBasis, planBrief, planningView, nodeCheckLines, nodeCheckTaken, writeNodeVerdict, stageReceiptBasis, awayMaterial, storyContext, sceneMaterial, advanceImpulse, prepMaterial, situationMaterial, prefetchFor, intimatePlanOptions, intimateSetup } from './slot.mjs';
+import { beatBrief, planningInput, startPlanningBeat, completePlanningBeat, receivePlanningCheck, planningCheckBasis, planBrief, nodeCheckLines, nodeCheckTaken, writeNodeVerdict, stageReceiptBasis, awayMaterial, storyContext, sceneMaterial, advanceImpulse, prepMaterial, situationMaterial, prefetchFor, intimatePlanOptions, intimateSetup } from './slot.mjs';
 import { AWAY_SYSTEM, AWAY_REVISE_SYSTEM, parseAway, awayPrompt, revisePrompt, pinNames, actualDaysOf } from './away.mjs';
 import { FRESH_SYSTEM, freshPrompt, staleSpans, applyFresh, freshAnswerValid, voiceOf, PREVIOUS } from './fresh.mjs';
 import { STAY_SYSTEM, stayPrompt, parseStay, applyStay } from './stay.mjs';
@@ -218,8 +218,8 @@ const planPacket = ({ id, chatKey, brief, responseBasis }, why) => {
     return holdPlanPersona(store, { id, chatKey, reason: store.planById(id)?.reason }) ?? handoffs.request({
         kind: 'plan', key: String(id), chatKey, why, system: planSystemFor(chatKey, 'claude', getConfig()), user: brief,
         task: '当规划者：读【输入】里这一局此刻的账，按【系统提示】规划一个主线节点（局面、节点、这个节点里的事、往后），只输出它要的那个 JSON。这是长规划，要全面：值得起一个子代理慢慢想',
-        checks: '"谁"必须是名册或关系表里的人、各格不能缺（用意、触发、时效、前提缺一不收）、露面应答知情来由里不能有写给后台的话，不合格的那件会被丢掉；"旧件"里答了留、撤、换的照办；一件都没过就退回；年份对不上年表的退回',
-        extra: advisorNote(id), meta: { planId: id, responseBasis, inputVersion: store.planInputVersion(id, brief) },
+        checks: '"谁"必须是名册或关系表里的人，或在新面孔里列出的人、各格不能缺（用意、触发、时效、前提缺一不收）、露面应答知情来由里不能有写给后台的话，不合格的那件会被丢掉；"旧件"里答了留、撤、换的照办；一件都没过就退回；年份对不上年表的退回',
+        extra: advisorNote(id), meta: { planId: id, responseBasis, inputVersion: store.planInputVersion(id, brief), prep: store.getMeta(`plan_prep:${id}`) ?? null },
     });
 };
 // 按此刻的账重攒简报（关系表、开局单改过，或者剧情往前走了）；攒不出来就用要规划那会儿的。
@@ -232,7 +232,7 @@ const freshBrief = (planId, onResponseBasis, persist = true) => {
         const through = store.planResponseCutoff(plan);
         if (through == null && plan.anchor_pos != null) throw new Error('plan_late：原截止楼已失效');
         // 备料、参谋备忘放在设定之后、局面之前（三家对比：接在末尾离输出最近，被原样搬进规划）
-        const brief = planBrief(store, records, plan.chat_key, { reason: plan.reason, rerollOf: Number(store.getMeta(`replan_of:${planId}`)) || null, verdict: v?.verdict ?? null, thread: v?.thread ?? null, stageVerdict: responseBasis?.stageVerdict, factionNet: packOf(plan.chat_key)?.factions ?? null, seeds: packOf(plan.chat_key)?.seeds ?? [], sit: getConfig().situation.enabled ? situation : null, prices: packOf(plan.chat_key)?.table ?? null, facts: packOf(plan.chat_key)?.facts ?? null, prep: [prep, memo], budget: getConfig().planner.briefChars, through, onResponseBasis: value => { responseBasis = value; } });
+        const brief = planBrief(store, records, plan.chat_key, { reason: plan.reason, rerollOf: Number(store.getMeta(`replan_of:${planId}`)) || null, verdict: v?.verdict ?? null, thread: v?.thread ?? null, stageVerdict: responseBasis?.stageVerdict, factionNet: packOf(plan.chat_key)?.factions ?? null, seeds: packOf(plan.chat_key)?.seeds ?? [], sit: getConfig().situation.enabled ? situation : null, prices: packOf(plan.chat_key)?.table ?? null, facts: packOf(plan.chat_key)?.facts ?? null, prep: [prep, memo], budget: getConfig().planner.briefChars, through, onResponseBasis: value => { responseBasis = value; }, onPrepNote: log });
         if (persist) store.setPlanBrief(plan.id, brief, responseBasis);
         onResponseBasis?.(responseBasis);
         return brief;
@@ -332,7 +332,15 @@ function checkPlanRepair(original, repaired, system) {
             visit(x, [...path, key]);
         }
     };
-    visit(value); return text;
+    visit(value);
+    if (ideaKey(original) !== null && ideaKey(original) !== ideaKey(text)) throw new Error('修的时候改了内容');
+    return text;
+}
+// 对候选资料的回答整格照原稿：编号是数字、处理只有三个词，逐字核对认不出对调和改处理。
+// 键和值漏引号、中文引号、单引号当同一种写法，只比编号和处理本身
+function ideaKey(text) {
+    const block = /候选["'“”‘’]?\s*[:：]?\s*(\[[^\[\]]*\])/.exec(String(text))?.[1];
+    return block === undefined ? null : [...block.replace(/["'“”‘’]/g, '').matchAll(/(编号|处理)\s*[:：]?\s*(\d+|采用|改用|不用)/g)].map(x => `${x[1]}=${x[2]}`).join(',');
 }
 async function planModelCall({ chatKey, attempt, config, stage, prompt, speaker = '(规划)', repair = false }) {
     const p = config.planner, e = config.extractor;
@@ -507,7 +515,7 @@ handoffs.register('plan', {
         store.updatePlanAttempt(attempt, { stage: '备料' });
         // 要规划那次备料没做成（杂务窗 9/30：开局那次认不到 Gemini 的钥匙，重试照样没有）：重试前补一份；还是没成就不带，照常写
         if (!store.getMeta(`plan_prep:${plan.id}`)) {
-            const prep = await prepMemo({ chatKey: plan.chat_key }).catch(error => { log(`plan ${plan.id} prep failed again: ${error.message}`); return null; });
+            const prep = await prepMemo({ chatKey: plan.chat_key, planId: plan.id }).catch(error => { log(`plan ${plan.id} prep failed again: ${error.message}`); return null; });
             if (prep) store.setMeta(`plan_prep:${plan.id}`, prep);
         }
         requirePlanAttempt(attempt);
@@ -560,7 +568,7 @@ const onRequest = ({ id, chatKey, brief, responseBasis, reason, verdict = null, 
         if (prep || memo) {
             try {
                 let rebuiltBasis = basis;
-                b = rebrief ? rebrief([prep, memo].filter(Boolean), value => { rebuiltBasis = value; }) : placePrep(brief, [prep, memo]);
+                b = rebrief ? rebrief([prep, memo].filter(Boolean), value => { rebuiltBasis = value; }, log) : placePrep(brief, [prep, memo]);
                 basis = rebuiltBasis;
             } catch (error) {
                 log(`plan ${id} rebrief failed: ${error.message}`);
@@ -575,22 +583,32 @@ const onRequest = ({ id, chatKey, brief, responseBasis, reason, verdict = null, 
     })().catch(error => { const failure = planFailure(error); store.finishPlanAttempt(attempt, { status: failure === 'late' ? 'late' : 'failed', failure }); log(`plan ${id} prepare failed: ${error.message}`); });
 };
 
-// 规划前备料：用"备料"那一环节（默认跟着参谋），读得多、便宜；这一局选了素材包就按最近的原文挑一叠资料一起给。
+// 规划前备料：用"备料"那一环节（默认跟着参谋），读得多、便宜；这一局选了素材包就整包给，超过上限按选题依据挑。
 async function prepMemo({ chatKey, planId }) {
     const stopped = playStop(store, chatKey, getConfig()); if (stopped) return stopped;
     const cfg = getConfig(), s = cfg.stages.prep;
     if (!s?.baseUrl || !s.apiKey || !s.model || records.spentToday() >= cfg.extractor.dailyBudgetUsd) return null;
-    const pack = packOf(chatKey);
-    const through = store.planById(planId)?.anchor_pos ?? null;
-    const recentText = planningView(store, records, chatKey, through).store.currentMessages(chatKey).slice(-12).map(m => m.text).join('\n');
-    const library = pack ? pickChunks(loadLibrary(pack.dir), recentText, { budget: PREP_BUDGET.library }) : [];
+    // 截止位置照现在的楼核出来（前面删过楼，存的楼位会偏）；原截止消息已经失效就不补做
+    const plan = store.planById(planId);
+    const through = plan ? store.planResponseCutoff(plan) : null;
+    if (through == null && plan?.anchor_pos != null) return null;
+    const material = prepMaterial(store, records, chatKey, { through, planId });
+    prepBasisText(material.basis, { onDrop: n => log(`plan ${planId} prep 选题依据超长：从末尾省去 ${n} 行`) });
+    try {
+        const pack = packOf(chatKey);
+        if (pack) {
+            const got = prepLibrary(loadLibrary(pack.dir), prepBasisText(material.basis, { exclusions: false }));
+            if (got.over) log(`plan ${planId} prep 素材超过上限：按选题依据取 ${got.chunks.length} 段，放不下跳过 ${got.skipped} 段`);
+            material.library = got.chunks;
+        }
+    } catch (error) { log(`plan ${planId} prep 素材包读取失败：${error.message}`); }
     const started = Date.now();
     try {
-        const r = await createModelClient({ ...s, maxOutputTokens: 8000, timeoutMs: 300000, stream: true }).complete({ system: PREP_SYSTEM, user: prepPrompt(prepMaterial(store, records, chatKey, { library, through })) });
+        const r = await createModelClient({ ...s, maxOutputTokens: 8000, timeoutMs: 300000, stream: true }).complete({ system: PREP_SYSTEM, user: prepPrompt(material) });
         const costUsd = ((r.usage?.input ?? 0) * s.priceInPerM + (r.usage?.output ?? 0) * s.priceOutPerM) / 1e6;
         records.logAssemble({ chatKey, speaker: '(备料)', model: s.model, servedModel: r.servedModel, status: 'done', usage: r.usage, costUsd, ms: Date.now() - started, raw: r.text });
         log(`plan prep for ${chatKey}: ${r.usage?.input ?? '?'} in, $${costUsd.toFixed(3)}`);
-        return prepMemoText(r.text);
+        return prepResult(r.text, { reserves: material.reserves, log: line => log(`plan ${planId} prep ${line}`) });
     } catch (error) {
         records.logAssemble({ chatKey, speaker: '(备料)', model: s.model, status: 'failed', ms: Date.now() - started, error: error.message });
         throw error;
@@ -1358,12 +1376,17 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
     if (brief && !(!!brief.dialed === dialed && (brief.avatar ? brief.avatar === avatar : identities.filter(e=>e.name===brief.who).length===1 && brief.who===who) && (brief.mode ?? 'come') === mode && (brief.way??'')===way && (!brief.origin||brief.origin===origin) && (!brief.sourceVersion||brief.sourceVersion===version) && (sameText(brief.fp, briefTip?.fp) || !brief.fp && !briefTip?.fp || briefNear))) brief = null;
     if (prepare && (brief || arriving.has(key))) return { ok: true, prepared: true };
     if (!knock && !prepare && !brief && arriving.has(key)) { await arriving.get(key).catch(() => {}); return arrive({ chatKey, who, avatar, mode, way, anchor, knock, handoff }); }
+    // T283：提前理好的那份若不是按引他来的这一件理的（写明当面来访），不沿用，免得来由说成另一件
+    const visitOf = id => (store.menuOf(chatKey, { all: true }).find(m => m.id === id)?.visit === '当面' ? id : null);
+    if (brief && playerKnock?.source?.type === 'pocket' && (brief.visitItem ?? null) !== visitOf(playerKnock.source.id)) brief = null;
     let offer = null;
     try { offer = JSON.parse(store.getMeta(`arrival_offer:${chatKey}`) ?? 'null'); } catch {}
     // 门上点进来的（D-175）：由头取门的名单里他那一项；结算写的联系照旧算 settle（进场后标用掉）
     if (!offer) {
         try {
-            const item = doorFor(store, records, chatKey, { present: [], recentUser: '', timeline: timelineFor(store, records, chatKey, msgs) }).items.find(i => i.avatar === avatar);
+            const top = doorFor(store, records, chatKey, { present: [], recentUser: '', timeline: timelineFor(store, records, chatKey, msgs) }).items.find(i => i.avatar === avatar);
+            // 叩门引自写明当面来访的那件（T283）：来由也取这一件，不拿他门上排在前面的另一件
+            const item = top && ([top, ...(top.alternatives ?? [])].find(c => c.visit && c.source.type === playerKnock?.source?.type && c.source.id === playerKnock?.source?.id) ?? top);
             // sent：旁白替他递过的那条消息、来电（场记章程 B1），进场那份接着这条说
             if (item) offer = { who: item.who, avatar: item.avatar, why: item.reason ?? '', way: '', from: item.source?.type === 'contact' ? 'settle' : item.source?.type ?? 'user', source: item.source ?? null, lines: item.lines ?? [], sent: item.sent ?? null, earlier: item.earlier ?? null };
         } catch {}
@@ -1459,7 +1482,7 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
         // 无简报时只接本次核过的来源，同一角色门上的别项不借来作由头。
         if (!offer?.source || offer.source.type !== playerKnock.source?.type || offer.source.id !== playerKnock.source?.id) offer = null;
     } else if (working) {
-        store.setMeta(`arrival_brief:${chatKey}`, JSON.stringify({ who, avatar, fp: briefTip?.fp ?? '', mode, way, origin, handoff, sourceVersion:version, got, ...(dialed ? { dialed } : {}), ...(knock ? { knock: true, pos: tip?.pos ?? 0 } : {}) }));
+        store.setMeta(`arrival_brief:${chatKey}`, JSON.stringify({ who, avatar, fp: briefTip?.fp ?? '', mode, way, origin, handoff, sourceVersion:version, got, ...(dialed ? { dialed } : {}), ...(offer?.source?.type === 'pocket' && visitOf(offer.source.id) != null ? { visitItem: offer.source.id } : {}), ...(knock ? { knock: true, pos: tip?.pos ?? 0 } : {}) }));
     }
     if (prepare) { log(`arrive ${chatKey} ${who}: prepared ${got ? 'brief' : 'no brief'}`); return { ok: true, prepared: true }; }
     const at = (msgs.at(-1)?.pos ?? -1) + 1;   // 他从下一条起在场（叩门的：就是他那条）
@@ -1484,6 +1507,10 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
         ...(offer?.sent?.surface ? { sent: { way: offer.sent.way, surface: offer.sent.surface, respond: offer.sent.respond ?? '' } } : {}),
         // 没人接又来找的：头一回那条（没递到玩家眼前，或者玩家没理）
         ...(offer?.earlier?.surface ? { earlier: { way: offer.earlier.way, surface: offer.earlier.surface, respond: offer.earlier.respond ?? '' } } : {}) };
+    // T283：自动来访由写明当面来访的口袋件引出、这回是上门（玩家自己叫的不算）：记下是哪件，头一回开口先给它（slot.menuFor）
+    const visitItem = knock && step?.kind === 'pocket' && !linked?.playerRequest && !/电话|消息/.test(arr.how)
+        && store.menuOf(chatKey, { all: true }).find(m => m.id === step.id)?.visit === '当面' ? step.id : null;
+    if (visitItem != null) arr.visitItem = visitItem;
     // 结算写的这一回带着"顺带"（waiting.mjs）：他人找上门来，约他的那人正好在——顺便把约好的那件提前到眼下（只认人真到了的）
     let pull = null;
     if (offer?.from === 'settle' && !/电话|消息/.test(arr.how)) {
@@ -1493,7 +1520,7 @@ async function arrive({ chatKey, who, avatar = null, prepare = false, mode = 'co
     store.setMeta(`arrived:${chatKey}`, JSON.stringify(arr));
     // 每次进场挂在哪条后面（at、那条的指纹）：删回去重来以后，隔离扩展还开着的区间对不上哪次还算数的进场，场面表就不认它
     // 带上怎么来的、在哪：场面表按各人自己最近一次进场认远程（"刚进场的"只有一份，后来的人一进场就盖掉了前一个打电话的）
-    const entry = { source_basis, who, avatar, at, fp: tip?.fp ?? null, basisDay, sourceStep: step, how: arr.how || '', ...(arr.where ? { where: arr.where } : {}), brief: { why: arr.why, saw: arr.saw, meanwhile: arr.meanwhile, sent: arr.sent, earlier: arr.earlier }, ...(knock ? { knock: true } : {}) };
+    const entry = { source_basis, who, avatar, at, fp: tip?.fp ?? null, basisDay, sourceStep: step, how: arr.how || '', ...(arr.where ? { where: arr.where } : {}), brief: { why: arr.why, saw: arr.saw, meanwhile: arr.meanwhile, sent: arr.sent, earlier: arr.earlier }, ...(knock ? { knock: true } : {}), ...(visitItem != null ? { visitItem } : {}) };
     try { const list = JSON.parse(store.getRawMeta(`arrivals:${chatKey}`) ?? '[]') ?? []; store.setMeta(`arrivals:${chatKey}`, JSON.stringify([...list, entry].slice(-40))); } catch {}
     store.setMeta(`arrival_offer:${chatKey}`, null);
     store.setMeta(`arrival_request:${chatKey}`, null);

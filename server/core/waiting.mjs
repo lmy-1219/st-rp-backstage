@@ -66,7 +66,7 @@ export function dropTry(waits, who, at) {
 export function unansweredLine(d, { userName = '玩家', span = '' } = {}) {
     // T273：玩家点了「未接通」的那一通——是玩家打给他、他没接到；他回找就是打回去
     if (d.item?.dialed) return { text: `${userName}打电话找过${d.who}，${d.who}没接到，不知道来意`, elapsed: span || '有一阵了', n: d.n, how: '打来电话' };
-    const how = d.item?.label === '来电' || /电话|来电|呼叫/.test(d.item?.reason ?? '') ? '打来电话' : d.item?.label === '上门' ? '找上门' : '发来消息';
+    const how = d.item?.visit === '当面' ? '找上门' : d.item?.label === '来电' || /电话|来电|呼叫/.test(d.item?.reason ?? '') ? '打来电话' : d.item?.label === '上门' ? '找上门' : '发来消息';
     return { text: `${d.who}${how}找过${userName}，${userName}一直没接：${String(d.item?.reason || d.item?.label || '').slice(0, 160)}`, elapsed: span || '有一阵了', n: d.n, how };
 }
 

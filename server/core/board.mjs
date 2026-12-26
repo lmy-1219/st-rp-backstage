@@ -473,7 +473,9 @@ export function boardFor(store, records, chatKey, { anchor = null, present = nul
 
 // 来源版本只覆盖判断实际读过的前缀；后来的新段不会使较早的事件失效。
 // 纠正版本的标记＝按局那份＋（本窗有私有提议时）本窗那份；没有时和以前逐值相同，已存的判断不会因升级失效。内联写，按函数名拆源码的测试夹具取不到外面的常量\r
-export function sourceVersion(store, chatKey, through = null) {
+// rowsOnly：只认楼号和正文指纹。隐藏旧楼（省上下文）不算改动，隐藏楼上的记录照样有效；名册、纠正、场面标记变了也不算
+export function sourceVersion(store, chatKey, through = null, { rowsOnly = false } = {}) {
+    if (rowsOnly) return createHash('sha256').update(JSON.stringify(store.currentMessages(chatKey).filter(m => through == null || m.pos <= through).map(m => [m.pos, m.fp]))).digest('hex');
     const chat = store.requireChat(chatKey);
     return versionOf({messages:store.currentMessages(chatKey),roster:store.getCast?.(setupKeyOfChat(store, chat))??[],correctionRev:typeof correctionTag==='function'?correctionTag(store,chat):(store.getMeta?.(`correction_rev:${chat.story_id}`)??''),identityChoices:store.getMeta?.(`card_choices:${chatKey}`)??''},through);
 }

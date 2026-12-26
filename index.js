@@ -657,7 +657,9 @@ export function planRevealHtml(p, esc, start = null) {
     const lines = [...new Set(current.map(m => m.line ?? ''))];
     const rows = lines.map(l => `${l ? `<h4>${esc(l)}</h4>` : ''}${current.filter(m => (m.line ?? '') === l).map(row).join('')}`).join('');
     const n = p.node, head = n ? [n.局面 && `<p><b>局面</b>：${esc(n.局面)}</p>`, `<p><b>这个节点</b>：${esc(n.目标 || p.goal || '')}${n.跨度 ? `（大概${esc(n.跨度)}）` : ''}</p>`, (n.算成 || n.落空) && `<p><small>算成：${esc(n.算成 || '—')}；落空：${esc(n.落空 || '—')}</small></p>`, n.线?.length && `<p>${n.线.map(l => `<b>${esc(l.名)}</b>：${esc(l.走向)}`).join('<br>')}</p>`, n.往后?.length && `<p><small>往后：${n.往后.map(esc).join('；')}</small></p>`].filter(Boolean).join('') : `<p>${esc(p.goal ?? '（还没有）')}</p>`;
-    return `<h3>幕后规划</h3><h4>当前</h4>${head}${rows || '<p>当前没有待用的件。</p>'}<details><summary>已结束的旧件（${old.length} 件）</summary>${old.map(row).join('')}</details>`;
+    const answer = c => !c.处理 ? '没有回答' : `${c.处理}${c.处理 === '不用' || c.是否落实 ? '' : '（采用未落实）'}${c.落在 ? `，落在：${c.落在}` : ''}${c.说明 ? `。${c.说明}` : ''}`;
+    const ideas = n?.候选?.length ? `<details><summary>候选资料（${n.候选.length} 条）</summary>${n.候选.map(c => `<div style="margin:.5em 0"><b>${esc(String(c.编号))}. ${esc((c.人物 ?? []).join('、'))}</b><br>设想：${esc(c.设想)}<br>依据：${esc(c.依据)}${c.出处 ? `（出处：${esc(c.出处)}）` : ''}<br>经过：${esc(c.经过)}<br><small>处理：${esc(answer(c))}</small></div>`).join('')}</details>` : '';
+    return `<h3>幕后规划</h3><h4>当前</h4>${head}${rows || '<p>当前没有待用的件。</p>'}${ideas}<details><summary>已结束的旧件（${old.length} 件）</summary>${old.map(row).join('')}</details>`;
 }
 function noticeStory(chatKey, notice, scope = '') {
     if (!notice?.id || !notice.text) return;
