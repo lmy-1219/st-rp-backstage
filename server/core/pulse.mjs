@@ -14,9 +14,9 @@ export const TURN_MOTIF = '拐弯';
 const CLOCK_MOTIF = '代价钟';
 export const PULSE_HEADING = '【走势对账】';
 const PULSE_TASTE = {
-    'plan.pulse-turn': '这一份给它排一件够分量的拐弯，从这条线自己的界线、压着的事、没了结的旧账、外头盯着的人里找来路，往哪边拐由你定，别和上一次同向。',
-    'plan.pulse-loose': '外头该来一件有分量的事。',
-    'plan.pulse-tight': '这一份只排轻的，重的往后放。',
+    'plan.pulse-turn': '这一份让它起一次变化，从这条线里人物想办的事、刚得到的机会、压着的事或没了结的旧账里找来路。往好里变、往难里变都行，刚到手的别收回。',
+    'plan.pulse-loose': '外头该来一件新鲜事，好事、怪事、麻烦都行，轻重照这一局的样子。别因为平静就排生死关头。',
+    'plan.pulse-tight': '这一份给人喘口气，轻重照开局的约定。',
 };
 registerPromptDefaults(PULSE_TASTE);
 const THEME_TASTE = {

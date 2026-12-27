@@ -3055,7 +3055,7 @@ export function openStore(file) {
         }
         const logUpTo = through == null ? null : q(`select coalesce(max(id), 0) id from menu_log where chat_key = ? and pos <= ? and status not in (${TRACE_ONLY})`).get(chatKey, through).id;
         for (const m of missedScenes(menuOf(chatKey, { logUpTo }), planById(planId), through))
-            items.set(m.id, { id: m.id, title: m.title, missed: m.missed.why });
+            items.set(m.id, { id: m.id, title: m.title, missed: m.missed.why, ...(m.plan_id === planId && m.twist ? { twist: m.twist } : {}) });
         return [...items.values()];
     }
 

@@ -52,7 +52,7 @@ import { STAGE_RECEIPT } from './stage-receipt.mjs';
 import { openingLines, bodyRows, OPEN_SCENE, SEED } from './opening.mjs';
 // 规划简报里的主角团、还没下文的口子（章程 K1）
 import { crewTies } from './relations.mjs';
-import { openGaps, CLOSE_UNITS, intimatePair, responseResultLine, responseSummary, hasScopedResponse, knownNote, planEventLines, mindCells } from './planner.mjs';
+import { openGaps, CLOSE_UNITS, intimatePair, responseResultLine, responseSummary, hasScopedResponse, knownNote, planEventLines, mindCells, withoutTwist } from './planner.mjs';
 import { sharedNote } from './prep.mjs';
 import { toText as relationsText, planRoster } from './relations.mjs';
 import { normalizeRelations, slotLines as relationLines, leaderOf, followersOf, personOf, givesWork, giverLine, mentionLines, currentRelations } from './relations.mjs';
@@ -3222,7 +3222,7 @@ export function beatBrief(store, records, chatKey, input = planningInput(store, 
         ...lines(context.visible.filter(r => ['做', '说', '了结', '改变', '关系', '消息'].includes(r.type)).slice(-16).map(record)), ...lines(facts), ...lines((scene.world ?? []).map(r => JSON.stringify(r))),
         '【眼下这个节点】', ...lines(node ? [JSON.stringify({ 目标: node.目标状态 === false ? null : node.目标, ...conditions, 焦点: node.焦点, 焦点线: node.焦点线,
             线: node.线, 假设: node.假设, 往后: node.往后, 已说出的心事: node.已说出的心事 })] : []),
-        ...(intimate ? ['【本节点已排的亲密件与当前进度】', ...lines(menu.filter(m => m.plan_id === snapshot.planId && m.purpose === '亲密').map(m => JSON.stringify(m))),
+        ...(intimate ? ['【本节点已排的亲密件与当前进度】', ...lines(menu.filter(m => m.plan_id === snapshot.planId && m.purpose === '亲密').map(m => JSON.stringify(withoutTwist(m)))),
             ...currentIntimateProgress(store, chatKey).map(r => JSON.stringify(r))] : []),
         '【还挂着的事】', ...lines(context.visible.filter(r => !r.closed_by && (r.type === '想法' || r.promise)).slice(-12).map(record)),
         ...lines(menu.filter(m => !fulfillmentWithdraws(m)).map(m => `[事${m.id}] ${JSON.stringify({ 谁: m.who, 题: m.title, 状态: m.status,
@@ -5036,7 +5036,7 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
     const previousItems = [...new Map([...rerolledItems.filter(hasHistory), ...currentMenu.filter(m => !unseen(m))].map(m => [m.id, m])).values()];
     const handovers = handoverItems.filter(m => m.missed || !previousItems.some(row => row.id === m.id));
     const menu = previousItems.filter(m => !fulfillmentWithdraws(m) && !handovers.some(row => row.missed && row.id === m.id)).map(m => ({
-        ...m, response: responses.get(m.id), refusalPending: refusalHold(m.id),
+        ...m, twist: m.plan_id === last?.id ? m.twist : null, response: responses.get(m.id), refusalPending: refusalHold(m.id),
         answeredBeforeSinking: /^sunk/.test(m.status) && m.settled_pos <= cutoff
             && choseBeforeMissed(sourceStore, sourceRecords, chatKey, m.id, m.settled_pos),
     }));
@@ -5127,7 +5127,11 @@ export function planBrief(store, records, chatKey, { present = null, reason = nu
         money: moneyLines(buildLedger(s.visible, { named: namedParties(s.roster, s.userName), roster: s.roster.map(entry => entry.name).filter(Boolean), cast: s.roster, relation: rel, messages: s.messages, history: store.historyOf?.(chatKey) }), { name: '全局', when: s.when, max: 8, roster: castNames, relation: rel }).slice(1),
         absent: s.people().map(p => ({ ...p, level: s.closenessOf(p.person).level, lastSeen: p.lastPos < 0 ? '（还没出场，never）' : relativeDay(s.today - s.dayOf(p.lastPos), s.ts),
             status: [personState(p.person)?.status ?? (p.lastPos < 0 ? 'never' : '外头'), personState(p.person)?.way, personState(p.person)?.place ? `确知在${personState(p.person).place}` : null].filter(Boolean).join('，') })),
-        menu, handovers: handovers.map(m => ({ ...m, response: responses.get(m.id), refusalPending: refusalHold(m.id) })), bringNext: last?.bring_next ? JSON.parse(last.bring_next) : [],
+        menu, handovers: handovers.map(m => {
+            const missed = m.missed ? previousItems.find(row => row.id === m.id) : null;
+            const { entry, fit, contract, lead, signpost } = missed ?? {};
+            return { entry, fit, contract, lead, signpost, ...m, response: responses.get(m.id), refusalPending: refusalHold(m.id) };
+        }), bringNext: last?.bring_next ? JSON.parse(last.bring_next) : [],
         setup,
         intimateProgress: intimateProgressFor(store, records, chatKey, s, { items: intimateItems, responses }),
         // 储备线平时只给名字和条件（O-22）；转向对得上、手上的线在用、最近聊到了的给全文
@@ -5573,7 +5577,7 @@ export function sceneMaterial(store, records, chatKey, sources = {}) {
         // 饭局没发生就被提前，那人就知道了饭桌上才会听到的事）
         menu: menu.filter(m => !refusalHold(m.id) && !optionalWaitBlocked(m) && !goalOf(m) && (m.status === 'waiting' ? !['waiting', 'unverified'].includes(availability.get(m.id)?.entry)
             : m.status === 'pocket' && availability.get(m.id)?.allowed !== false))
-            .sort((a, b) => Number(focusLine(b, node)) - Number(focusLine(a, node))).slice(0, 12),
+            .sort((a, b) => Number(focusLine(b, node)) - Number(focusLine(a, node))).slice(0, 12).map(withoutTwist),
         lastScene: s.messages.filter(m => !m.playerDm).slice(-SCENE_MESSAGES).map(m => `[${m.name ?? m.speaker}] ${String(m.text).replace(/<#[0-9.]+#>/g, '').replace(/\s+/g, ' ').trim().slice(0, SCENE_CHARS)}`),
         messages: s.messages,
     };

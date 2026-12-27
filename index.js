@@ -2,7 +2,7 @@
 // ① 接入的窗口里，消息一有变化就把"当前序列"增量同步给后台（只传指纹，后台缺哪条正文才补传哪条）；
 // ② 每次某个角色要发言前，向后台要"只给他的那一格"，临时塞进这次请求，用完即清；
 // ③ 设置面板里的开关与状态。后台连不上时什么都不做，ST 照常。
-import { visibleTo, filterVisible, knockHtml, autoDoorHtml, guideHtml, guideStaleOn, guideClosed, freshDoorNotices, soloDoorToast, createArrivalBatcher, sealArrival, sealedHolds, unsealArrival, sortArrivals, arrivalToastLines, unmutedMembers, autoTurnEnabled, playerTyping, automodeHintDue, applyLeaveEvent, classify, openSegment, closeSegment, residentFromStart, ensureCameraPresence, repairResidentSegment, restoreSegment, runLeaveAttempt, leaveRetryView } from './sync.mjs';   // 自动进离场与调度（1c）：谁看得见、候着那一行
+import { visibleTo, filterVisible, knockHtml, autoDoorHtml, contactButtons, freshDoorNotices, soloDoorToast, createArrivalBatcher, sealArrival, sealedHolds, unsealArrival, sortArrivals, arrivalToastLines, unmutedMembers, autoTurnEnabled, playerTyping, automodeHintDue, applyLeaveEvent, classify, openSegment, closeSegment, residentFromStart, ensureCameraPresence, repairResidentSegment, restoreSegment, runLeaveAttempt, leaveRetryView } from './sync.mjs';   // 自动进离场与调度（1c）：谁看得见、候着那一行
 import { removedMembers, speakerOf, fingerprintMessage, buildSequence, batches, keepRecentRounds, olderReplies, filterLore, planPlacement, SLOT_MACROS, CAMERA_FLAG, cameraPromptPlan, cameraBookPlan, cardNamedInGroup, isCamera, setCamera, loreHash, narratorSaysI, namedIn, doorMark, captureDoorHandoff, doorHandoffs, doorHtml, cameraJoinPoint, addedMembers, arriveOpts, personaPayload, createPersonaWatch } from './sync.mjs';
 import { observeManualLeaveCommand, visibilityTag, inUse, activeRoster, CALL_AUDIENCES, presetSlots, statusPrompt, captureStatusBoard } from './sync.mjs';
 import { cutByPresence, storyTimeAt, windowAnchors, registerBoardOverlay, registerPreparationOverlay, ledgerFrozen, cutFuture, claimBranch, unclaimedBranch, presenceAt, presentAt, openingSpeakers } from './presence.mjs';
@@ -215,7 +215,7 @@ async function api(route, body, timeout = 30000, { background = false, keep, ori
     }
 }
 
-const state = { epoch: 0, chatKey: null, syncing: false, dirty: false, timer: null, status: null, plan: null, planTimer: null, collapsed: null, note: '', door: { items: [], lit: null }, guide: { open: false, items: [] }, remote: null, entering: new Map() };
+const state = { epoch: 0, chatKey: null, syncing: false, dirty: false, timer: null, status: null, plan: null, planTimer: null, collapsed: null, note: '', door: { items: [], lit: null }, remote: null, entering: new Map() };
 Object.assign(state, { rosterMutation: 0, rosterPending: 0 });
 
 // ---------- T070 新加的数值（用户 10/25：决定过的数值要报；回执"新加的数值"一节逐条列） ----------
@@ -349,31 +349,11 @@ function noticeSoloDoor(items, lit) {
     for (const { item } of fresh) globalThis.toastr?.info(soloDoorToast(item), 'RP：幕后', { timeOut: SOLO_DOOR_TOAST_MS });
 }
 
-// ---------- 「接下来」路标卡（T074）：停住时自动弹一次，输入框旁常驻按钮随时点开。卡不是聊天消息，不写进 chat、不进提示词 ----------
-// 点一条只把那句填进输入框（括号包着，玩家能改），不自动发送；顺手记一笔玩家选了什么
-async function askGuide(manual) {
-    if (!state.chatKey || !settings().enabled) { state.guide = { open: false, items: [] }; render(); return; }
-    const chatKey = state.chatKey, epoch = state.epoch;
-    const present = presentNames(ctx()).filter(n => n !== ctx().name1);
-    try {
-        const r = await api('guide', { chatKey, present, manual: !!manual });
-        if (epoch !== state.epoch || state.chatKey !== chatKey) return;
-        if (manual) state.guide = { open: true, items: r.items ?? [] };
-        else if (r.show) state.guide = { open: true, items: r.items ?? [] };
-    } catch { if (manual) globalThis.toastr?.info('后台暂时连不上，路标卡拿不到。', 'RP：幕后'); }
-    render();
-}
-function guidePick(button) {
-    const box = document.querySelector('#send_textarea');
-    if (box) { box.value = button.dataset.fill ?? ''; box.dispatchEvent(new Event('input', { bubbles: true })); box.focus(); }
-    const offered = (state.guide.items ?? []).map(i => i.text);
-    if (state.chatKey) api('guide-pick', { chatKey: state.chatKey, picked: button.dataset.text ?? '', offered, kind: button.dataset.kind === 'skip' ? 'skip' : 'sign' }).catch(() => {});
-    state.guide = { open: false, items: [] }; render();
-}
-function guideWrite() {
-    if (state.chatKey) api('guide-pick', { chatKey: state.chatKey, picked: '', offered: (state.guide.items ?? []).map(i => i.text), kind: 'write' }).catch(() => {});
-    state.guide = { open: false, items: [] }; render();
-    document.querySelector('#send_textarea')?.focus();
+// 收到回复仍让后台检查停滞，必要时登记补事件的评估信号。
+async function askGuide() {
+    if (!state.chatKey || !settings().enabled) return;
+    const c = ctx(), present = presentNames(c).filter(n => n !== c.name1);
+    await api('guide', { chatKey: state.chatKey, present, manual: false });
 }
 
 const TYPE_ORDER = ['改变', '想法', '了结', '钱', '关系', '说', '心里', '做', '时间'];
@@ -1489,6 +1469,13 @@ function addWand() {
     item.innerHTML = '<div class="fa-solid fa-scroll extensionsMenuExtensionButton"></div><span>开局单（RP：幕后）</span>';
     item.addEventListener('click', () => wandSetup().catch(() => {}));
     menu.append(item);
+
+    const contacts = document.createElement('div');
+    contacts.id = 'rpe_wand_contacts';
+    contacts.className = item.className;
+    contacts.innerHTML = '<div class="fa-solid fa-phone extensionsMenuExtensionButton"></div><span>显示／隐藏电话和消息按钮</span>';
+    contacts.addEventListener('click', () => toggleContactButtons());
+    menu.append(contacts);
 }
 async function wandSetup() {
     const c = ctx();
@@ -4013,7 +4000,7 @@ export function panelPageHtml(page) {
         <div class="rpe-grid">${button('setup', '开局单')}${button('cast', '名册')}${button('relations', '关系表')}${button('presets', '局预设')}${button('opening-pack', '导入开局包')}</div>
         <details class="rpe-card" data-role="declarations"><summary>人物关系声明 · 当前生效</summary><div data-role="declaration-body"></div></details></div>`;
     if (page === 'ledger') return `<div data-joined class="rpe-stack">${button('records', '总结详情')}${button('event-corrections', '按组查阅与纠正记录')}${button('ledger', '账本')}${button('pending', '约定历史')}${button('episodes', '剧情总览')}${button('talk', '任意调整 <small>几美分一句</small>')}</div>`;
-    if (page === 'settings') return `${card('设置', '<label>玩法（全局默认）：<select data-opt="playMode"><option value="full">完整</option><option value="memory">只记忆</option></select></label><small>只记忆：只留记性（总结、召回、不串知），不排剧情、不推演，省钱；角色主动性会弱一些。</small><label class="checkbox_label"><input type="checkbox" data-opt="windowConnected"> 本窗口接入</label><div data-role="contact-buttons"><small>输入框旁的按钮（只对这个聊天）：改名留空用默认名；隐藏后来电、挂断、来信照常。</small>' + ['phone', 'message'].map(k => `<label class="checkbox_label">${k === 'phone' ? '电话' : '消息'}按钮名 <input class="text_pole" type="text" maxlength="12" data-contact-name="${k}" style="width:8em"> <input type="checkbox" data-contact-hide="${k}"> 隐藏</label>`).join('') + '</div><label>每天最多花（美元）<input class="text_pole" type="number" min="0" max="500" step="0.1" data-opt="dailyBudget" aria-label="每天最多花（美元）"></label>' + button('stages', '钥匙和模型') + '<small data-role="edition"></small><a data-role="release" data-action="update" hidden href="#">检查更新</a>')}${card('去复读', '<small>先用免费第一档；第二档只改绑定角色。</small>' + button('fresh-settings', '去复读两档与口吻语料'))}${button('advanced', '高级（创作者用）›')}`;
+    if (page === 'settings') return `${card('设置', '<label>玩法（全局默认）：<select data-opt="playMode"><option value="full">完整</option><option value="memory">只记忆</option></select></label><small>只记忆：只留记性（总结、召回、不串知），不排剧情、不推演，省钱；角色主动性会弱一些。</small><label class="checkbox_label"><input type="checkbox" data-opt="windowConnected"> 本窗口接入</label><div data-role="contact-buttons"><small>隐藏对所有聊天生效，也可从输入框左侧扩展菜单调出。改名只对当前聊天生效，留空用默认名。隐藏后来电、挂断、来信照常。</small>' + ['phone', 'message'].map(k => `<label class="checkbox_label">${k === 'phone' ? '电话' : '消息'}按钮名 <input class="text_pole" type="text" maxlength="12" data-contact-name="${k}" style="width:8em"> <input type="checkbox" data-contact-hide="${k}"> 隐藏</label>`).join('') + '</div><label>每天最多花（美元）<input class="text_pole" type="number" min="0" max="500" step="0.1" data-opt="dailyBudget" aria-label="每天最多花（美元）"></label>' + button('stages', '钥匙和模型') + '<small data-role="edition"></small><a data-role="release" data-action="update" hidden href="#">检查更新</a>')}${card('去复读', '<small>先用免费第一档；第二档只改绑定角色。</small>' + button('fresh-settings', '去复读两档与口吻语料'))}${button('advanced', '高级（创作者用）›')}`;
     if (page !== 'advanced') return '';
     return `${button('advanced-back', '‹ 返回设置')}
         ${card('口味', '<div data-role="prompt-pack-controls"></div>' + button('prompt-pack', '看／改口味包 · 导入／导出') + button('prompt-preview', '预览规划题目（不花钱）'))}
@@ -4167,13 +4154,11 @@ function mountPanel() {
         hint.innerHTML=installationHint({backendDown:state.backendDown,backendStatus:state.backendStatus,backendRestart:state.backendRestart,localRelease:state.localRelease,backendRelease:state.release});hint.hidden=!hint.innerHTML;
         renderRequestChoice();
         if (typeof contactPanel === 'object') contactPanel?.render();
-        const buttons = ctx().chatMetadata?.rp_emergence?.buttons ?? {};
+        const buttons = contactButtons(ctx(), s);
         for (const input of panel.querySelectorAll?.('[data-contact-name],[data-contact-hide]') ?? []) {
             if (input.dataset.contactHide) input.checked = !!buttons[input.dataset.contactHide]?.hidden;
             else if (document.activeElement !== input) input.value = buttons[input.dataset.contactName]?.label ?? '';
         }
-        const guide = document.querySelector('#rpe_guide');
-        if (guide) { guide.innerHTML = state.chatKey && s.enabled ? guideHtml(state.guide, escapeHtml) : ''; guide.hidden = !guide.innerHTML; }
         const door = document.querySelector('#rpe_door');
         if (door) {
             door.innerHTML = state.chatKey && s.enabled ? autoDoorHtml({...auto,items:state.door?.items??[],lit:state.door?.lit,solo:!currentGroup(ctx())},escapeHtml) : '';
@@ -4683,16 +4668,6 @@ function mountPanel() {
         style.textContent = '#rpe_door{font-size:.9em}#rpe_door .rpe-door-title{opacity:.8;margin-bottom:.15em}#rpe_door .rpe-door-reason{margin-left:.5em;color:var(--SmartThemeQuoteColor,#f90);font-weight:bold}#rpe_door .rpe-door-list{display:flex;flex-direction:column;gap:.2em}#rpe_door .rpe-door-item{display:flex;flex-wrap:wrap;align-items:center;gap:.25em;padding:.15em .35em;opacity:.7;border:1px solid var(--SmartThemeBorderColor,#888);border-radius:.3em}#rpe_door .rpe-door-item.rpe-door-lit{opacity:1;border-color:var(--SmartThemeQuoteColor,#f90)}#rpe_door .rpe-door-who{flex:1 1 12em;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#rpe_door .rpe-door-item.rpe-door-lit .rpe-door-who{white-space:normal}#rpe_door .menu_button.rpe-door-way,#rpe_door .menu_button.rpe-door-cancel{display:inline-flex;width:auto;flex:0 0 auto;margin:0;padding:.1em .5em;font-size:.9em;white-space:nowrap}';
         document.head.append(style);
         form.insertBefore(door, document.querySelector('#send_form') ?? form.firstChild);
-    }
-    // 路标卡（T074）：和门同一处插入（#send_form 前）、同一套样式类；只多一个小按钮的条
-    if (form && !document.querySelector('#rpe_guide')) {
-        const guide = document.createElement('div');
-        guide.id = 'rpe_guide';
-        guide.style.cssText = 'margin:.25em 0;overflow-wrap:anywhere;font-size:.9em;';
-        const style = document.createElement('style');
-        style.textContent = '#rpe_guide .rpe-guide-bar{display:flex;justify-content:flex-end}#rpe_guide .menu_button{display:inline-flex;width:auto;flex:0 0 auto;margin:0;padding:.1em .6em;font-size:.9em;white-space:nowrap}#rpe_guide .rpe-door-title{opacity:.8;margin-bottom:.15em}#rpe_guide .rpe-door-list{display:flex;flex-direction:column;gap:.2em}#rpe_guide .rpe-door-item{display:flex;flex-wrap:wrap;align-items:center;gap:.25em;padding:.15em .35em;border:1px solid var(--SmartThemeBorderColor,#888);border-radius:.3em;opacity:.8}#rpe_guide .rpe-door-item.rpe-door-lit{opacity:1;border-color:var(--SmartThemeQuoteColor,#f90)}#rpe_guide .rpe-door-who{flex:1 1 12em;min-width:0}';
-        document.head.append(style);
-        form.insertBefore(guide, document.querySelector('#rpe_door') ?? document.querySelector('#send_form') ?? form.firstChild);
     }
     mountRequestChoicePanel(document);
     contactPanel?.mount();
@@ -6029,10 +6004,6 @@ const on = (name, fn) => { if (eventTypes[name]) eventSource.on(eventTypes[name]
 
 document.addEventListener('click', event => {
     if(event.target?.closest?.('.rpe-presence-check')) { pickPresence().catch(e=>globalThis.toastr?.warning(e.message,'核对在场')); return; }
-    const guideOpen = event.target?.closest?.('.rpe-guide-open'), guidePicked = event.target?.closest?.('.rpe-guide-pick'), guideWritten = event.target?.closest?.('.rpe-guide-write');
-    if (guideOpen) { if (state.guide.open) { state.guide = { open: false, items: [] }; render(); } else askGuide(true); return; }
-    if (guidePicked) { guidePick(guidePicked); return; }
-    if (guideWritten) { guideWrite(); return; }
     const way = event.target?.closest?.('.rpe-door-way');
     const cancel = event.target?.closest?.('.rpe-door-cancel');
     const knockAnswer = event.target?.closest?.('.rpe-knock-answer');
@@ -6075,19 +6046,11 @@ for (const event of panelMessageEvents) {
 on('CHAT_CHANGED', id => {
     if (state.loadedWindow && id !== state.loadedWindow.ids.stChatId) return;
     state.eventCorrectionsPanel?.recheck();
-    if (state.guide.open) {
-        state.guide = guideClosed();
-        render();
-    }
     changeChat();
 });
 for (const event of ['PERSONA_CHANGED', 'SETTINGS_UPDATED']) on(event, () => { personaWatch.check(); void sendPersona().catch(() => {}); });
 for (const name of ['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_UPDATED', 'GROUP_UPDATED']) {
     on(name, (id) => {
-        if (guideStaleOn(name) && state.guide.open) {
-            state.guide = guideClosed();
-            render();
-        }
         if (name === 'MESSAGE_EDITED' || name === 'MESSAGE_SWIPED' || name === 'MESSAGE_RECEIVED') {
             stripReplyMarks(id, name === 'MESSAGE_EDITED' ? 'edit' : 'read').catch(() => {});
         }
@@ -6095,7 +6058,7 @@ for (const name of ['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_EDITED', 'MESSA
         scheduleSync();
         if (typeof applyStepOut === 'function' && name !== 'GROUP_UPDATED') void applyStepOut().catch(() => {});   // 后台断联时删改楼也能恢复
         if (name !== 'MESSAGE_SENT') refreshDoor();
-        if (name === 'MESSAGE_RECEIVED') askGuide(false).catch(() => {});
+        if (name === 'MESSAGE_RECEIVED') askGuide().catch(() => {});
     });
 }
 on('OAI_PRESET_CHANGED_AFTER', restoreCameraPrompts);
@@ -7339,15 +7302,41 @@ async function draftDm(avatar, name, hint = '') {
         return null;
     } finally { state.drafting = false; }
 }
-// T278 按钮改名和隐藏：只影响按钮上的字和显不显示，记在这个聊天的元数据里
+// 改名仍跟着聊天走。隐藏写全局，调出时同时解除当前聊天对应的旧标记。
 async function setContactButton(kind, change) {
-    const c = ctx(), all = ((c.chatMetadata.rp_emergence ??= {}).buttons ??= {}), next = { ...all[kind], ...change };
-    next.label = String(next.label ?? '').trim().slice(0, 12);
-    if (!next.label) delete next.label;
-    if (!next.hidden) delete next.hidden;
-    all[kind] = next;
-    await c.saveMetadata();
+    const c = ctx();
+    let saveChat = false;
+    if ('label' in change) {
+        const buttons = ((c.chatMetadata.rp_emergence ??= {}).buttons ??= {});
+        const button = buttons[kind] ??= {};
+        const label = String(change.label ?? '').trim().slice(0, 12);
+        if (label) button.label = label;
+        else delete button.label;
+        saveChat = true;
+    }
+    if ('hidden' in change) {
+        const hidden = settings().contactHidden ??= {};
+        for (const key of kind === 'both' ? ['phone', 'message'] : [kind]) {
+            hidden[key] = change.hidden;
+            const old = c.chatMetadata?.rp_emergence?.buttons?.[key];
+            if (!change.hidden && old?.hidden) {
+                delete old.hidden;
+                saveChat = true;
+            }
+        }
+        saveExtensionSettings();
+    }
     render();
+    if (saveChat) await c.saveMetadata();
+}
+
+async function toggleContactButtons(hideOnly = false) {
+    const { phone, message } = contactButtons(ctx(), settings());
+    const hidden = hideOnly || (!phone.hidden && !message.hidden);
+    try {
+        await setContactButton('both', { hidden });
+        if (hidden) globalThis.toastr?.info('已隐藏电话和消息按钮。点输入框左侧的扩展菜单就能调出。', 'RP：幕后');
+    } catch (error) { globalThis.toastr?.warning(error.message, 'RP：幕后'); }
 }
 // 小字上的两个按钮
 async function dmAnswer(avatar, how) {
@@ -7445,11 +7434,11 @@ function contactView() {
     const unread = typeof followThreads === 'function' ? followThreads(c.chat).filter(x => !x.stopped && !x.seen) : [];
     const near = typeof inRoom === 'function' ? people.filter(p => group.members.includes(p.avatar) && inRoom(c)(p.avatar, c.chat.length)) : [];
     const lastDm = c.chatMetadata?.rp_emergence?.lastDm;
-    return { here: near, people, names: c.chatMetadata?.rp_emergence?.buttons ?? {}, messageOrder: [...people].sort((a, b) => Number(b.avatar === lastDm) - Number(a.avatar === lastDm)).map(p => p.avatar),
+    return { here: near, people, names: contactButtons(c, settings()), messageOrder: [...people].sort((a, b) => Number(b.avatar === lastDm) - Number(a.avatar === lastDm)).map(p => p.avatar),
         call: calls.at(-1) ?? null, reply, replyAt: c.chat.length - 1, owed: owed.map(x => ({ avatar: x.avatar, name: x.name, unsure: x.unsure })),
         unread: unread.map(x => ({ avatar: x.avatar, name: x.name, pos: x.at })) };
 }
-const contactPanel = typeof createContactPanel === 'function' ? createContactPanel({ document: globalThis.document, view: contactView, dial: contactDial, hangup: contactSendHangup, send: sendDm, draft: draftDm, stopDraft: () => ctx().stopGeneration?.(), answer: dmAnswer, dismiss: dismissUnread, shows: dmShowView, share: dmShow, escapeHtml }) : null;
+const contactPanel = typeof createContactPanel === 'function' ? createContactPanel({ document: globalThis.document, view: contactView, hideButtons: () => toggleContactButtons(true), dial: contactDial, hangup: contactSendHangup, send: sendDm, draft: draftDm, stopDraft: () => ctx().stopGeneration?.(), answer: dmAnswer, dismiss: dismissUnread, shows: dmShowView, share: dmShow, escapeHtml }) : null;
 
 // 镜头写完了：问让不让他进场
 async function setUpCamera() {

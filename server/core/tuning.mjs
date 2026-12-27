@@ -78,12 +78,11 @@ export const KNOBS = [
     { path: 'auto.maxTurns', group: '自动进离场', type: 'num', min: 1, max: 6, label: "几句没回算没接", help: "设不回应的等待量，建议用默认。" },
     { path: 'auto.remoteQuiet', group: '自动进离场', type: 'num', min: 1, max: 8, label: "远程的人几句没理算结束", help: "设远程联系结束量，建议用默认。" },
     { path: 'auto.chain', group: '自动进离场', type: 'int', min: CHAIN.min, max: CHAIN.max, label: "角色之间连着接话至多几手", help: "角色互相点名时连着接几手，建议用默认。" },
-    // 停住时的路标卡（core/guide.mjs，T074）
-    { path: 'guide.enabled', group: '路标卡', type: 'bool', label: "剧情停住时弹「接下来」路标卡", help: "关了以后不会自动弹；输入框旁的手动按钮照样能点。" },
-    { path: 'guide.quiet', group: '路标卡', type: 'int', min: GUIDE.quiet.min, max: GUIDE.quiet.max, label: "连着几条没新事就弹", help: "新事＝拿出口袋的事、有人叩门或进场、换了地方、新规划。" },
-    { path: 'guide.scene', group: '路标卡', type: 'int', min: GUIDE.scene.min, max: GUIDE.scene.max, label: "一个场景发了几条就弹", help: "自上次换地方以来你发的条数。" },
-    { path: 'guide.max', group: '路标卡', type: 'int', min: GUIDE.max.min, max: GUIDE.max.max, label: "卡上至多几条路标", help: "另有「跳到下一件事」和「自己写」两条固定项。" },
-    { path: 'guide.stall', group: '路标卡', type: 'int', min: GUIDE.stall.min, max: GUIDE.stall.max, label: "停住几倍久就补货", help: "停到连着几条的几倍：后台补货，沉浸中弹轻卡。" },
+    // 剧情停住时评估是否需要补事件（core/guide.mjs）
+    { path: 'guide.enabled', group: '剧情停住时', type: 'bool', label: "检查是否需要补事件", help: "关掉后，后台不再因剧情停住而补事件。" },
+    { path: 'guide.quiet', group: '剧情停住时', type: 'int', min: GUIDE.quiet.min, max: GUIDE.quiet.max, label: "连续发几条没新事算停住", help: "只数你发的消息，新事件、叩门、进场、换地方或新规划会重置。" },
+    { path: 'guide.scene', group: '剧情停住时', type: 'int', min: GUIDE.scene.min, max: GUIDE.scene.max, label: "同一地点发几条算停住", help: "从上次换地方起算，任一条数达标且无可选事件就检查是否要补。" },
+    { path: 'guide.stall', group: '剧情停住时', type: 'int', min: GUIDE.stall.min, max: GUIDE.stall.max, label: "连续没新事的条数达到几倍再检查", help: "以“连续发几条没新事”为基数，有可选事件也检查是否要补。" },
     // 模型口味：总开关默认开；规划/检查默认自动认，前台/旁白需另行启用。
     { path: 'taste.enabled', group: '模型口味', type: 'bool', label: "按模型补口味", help: "按模型调整演法，建议保持默认。" },
     ...TASTE_KINDS.map(k => ({ path: `taste.${k}`, group: '模型口味', type: 'enum', options: TASTE_OPTIONS, label: TASTE_LABELS[k], help: TASTE_HELP[k] })),

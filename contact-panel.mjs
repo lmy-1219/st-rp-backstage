@@ -1,7 +1,7 @@
 // T273：电话按钮的界面。只画和转发点击，谁能打、打完怎样都在 index.js 里判。
 const MISSED_NOTE = '现在不会真的联系上对方。对方会知道有你的未接来电，过一阵可能主动来找你。';
 
-export function createContactPanel({ document, view, dial, hangup, send, answer, dismiss, draft, stopDraft, shows = () => [], share, escapeHtml }) {
+export function createContactPanel({ document, view, hideButtons, dial, hangup, send, answer, dismiss, draft, stopDraft, shows = () => [], share, escapeHtml }) {
     let drafting = null;   // 正在拟稿的收件人；stopped＝玩家点了停，结果不再填入
     let open = false, picked = null, editing = null;   // editing＝楼下“遮住几条”展开的那一楼
     // 私信框：to＝收件人（按点的先后），drafts＝各人那段字（重画不丢）；show＝随这次给谁看；quiet＝悄悄；unseen＝只有我看得见
@@ -30,7 +30,14 @@ export function createContactPanel({ document, view, dial, hangup, send, answer,
     const button = (action, text, avatar = '', title = '', label = '', pos = '') => `<button type="button" class="menu_button" data-contact="${action}" data-avatar="${escapeHtml(avatar)}"${pos ? ` data-pos="${pos}"` : ''}${title ? ` title="${escapeHtml(title)}"` : ''}${label ? ` aria-label="${escapeHtml(label)}"` : ''}>${text}</button>`;
     function html(model) {
         const phone = model.names?.phone ?? {}, message = model.names?.message ?? {};
-        const bar = `<div class="rpe-contact-bar">${phone.hidden ? '' : button('toggle', escapeHtml(phone.label || '电话'), '', '给一个角色打电话')}${send && !message.hidden ? button('dm', escapeHtml(message.label || '消息'), '', '给一个角色发私信；先在输入框里选中那几句再点，选中的就是私信') : writing ? button('dm', '关闭', '', '关掉私信框') : ''}${model.call ? button('hangup', '发送并挂断', model.call.avatar, `把输入框里的话发出去，然后挂断和${model.call.name}的电话`) : ''}</div>`;
+        if (phone.hidden) { open = false; picked = null; }
+        const actionsBar = [
+            !phone.hidden && button('toggle', escapeHtml(phone.label || '电话'), '', '给一个角色打电话'),
+            send && !message.hidden ? button('dm', escapeHtml(message.label || '消息'), '', '给一个角色发私信；先在输入框里选中那几句再点，选中的就是私信') : writing && button('dm', '关闭', '', '关掉私信框'),
+            hideButtons && (!phone.hidden || !message.hidden) && button('hide-buttons', '隐藏', '', '在所有聊天中隐藏电话和消息按钮'),
+            model.call && button('hangup', '发送并挂断', model.call.avatar, `把输入框里的话发出去，然后挂断和${model.call.name}的电话`),
+        ].filter(Boolean).join('');
+        const bar = actionsBar ? `<div class="rpe-contact-bar">${actionsBar}</div>` : '';
         if (!open) return bar + dmHtml(model);
         // 同名多张卡时把卡文件名写出来，好选
         const same = name => model.people.filter(p => p.name === name).length > 1;
@@ -45,6 +52,7 @@ export function createContactPanel({ document, view, dial, hangup, send, answer,
         if (panel?.id !== 'rpe_contact') return;
         const model = view();
         const text = model ? html(model) : '';
+        panel.hidden = !text;
         // 框里的字记在 drafts 里，重画会带回来；正在打字时内容没变就不重画
         const key = text.replace(/(<textarea[^>]*>)[\s\S]*?<\/textarea>/g, '$1');
         if (panel.shownKey !== key) { panel.innerHTML = text; panel.shownKey = key; }
@@ -95,6 +103,7 @@ export function createContactPanel({ document, view, dial, hangup, send, answer,
         const target = event.target?.closest?.('[data-contact]');
         if (!target) return;
         const { contact: action, avatar } = target.dataset;
+        if (action === 'hide-buttons') { close(); return hideButtons(); }
         if (action === 'reply-now' || action === 'replied') return void Promise.resolve(answer(avatar, action === 'replied' ? 'done' : 'now')).then(render)
             .catch(error => globalThis.toastr?.warning(`没叫成：${String(error.message).slice(0, 100)}`, 'RP：幕后'));
         if (action === 'dismiss') return void Promise.resolve(dismiss(Number(target.dataset.pos))).then(render)
@@ -172,7 +181,7 @@ export function createContactPanel({ document, view, dial, hangup, send, answer,
         const panel = document.createElement('div');
         panel.id = 'rpe_contact';
         const style = document.createElement('style');
-        style.textContent = '.rpe-unread{opacity:.75;font-size:.85em;margin:.2em 0}.rpe-unread .menu_button{display:inline-flex;width:auto;margin:0;padding:0 .4em}#rpe_contact{box-sizing:border-box;max-width:100%;font-size:.9em;overflow-wrap:anywhere}#rpe_contact .rpe-contact-list .menu_button{white-space:normal;max-width:100%}#rpe_contact .menu_button,.rpe-hangup .menu_button{display:inline-flex;width:auto;margin:0;padding:.1em .6em;white-space:nowrap}#rpe_contact .rpe-contact-bar{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:.3em}#rpe_contact .rpe-contact-list{display:flex;flex-wrap:wrap;align-items:center;gap:.3em;max-height:35vh;overflow:auto;padding:.15em 0}#rpe_contact .rpe-contact-actions{flex:1 0 100%;display:flex;flex-wrap:wrap;align-items:center;gap:.3em}#rpe_contact small{display:block;flex:1 1 100%;min-width:0;white-space:normal;overflow:visible}#rpe_contact .rpe-dm-form{flex:1 0 100%;min-width:0}#rpe_contact .rpe-dm-row,.rpe-show{display:flex;flex-wrap:wrap;align-items:center;gap:.3em}.rpe-show{font-size:.85em;margin:.2em 0 1.8em}.rpe-show .menu_button{display:inline-flex;width:auto;max-width:100%;margin:0;padding:.1em .6em;white-space:normal}.rpe-show small{flex:1 1 100%;white-space:normal}.rpe-owed small{white-space:normal}.rpe-hangup{display:flex;justify-content:flex-start;font-size:.9em;margin:.25em 0 1.8em}';
+        style.textContent = '.rpe-unread{opacity:.75;font-size:.85em;margin:.2em 0}.rpe-unread .menu_button{display:inline-flex;width:auto;margin:0;padding:0 .4em}#rpe_contact{box-sizing:border-box;max-width:100%;font-size:.9em;overflow-wrap:anywhere}#rpe_contact .rpe-contact-list .menu_button{white-space:normal;max-width:100%}#rpe_contact .menu_button,.rpe-hangup .menu_button{display:inline-flex;width:auto;margin:0;padding:.1em .6em;white-space:nowrap}#rpe_contact [data-contact="hide-buttons"]{font-size:.85em;align-self:center}#rpe_contact .rpe-contact-bar{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:.3em}#rpe_contact .rpe-contact-list{display:flex;flex-wrap:wrap;align-items:center;gap:.3em;max-height:35vh;overflow:auto;padding:.15em 0}#rpe_contact .rpe-contact-actions{flex:1 0 100%;display:flex;flex-wrap:wrap;align-items:center;gap:.3em}#rpe_contact small{display:block;flex:1 1 100%;min-width:0;white-space:normal;overflow:visible}#rpe_contact .rpe-dm-form{flex:1 0 100%;min-width:0}#rpe_contact .rpe-dm-row,.rpe-show{display:flex;flex-wrap:wrap;align-items:center;gap:.3em}.rpe-show{font-size:.85em;margin:.2em 0 1.8em}.rpe-show .menu_button{display:inline-flex;width:auto;max-width:100%;margin:0;padding:.1em .6em;white-space:normal}.rpe-show small{flex:1 1 100%;white-space:normal}.rpe-owed small{white-space:normal}.rpe-hangup{display:flex;justify-content:flex-start;font-size:.9em;margin:.25em 0 1.8em}';
         document.head.append(style);
         form.before(panel);
         panel.addEventListener('click', click);
