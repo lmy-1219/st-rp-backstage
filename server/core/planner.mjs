@@ -24,6 +24,7 @@ import { scaleOf, scaleNote, DAY, cnCount } from './timescale.mjs';
 import { paceOf, paceNote, spreadLine } from './tempo.mjs';
 import { dateIn, dayNumber, internalDayOf, internalDayOfDate } from './timeline.mjs';
 import { sameName } from './setup.mjs';
+import { compareScene } from './slot-schedule.mjs';
 import { contactTargetFor, entryPlayerAt, parsePlayerEntry, playerEntryAction } from './player-entry.mjs';
 import { MENU_EVIDENCE_PROTOCOL, OFFER_HOLD_SPAN, menuEvidenceVersion, menuRecordVersion, menuBoundaryEvidence, citedMenuProof, menuLinkedRecords, legacyMenuRefusal } from './menu-evidence.mjs';
 import { sameText, messageIn } from '../extension/source-valid.mjs';
@@ -143,6 +144,7 @@ export function eventFields({ ideas = false } = {}) { return [
     '进场——这件事怎么来到眼前，三选一：找上门（来电、敲门、楼下撞见、捎来的话，到了日子就能冒出来）；到现场（得有人去了那个地方才碰得上：看房碰上的中介、零件摊、包厢里等着的人）——再写"在哪"（几个字）、"谁去"（实际会去的人）、"由头"（这个人凭眼下知道的事，为什么想去；写本人需要，不预告现场的遭遇）、"路标"（玩家已经知道的去处和理由；还不知道就空着）。到场前需要递由头时，"入戏依据"写 {"本人打算":"姓名"}，或 {"记录":[本次材料中的编号]}；自己的打算只交给本人，已有消息保留是谁怎样知道的；镜头外（玩家不在的时候发生在牵头的人身上，他一个人去办事撞上的——那就是他自己的经历，剧情时间真过去了才算发生，提不提、怎么提由他）。能当着玩家发生的，别写成镜头外。找上门的事，要本人到〔玩家〕面前的，"来访"写"当面"；只是捎个话、发个消息就行的留空。',
     '选进场前先想：玩家照自己的打算，一两句就到了下一处，这件事还碰得上吗？有人要找玩家或某个角色，就写「找上门」，来人在哪都能开口，别绑在门口、停车场或路边。东西或场面离不开地点才写「到现场」：玩家或去的人已知道那里，或同一份先有人说起；新编的去处没人知道，不能直接拿来用。「由头」写去的人眼下真想办、说得出、会为此动身的一件事；路过、顺便、下楼买东西都不算。两条路都走不通，就换个来到眼前的方式，或不排。',
     LEAD_NOTE,
+    '「到现场」的事若在同一行程中还有别处能遇上，可填“途中”，例如 {"地点":["地点乙"],"说明":"停留时可在这里当面交接，仍须本人签收，代价相当","接续地点":["地点丙"],"离开后":"由角色甲发消息另约时间"}。说明能接触的时机、传达者、不变条件和代价。固定物品不移。离开后只写可公开的带话或远程联系，不限去处可省接续地点，不能接续就省后两项。',
     '每件事再说清它是干什么用的、什么时候冒出来、什么时候作废、靠什么还成立、接了不接各落下什么、最多走到哪就算完（用意、触发、时效、前提、接了会怎样、没接会怎样、收尾，写法看最后的样例）——用意只写主线／关系／意外／氛围四个词之一，别写句子；其余几格各一两句，写实在的，别复述露面和触发。没接会怎样也照沉底写，写这件事给局面留下什么。',
     '触发里的时间照简报写日期和大概时段，比如「11月5日上午」；只写「上午」就是当天上午。',
     '时效写这件事真正靠什么成立。只在一个时段办的活动过了钟点就散，时效跟着时间。非得在地点乙才有的事，离了那儿就没了，时效跟着地方。',
@@ -505,6 +507,7 @@ export function evaluationBasis(snapshot, scene = {}, { includeStageReceipt = tr
         (snapshot.catalog ?? snapshot.menu).map(m => [m.id, ...itemBasis(m, snapshot)]),
         snapshot.hearts.map(({ 状态, ...h }) => h),
         [scene.today, scene.part, scene.place, scene.here, !!scene.hold, scene.stacked, !!scene.awaiting, scene.echoes, scene.results, scene.world],
+        ...(scene.reserves?.length ? [scene.reserves] : []),
         ...(includeStageReceipt && snapshot.node?.[STAGE_RECEIPT] ? [snapshot.node[STAGE_RECEIPT].basis] : [])]);
 }
 // 补进一个新候选不等于事实升版；失败旧件不能因此重新获得无限预算。
@@ -601,7 +604,7 @@ export function classifySupply(menu, ctx) {
         else if (place?.entry === 'triggered' && !place.allowed) { kind = '让路'; reason = place.reason; }
         else if (!entryOf(m) || (entryOf(m) === '到现场' && !m.place)) { kind = '未核'; reason = '还没写清怎么露面'; }
         else if ((ctx.today < m.ready_day && !(place?.entry === 'triggered' && impulsePocket(m))) || !triggerTimeReady(m, ctx.part, ctx) || afterBlocked(m, menu, x => x.status, ctx)) kind = '未到';
-        else if (entryOf(m) === '到现场' && !ctx.place) { kind = '未核'; reason = '还不知道镜头在哪儿'; }
+        else if (entryOf(m) === '到现场' && !eventScene(m, ctx.place, ctx.placeNames)) { kind = '未核'; reason = '还不知道镜头在哪儿'; }
         else if (entryOf(m) === '到现场' && !atPlace(m)) { kind = '不适用'; reason = '还没到这件事发生的地方'; }
         else if (entryOf(m) === '镜头外') { kind = '不适用'; reason = '这件事在镜头外发生'; }
         else {
@@ -641,8 +644,11 @@ export function planningDecision({ snapshot, menu = snapshot.menu, scene, state 
     if (full) return decided('full', full);
     if (!lastPlan || lastPlan.status !== 'ready') return decided('wait', '没有就绪节点');
     if (scene.hold || scene.stacked > 0 || scene.awaiting || supply.some(x => x.kind === '待应答')) return decided('wait', '场面正在承接');
-    if (supply.some(x => x.kind === '让路')) return decided('wait', '保留容量与资格让路');
-    if (supply.some(x => x.kind === '可用')) return decided('wait', '已有可用供给');
+    // 到场补的是指定线上的缺口，其他线的库存不抵扣。原时段、失败和同依据限制仍在下面统一处理。
+    const reserve = scene.reserves?.find(r => !menu.some((m, i) => m.line === r.line
+        && ['可用', '让路', '待应答', '待玩家发起', '暂停'].includes(supply[i].kind)));
+    if (!reserve && supply.some(x => x.kind === '让路')) return decided('wait', '保留容量与资格让路');
+    if (!reserve && supply.some(x => x.kind === '可用')) return decided('wait', '已有可用供给');
     const last = liveMark(state.beatAt, scene.messages) ? state.beatAt : null;
     const freshRefill = refill && (!last || last.pos < state.refill.pos);
     const period = scene.periodAt?.(scene.at), lastPeriod = last && scene.periodAt?.(last.pos);
@@ -659,6 +665,7 @@ export function planningDecision({ snapshot, menu = snapshot.menu, scene, state 
     // 时段不明时，越过核验的补拍仍按发起楼数间隔；跳时间后的首次补货沿用豁免。
     if (stuck && !freshRefill && last && (!period || !lastPeriod) && Number.isFinite(scene.at)
         && scene.at - last.pos < (state.stuckGap ?? RETRY_AUTO.stuckGap.default)) return decided('wait', '缺料补拍间隔未到');
+    if (reserve) return { ...decided('beat', '到达储备线地点'), reserve };
     return decided('beat', refill ? '跳时间后补货' : stuck ? '核验没结论，此刻缺料' : '此刻缺料');
 }
 function verificationProof(row, snapshot, infer = false) {
@@ -1595,6 +1602,17 @@ export function clipRespond(text) {
     if (at < 0) return head;
     return s.slice(0, at + 1 + (/^[”」』"]/.test(s.slice(at + 1)) && at + 1 < RESPOND_MAX ? 1 : 0));
 }
+// 可移动范围与触发一起保存。无效或不完整的描述不扩大原来的地点。
+function routeOf(raw) {
+    const labels = list => Array.isArray(list) && list.length && list.every(x =>
+        typeof x === 'string' && x.trim().length >= 2 && x.length <= 40) ? list.map(x => x.trim()) : null;
+    const places = labels(raw?.地点), later = labels(raw?.接续地点);
+    const valid = value => typeof value === 'string' && value.trim() && value.length <= 200;
+    if (!places || !valid(raw.说明)) return null;
+    const relay = valid(raw.离开后) && (later || raw.接续地点 == null);
+    return { places, note: raw.说明.trim(), ...(relay ? { later, relay: raw.离开后.trim() } : {}) };
+}
+
 export function triggerOf(v) {
     const t = x => (typeof x === 'string' ? x.trim().slice(0, 120) : '');
     let out = {};
@@ -2053,6 +2071,8 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
             // 引子（章程 L1）：有日子的现场活动配的那件找上门的题；没写就没有这一格
             ...(str(m['引子'], 30) ? { lead: str(m['引子'], 30) } : {}),
             ...(m['入戏依据'] != null ? { entryBasis: basisOf(m['入戏依据'], m['谁去'], str(m['题'], 30)) } : {}) };
+        const route = item.entry === '到现场' && item.place && routeOf(m.途中);
+        if (m.途中 != null && !route) warnings.push(`「${item.title}」途中范围不明，沿用原地点`);
         // 从原回包判断整件是否专用。归正时去掉一条坏依据，不能让剩下的一条取得唯一资格。
         const relation = intact ? promiseRelationOf(given, sourceIds) : null;
         const optionalWait = intact && !item.promiseRef && !item.offscreen && !['主线', '亲密'].includes(item.purpose)
@@ -2091,9 +2111,10 @@ export function parsePlan(text, { mode = null, names = [], foreign = [], leaderO
         // 合同件的触发、时效规整不了已留空照收并记过一笔（T173），这里只拦前提
         const lacks = [['用意', item.purpose], ['触发', item.trigger], ['时效', item.ttl], ['前提', item.premise]].filter(([k, v]) => !v && !(contract && ['触发', '时效'].includes(k))).map(([k]) => k);
         if (cells && lacks.length) { dropped.push({ item, reason: `「${item.title}」缺${lacks.join('、')}` }); continue; }
-        const backstage = [item.surface, item.respond, item.know, item.origin].map(t => t.match(BACKSTAGE)?.[0]).find(Boolean);
+        if (route) item.trigger = { ...item.trigger, route };
+        const backstage = [item.surface, item.respond, item.know, item.origin, route?.note ?? '', route?.relay ?? ''].map(t => t.match(BACKSTAGE)?.[0]).find(Boolean);
         if (backstage) { dropped.push({ item, reason: `「${item.title}」写了给后台的话：${backstage}` }); continue; }
-        const stranger = foreign.find(n => `${item.title}${item.surface}${item.respond}${item.know}${item.sink}${item.origin}`.includes(String(n).split(/[（(]/)[0].trim()));
+        const stranger = foreign.find(n => `${item.title}${item.surface}${item.respond}${item.know}${item.sink}${item.origin}${route?.note ?? ''}${route?.relay ?? ''}`.includes(String(n).split(/[（(]/)[0].trim()));
         if (stranger) { dropped.push({ item, reason: `写到了这一局用不上的人：${stranger}` }); continue; }
         const leader = leaderOf(item.who);
         if (item.purpose === '亲密' && player.includes(item.who)) { dropped.push({ item, reason: '亲密线的件要由有卡的角色牵头' }); continue; }
@@ -2615,13 +2636,24 @@ export function pocketAvailability(menu, ctx = {}) {
     return pocketGate(menu, ctx).allocate();
 }
 
+// action 只取经过 playerEntryAction 核实的事实。每次按当前稿有效的 offered_n 判断一次优先。
+export function menuOrder(m, ctx, action) {
+    const ttl = ttlOf(m);
+    const commitment = ctx.agreed?.(m) ?? (m.promise_ref != null && !!ctx.hold?.related(m));
+    return { id: m.id, offered: m.offered_n ?? 0, action, commitment, promised: commitment || !!ctx.accepted?.(m),
+        limited: !!ttl && ['当天', SCENE_TTL].includes(ttl.kind),
+        immediate: m.motif === NOW_MOTIF && (ctx.speaker === m.who || !ctx.here?.includes(m.who)),
+        recent: !!ctx.recent?.(m), visit: m.visit === '当面',
+        focus: !!ctx.currentEvent?.(m) };
+}
+
 // 普通入袋和兴头提前共用；唯一可免的是候选件的 ready_day。
 // statusOf 让普通步进看见本轮先过期／沉底的结果；提前按写入前的最新菜单重建。
 // 核验：问 supplyVerdict（T173 1b）。开着核验或合同件，只有核验否决的不进袋；没核过、拿不准、调用失败、耗尽都按可供，
 // 入袋时仍按各自的进场类型核容量和类别。exhausted 参数还收着（调用方照传），只交给读口写原因，不再拦。
 export function pocketGate(menu, ctx = {}) {
     const { today, start = null, part = null, at = 0, hold = null, gone = null, pace = null, stacked = 0, contentTier = null, timeScale = DAY,
-        statusOf = m => m.status, visible = [], messages = [], refusalHold = () => false, notHere = () => false, verified = false, exhausted = () => false } = ctx;
+        statusOf = m => m.status, visible = [], messages = [], refusalHold = () => false, notHere = m => !!m.trigger?.route && !atEventPlace(m, ctx.place, ctx.placeNames), verified = false, exhausted = () => false } = ctx;
     const base = paceOf(pace, scaleOf(timeScale)), intimateFirst = contentTier === '纯NSFW';
     const p = intimateFirst ? { ...base, mix: { ...base.mix, 亲密: base.name === '慢' ? 1 : 2 } } : base;
     const now = m => m.motif === NOW_MOTIF;
@@ -2646,9 +2678,13 @@ export function pocketGate(menu, ctx = {}) {
     const readyDay = m => today >= m.ready_day || (entry(m) === 'triggered' && impulsePocket(m));
     const time = { today, start };
     const hasTriggered = [...entries.values()].some(e => e.entry === 'triggered');
-    const order = m => hold?.related(m) ? 0 : 1;
+    const priorities = new Map();
+    const order = m => {
+        if (!priorities.has(m.id)) priorities.set(m.id, menuOrder(m, ctx, entries.get(m.id).action));
+        return priorities.get(m.id);
+    };
     const otherwiseReady = menu.filter(m => valid(m) && (readyDay(m) || m.id === ctx.earlyId) && triggerTimeReady(m, part, time))
-        .sort((a, b) => (hasTriggered ? order(a) - order(b) : 0) || rankOf(a, intimateFirst) - rankOf(b, intimateFirst) || a.ready_day - b.ready_day || a.id - b.id);
+        .sort((a, b) => compareScene(order(a), order(b)) || rankOf(a, intimateFirst) - rankOf(b, intimateFirst) || a.ready_day - b.ready_day || a.id - b.id);
     const ready = otherwiseReady.filter(m => !refusalHold(m.id));
     const stillIn = menu.filter(m => !candidateBlocked(m) && statusOf(m) === 'pocket' && entryOf(m) !== '眼前'
         && (retained(m) || ['normal', 'unverified'].includes(entry(m))));
@@ -2675,7 +2711,7 @@ export function pocketGate(menu, ctx = {}) {
         if (m && retained(m)) return null;
         if (!m || !valid(m) || !triggerTimeReady(m, part, time) || (!ignoreReadyDay && !readyDay(m))) return '还没到出场的时候';
         const e = entryOf(m);
-        if (entry(m) === 'triggered' && e === '到现场' && notHere(m)) return '还没到这件事发生的地方';
+        if (e === '到现场' && (entry(m) === 'triggered' || m.trigger?.route) && notHere(m)) return '还没到这件事发生的地方';
         if (e === '眼前' || e === '镜头外') return null;
         if (hold && !hold.related(m) && !now(m)) return '在等今天这件约';
         if (e !== '到现场' && !now(m) && kinds.has(m.purpose) && kinds.get(m.purpose) >= p.mix[m.purpose]) return '同类的事已经排满';
@@ -2761,6 +2797,10 @@ export function expiredPocket(m, ctx = {}) {
         return seenAt.some(p => has(presentAt(p))) && !has(presentNow) ? { status: 'expired', why: `没赶上：${who}已经不在场了` } : null;
     }
     const place = what || m.place || String(m.fit ?? '').split(/[，,；;、]/)[0] || '';
+    if (m.trigger?.route && t.follow === '地方') {
+        if (atEventPlace(m, placeNow, names) || m.trigger.route.relay) return null;
+        if (seenAt.some(p => atEventPlace(m, placeAt(p), names))) return { status: 'expired', why: '没赶上：镜头离开了允许的地点' };
+    }
     return seenAt.some(p => samePlace(place, placeAt(p), names)) && !samePlace(place, placeNow, names) ? { status: 'expired', why: `没赶上：镜头离开了${place}` } : null;
 }
 // 一场戏里已经叠了几件（章程 H2）：拿出来了（shown）、还没有下文（没用上、没沉）的那几件，拿出来那条上的场面和此刻是同一场戏——
@@ -2843,7 +2883,8 @@ export const OFFSCREEN_FIT = /回来(?:说起|讲起|提起|说|讲)|事后(?:�
 // 镜头外——当场不递，剧情时间真过去了（跨天、时段跳了两档以上、离开过）才在牵头的人下次开口时给他一句"这段时间你自己碰上过……"。
 // 不让剧情去凑口袋，让口袋等着剧情去。规划者没写"进场"的旧口袋，按"用在"的字面猜。
 // 储备线"条件"里写明的地方："在某处"后面那几个字（"她出现在人多的地方、在某酒吧、接活……"→ 某酒吧；"人多的地方"这种带"的"的泛说法不算）
-export const placesIn = cond => [...String(cond ?? '').matchAll(/在([^，、。；,;的\s]{2,8}?)(?=[，、。；,;]|的时候|时|里|$)/g)].map(m => m[1]);
+export const placesIn = (cond, { whole = false } = {}) => [...String(cond ?? '').matchAll(/在([^，、。；,;的\s]{2,8}?)(?=[，、。；,;]|(的时候|时|里)|$)/g)]
+    .filter(m => !whole || m[0] + (m[2] ?? '') === cond).map(m => m[1]);
 export const ENTRIES = ['找上门', '到现场', '镜头外', '眼前'];
 const ONSITE_FIT = /第一站|去[^，,。；;]{0,10}(的时候|那天|那趟|路上)|到了[^，,。；;]{1,12}|走进|进了|来到|路过|逛|看房|赴约|在[^，,。；;]{1,12}(里|门口|摊|店|铺|包厢|诊所|酒吧|市场|中介)/;
 const CALLING = /找上门|打来|发来|捎|来电|敲门|来找|上门|寄来|送来/;
@@ -2896,8 +2937,32 @@ export function nearPlace(m, sceneText, names = []) {
     if (a.people.some(x => b.people.some(y => same(x, y)))) return true;
     return !!a.region && !!b.region && (b.words.includes(a.region) || a.words.includes(b.region));
 }
+// 只对写了途中的事件取采用稿最新确认的位置。行程提示不改变地点。
+export function eventScene(m, scenePlace, names) {
+    if (!m?.trigger?.route) return scenePlace;
+    return names?.routeHistory?.().at(-1)?.place ?? scenePlace;
+}
+
+// 接续地点只限制去处。必须先在本件有效的采用稿里到过，再确认已经离开。
+export function relayAt(m, scenePlace, names) {
+    const route = m.trigger?.route;
+    if (!route?.relay) return false;
+    const history = names?.routeHistory?.() ?? [];
+    const now = history.at(-1);
+    if (!now?.place || (route.later && !route.later.some(place => atEventPlace({ place }, now.place, names)))) return false;
+    const local = { place: m.place, trigger: { route: { places: route.places } } };
+    const atSite = place => atEventPlace(local, place, { names: names.names, same: names.same });
+    const start = names.routeStart(m);
+    return !atSite(now.place) && history.some((row, i) => row.pos < now.pos && row.place
+        && history[i + 1].pos > start && atSite(row.place));
+}
+
 // 到场先核对明确的外部地点，再比较原同址与完整场所。
 export function atEventPlace(m, scenePlace, names = []) {
+    const route = m?.trigger?.route;
+    if (route) scenePlace = eventScene(m, scenePlace, names);
+    if (route && scenePlace && (relayAt(m, scenePlace, names)
+        || route.places.some(place => atEventPlace({ place }, scenePlace, names)))) return true;
     if (blocksIndoorArrival(m?.place, scenePlace)) return false;
     return nearPlace(m, scenePlace, names) || sameInteriorPlace(m?.place, scenePlace, placeFinder(names));
 }

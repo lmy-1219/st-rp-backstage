@@ -778,6 +778,10 @@ async function addToPlan({ chatKey, planId, at, basis, input: offeredInput = nul
     const input = planningInput(store, records, chatKey, { present: offeredInput?.scene.here ?? null, through: offeredInput?.snapshot.through ?? at?.pos ?? null });
     if (input.snapshot.planId !== planId || input.snapshot.requested !== planId || evaluationBasis(input.snapshot, input.scene) !== basis) return;
     const state = evaluationState(store, chatKey);
+    if (offeredInput?.reserve) {
+        input.reserve = input.scene.reserves.find(r => r.line === offeredInput.reserve.line && r.place === offeredInput.reserve.place);
+        if (!input.reserve) return;
+    }
     if (state.empty === basis || (state.failures ?? 0) >= retryKnob(p.retryMax, 'max') || Date.now() < (state.coolUntil ?? 0)) return;
     const attempt = store.beginPlanAttempt(planId, { entry: 'supplement', model: s.model ?? p.model, supplement: true, chatKey });
     if (!attempt) return;
@@ -799,6 +803,10 @@ async function addToPlan({ chatKey, planId, at, basis, input: offeredInput = nul
         store.updatePlanAttempt(attempt, { ...r.telemetry, stage: '解析', outputChars: r.text.length });
         const parsed = parsePlan(r.text, { ...planOptions(chatKey), mode: 'beat', sourceIds: planSourceIds(chatKey, brief, at?.pos ?? null), offeredEchoes });
         if (!parsed.ok) { store.savePlanPartial(attempt, { partial: r.text, kind: 'format' }); throw new Error(parsed.failure); }
+        if (input.reserve && !parsed.empty) {
+            parsed.items = parsed.items.filter(m => m.line === input.reserve.line);
+            if (!parsed.items.length) throw new Error('plan_all_rejected：补充事件没有对上指定储备线');
+        }
         if (!parsed.empty) {
             const before = new Set(store.menuOf(chatKey).map(m => m.id));
             store.appendMenu(planId, parsed.items, { chatKey, storyDay: input.scene.today, at,

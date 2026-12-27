@@ -2,11 +2,13 @@
 import { createHash } from 'node:crypto';
 import { assertKnockReader } from './store.mjs';
 import { sameIdentity, resolveIdentity, closeness } from './cast.mjs';
+import { nameFinder } from './plan-fulfillment.mjs';
 import { wayOf, partsBetween } from './arrival.mjs';
 import { confirmedContacts } from './contact-verdict.mjs';
 import { boardFor } from './board.mjs';
 import { pendingFor } from './pending.mjs';
-import { entryOf, awaitingExtract, afterBlocked, supplyVerdict, hasPocketAccess } from './planner.mjs';
+import { compareScene } from './slot-schedule.mjs';
+import { menuOrder, relayAt, entryOf, awaitingExtract, afterBlocked, supplyVerdict, hasPocketAccess } from './planner.mjs';
 import { sameName } from './setup.mjs';
 import { normalizeRelations, personOf, leaderOf } from './relations.mjs';
 import { absentPeople, pickContact } from './contacts.mjs';
@@ -16,7 +18,7 @@ import { travelContactFor } from './travel-contact.mjs';
 import { visOf } from './visibility.mjs';
 import { narrationOf, canonicalPart, PARTS } from './timeline.mjs';
 // slot.mjs 也 import 这里（旁白那一格读名单）：两边都只在调用时用对方，循环引用没事
-import { timelineFor, playModeOf, menuDays, paceFor, supplyEligibility, pocketTime, candidateProjection, pocketAvailabilityFor, playerEntryMenuAt } from './slot.mjs';
+import { routePlaces, sceneOrderContext, promisesNow, timelineFor, playModeOf, menuDays, paceFor, supplyEligibility, pocketTime, candidateProjection, pocketAvailabilityFor, playerEntryMenuAt } from './slot.mjs';
 import { enteredSince, emptySegment, arrivalState, confirmFloorOf } from './landing.mjs';
 import { leadReady } from './eventlead.mjs';
 import { PER_PART } from './knock.mjs';
@@ -119,6 +121,8 @@ const concrete = place => place && !/^(?:这里|那里|那儿|这儿|外头|别�
 const priority = { contact: 0, named: 1, promise: 2, errand: 3, pocket: 4, reach: 5 };
 // 旁白替他递过的消息、来电（sent）：排在结算的联系之后、玩家点名之前——他刚找过玩家，进来就接着这件说（场记章程 B1）
 const rank = c => (c.sent ? 0.5 : priority[c.source.type]);
+const doorOrder = c => c.ordering ?? { kind: 'door' };
+const compareDoor = (a, b) => compareScene(doorOrder(a), doorOrder(b)) || rank(a) - rank(b);
 
 // 调度只认已同步玩家原稿；草稿仅供展示/预跑，不写请求账。
 export function contactRequests(store, chatKey, messages = store.currentMessages(chatKey)) {
@@ -211,7 +215,12 @@ export function doorAt(input = {}) {
             const remote = remoteWay(way);
             const ways = remote ? [remote] : type === 'contact' ? ['他过来'] : defaults;
             const display = extra.display ?? (type === 'named' ? `玩家点名：${label}` : type === 'promise' ? `约定：${label}` : type === 'errand' ? `可能回来：${label}` : label);
-            candidates.push({ who, avatar: card.avatar, known, ready, label, display, lines: known ? [...new Set([context, label].filter(Boolean))].slice(0, 2) : [label], ways, source: { type, id }, reason, ...(Number.isInteger(at) ? { at } : {}), ...extra });
+            const item = type === 'pocket' && pockets.find(m => m.id === id);
+            const ordering = item ? { kind: 'door', ...item.ordering, id, offered: item.offered_n ?? 0,
+                action: item.playerEntry?.entry === 'triggered' && !!item.playerEntry.action }
+                : { kind: 'door', id, promised: type === 'promise' && ready, commitment: type === 'promise',
+                    recent: ['reach', 'contact'].includes(type) && input.recentRecords?.includes(id) };
+            candidates.push({ ordering, who, avatar: card.avatar, known, ready, label, display, lines: known ? [...new Set([context, label].filter(Boolean))].slice(0, 2) : [label], ways, source: { type, id }, reason, ...(Number.isInteger(at) ? { at } : {}), ...extra });
         };
         for (const c of contacts) add('contact', c.source?.id ?? c.id, true, true, c.text, c.text, c.why || c.entry, '', c.since, { ...(c.earlier?.surface ? { earlier: c.earlier } : {}), display: `${c.entry === '电话来' ? '想打电话' : c.entry === '消息来' ? '想发消息' : '可能上门'}：${c.text}` });
         if (called || requested) add('named', request?.at ?? last, true, true, `玩家${called || '叫他过来'}`, `玩家${called || '叫他过来'}`, called);
@@ -257,10 +266,15 @@ export function doorAt(input = {}) {
             add('pocket', m.id, !m.early && !m.awaiting && !earlyPart(m), false, label, [clean.title, clean.surface].filter(Boolean).join('：'), way, clean.surface, pocketAt(m), { ...(!way && m.entry === '找上门' ? { preferredWay: '上门' } : {}), ...(!way && visit ? { visit: '当面' } : {}), display: alreadySaysWay ? surface : `${displayWay}：${surface}` });
         }
         if (reached) add('reach', reach.id ?? who, true, false, reach.matter ? `可能来联系：${reach.matter}` : '可能来联系', [...new Set([reach.matterText, reach.hook, ...(reach.threads ?? []).map(r => r.text)].filter(Boolean))].join('；'));
-        candidates.sort((a, b) => Number(b.ready) - Number(a.ready) || rank(a) - rank(b));
+        candidates.sort((a, b) => Number(b.ready) - Number(a.ready) || compareDoor(a, b));
         // 在压成每人一条之前保留请求，既有来意不改来源，联系方式以玩家这次动作优先。
         const withRequest = c => playerRequest && (c.source.type !== 'pocket' || !contactPockets.has(c.source.id) || c.ways.includes(playerRequest.way)) ? { ...c, playerRequest, ...(['电话', '消息', '上门'].includes(playerRequest.way) ? { ways: [playerRequest.way] } : {}) } : c;
-        if (candidates[0]) items.push({ ...withRequest(candidates[0]), alternatives: candidates.slice(1).map(withRequest) });
+        if (candidates[0]) {
+            const top = withRequest(candidates[0]);
+            // 约定只改变来由的先后，不能丢掉同一人已经递出的消息。
+            const sent = top.source.type === 'promise' && candidates.find(c => c.sent)?.sent;
+            items.push({ ...top, ...(sent ? { sent } : {}), alternatives: candidates.slice(1).map(withRequest) });
+        }
     }
     // 一人一条（试玩 10/10：名册里同一个人有旧卡、现卡两张，门上挂了两条）：按关系表认成同一个人的几张卡只留一条——
     // 能接上的优先；再是在群里的那张、最近进过场的那张；再按由头的先后
@@ -270,7 +284,7 @@ export function doorAt(input = {}) {
     // 最近进过场的那张：零长度的封段（拉进来判不在场当场封上，T070）不算进过场（用户 10/15）
     const lastIn = i => Math.max(-1, ...list(input.arrivals).filter(e => e && sameIdentity(i, e, roster)).map(e => Number(e.at)).filter(Number.isFinite),
         ...(i.avatar ? anchors[i.avatar]?.segments ?? [] : []).filter(s => !emptySegment(s)).map(s => Number(s?.from)).filter(Number.isFinite));
-    const better = (a, b) => Number(b.ready) - Number(a.ready) || inGroup(b) - inGroup(a) || lastIn(b) - lastIn(a) || rank(a) - rank(b);
+    const better = (a, b) => Number(b.ready) - Number(a.ready) || compareScene(doorOrder(a), doorOrder(b)) || inGroup(b) - inGroup(a) || lastIn(b) - lastIn(a) || rank(a) - rank(b);
     const one = [];
     for (const i of items) {
         const k = one.findIndex(x => sameIdentity(x, i, roster));
@@ -278,8 +292,8 @@ export function doorAt(input = {}) {
         else if (better(i, one[k]) < 0) one[k] = i;
     }
     const ready = one.filter(i => i.ready);
-    const itemsReady = [...ready].sort((a, b) => Number(b.ready) - Number(a.ready) || rank(a) - rank(b)).slice(0, 3);
-    const allReady = ready.sort((a, b) => rank(a) - rank(b) || (a.at ?? 0) - (b.at ?? 0));
+    const itemsReady = [...ready].sort((a, b) => Number(b.ready) - Number(a.ready) || compareDoor(a, b)).slice(0, 3);
+    const allReady = ready.sort((a, b) => compareDoor(a, b) || (a.at ?? 0) - (b.at ?? 0));
     return { items: itemsReady, allReady };
 }
 
@@ -325,7 +339,7 @@ export function capFresh(store, records, chatKey, { present = [], recentUser = '
         if (!['pocket', 'contact', 'reach'].includes(i.source.type) || i.playerRequest || i.sent || sameIdentity(i, litIdentity, scope) || came.some(w => same(w, i.who))) return i;
         if (used >= limit) return { ...i, ready: false };
         used++; return i;
-    }).sort((a, b) => Number(b.ready) - Number(a.ready) || rank(a) - rank(b) || (a.at ?? 0) - (b.at ?? 0));
+    }).sort((a, b) => Number(b.ready) - Number(a.ready) || compareDoor(a, b) || (a.at ?? 0) - (b.at ?? 0));
 }
 
 const caches = new WeakMap();
@@ -361,11 +375,19 @@ export function doorFor(store, records, chatKey, { present = [], recentUser = ''
     });
     const heldMenus = rawMenu.filter(m => refusalHold(m.id)).map(m => m.id);
     const availability = pocketAvailabilityFor(store, records, chatKey, { menu: rawMenu, messages: entryMessages, timeline, present, board, exhausted: out, planner });
+    const agreed = visible.some(r => r.promise) && rawMenu.length ? promisesNow(store, records, chatKey, {
+        visible, messages, present, dayOf: timeline.dayOf, today: timeline.today, rosterNames: names, rel, tl: timeline,
+        setup: store.setupOf?.(setupKeyOfChat(store, chat))?.data }).agreed : null;
+    const ordering = sceneOrderContext(store, records, chatKey, { messages, visible, here: present, names, agreed });
+    const sites = routePlaces(store, records, chatKey, nameFinder(rel, names), entryMessages);
     const menu = awaitingPockets(earlyLeads(store, rawMenu, timeline, { visible, messages }), { messages, isDone, record: planner?.record !== false, same: sameWho })
         .map(m => {
             const entry = hasPocketAccess(m) ? availability.get(m.id) : null;
             if (!contact(m)) return { ...m, travelContactPending: true };
-            return entry || out(m) ? { ...m, ...(entry ? { playerEntry: { allowed: entry.allowed, entry: entry.entry, action: entry.action } } : {}), ...(out(m) ? { exhausted: true } : {}) } : m;
+            // 只有实际离开后可用的远程接续才转给既有电话或消息入口，来源仍是原口袋件。
+            const relay = m.status === 'pocket' && relayAt(m, board.camera?.place, sites) && m.trigger.route.relay;
+            const way = relay && remoteWay(relay);
+            return { ...m, ...(way ? { entry: way, surface: relay, title: '', place: '', fit: '' } : {}), ordering: menuOrder(m, ordering), ...(entry ? { playerEntry: { allowed: entry.allowed, entry: entry.entry, action: entry.action } } : {}), ...(out(m) ? { exhausted: true } : {}) };
         });
     const holds = read(store, `arrival_hold:${chatKey}`, []);
     const arrivals = read(store, `arrivals:${chatKey}`, []), arrivalHistory = read({ getMeta: store.getRawMeta ?? store.getMeta }, `arrivals:${chatKey}`, []);
@@ -391,7 +413,9 @@ export function doorFor(store, records, chatKey, { present = [], recentUser = ''
     const reach = contacts?.enabled === false || !recentUser || (justBack != null && lastPos - justBack <= 8) ? null
         : already ? reachable.find(p => p.person === already.person) : pickContact({ people: reachable, dayOf, lastPos, offers,
             minGap: contacts?.minGap ?? 16, periodAt: offers.length ? pocketTime(timeline).periodAt : null });
-    const input = { playMode: playModeOf(store, chatKey), board, pending, roster, relations, menu, heldMenus, visible, holds, request, messages, userName, recentUser,
+    const recentRecords = [reach?.id, ...(pending.items ?? []).filter(p => p.kind === '联系').map(p => p.source?.id ?? p.id)]
+        .filter(id => Number.isSafeInteger(id) && ordering.recent({ cause: { type: 'record', id } }));
+    const input = { playMode: playModeOf(store, chatKey), board, pending, recentRecords, roster, relations, menu, heldMenus, visible, holds, request, messages, userName, recentUser,
         ...(anchor === 'start' || (match && !matched) ? { candidateMessages: [] } : {}),
         playerRequests: contactRequests(store, chatKey, messages), timeline: timeline ?? {}, present, reach, anchors, arrivals, arrivalHistory, knockLive: store.knockLiveFor?.(chatKey), knocks, members, pace: paceFor(store, chatKey), ...(confirmFloorOf(store, chatKey) == null ? {} : { confirmFloor: confirmFloorOf(store, chatKey) }) };
     const key = `${chatKey}:${createHash('sha1').update(JSON.stringify(input)).digest('hex')}`;
