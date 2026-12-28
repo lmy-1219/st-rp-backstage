@@ -216,7 +216,7 @@ const planPacket = ({ id, chatKey, brief, responseBasis }, why) => {
     if (responseBasis === undefined) responseBasis = store.planResponseBasis(id);
     if (!store.responseBasisLive(records, chatKey, responseBasis)) return null;
     return holdPlanPersona(store, { id, chatKey, reason: store.planById(id)?.reason }) ?? handoffs.request({
-        kind: 'plan', key: String(id), chatKey, why, system: planSystemFor(chatKey, 'claude', getConfig()), user: brief,
+        kind: 'plan', key: String(id), chatKey, why, system: planSystemFor(chatKey, null, getConfig()), user: brief,
         task: '当规划者：读【输入】里这一局此刻的账，按【系统提示】规划一个主线节点（局面、节点、这个节点里的事、往后），只输出它要的那个 JSON。这是长规划，要全面：值得起一个子代理慢慢想',
         checks: '"谁"必须是名册或关系表里的人，或在新面孔里列出的人、各格不能缺（用意、触发、时效、前提缺一不收）、露面应答知情来由里不能有写给后台的话，不合格的那件会被丢掉；"旧件"里答了留、撤、换的照办；一件都没过就退回；年份对不上年表的退回',
         extra: advisorNote(id), meta: { planId: id, responseBasis, inputVersion: store.planInputVersion(id, brief), prep: store.getMeta(`plan_prep:${id}`) ?? null },
@@ -267,7 +267,7 @@ const refreshPlanPackets = (onlyPlanId = null) => {
                 continue;
             }
             // 已发包的回顾原文随包保存。旧包没有快照时沿用原刷新语义。
-            const payload = { ...handoff.payload, system: planSystemFor(plan.chat_key, 'claude', getConfig()), user: (before || version) ? handoff.payload.user : brief };
+            const payload = { ...handoff.payload, system: planSystemFor(plan.chat_key, null, getConfig()), user: (before || version) ? handoff.payload.user : brief };
             if (payload.system === handoff.payload.system && payload.user === handoff.payload.user) continue;
             store.db.prepare("update handoffs set payload = ? where id = ? and status = 'pending'").run(JSON.stringify(payload), handoff.id);
             fs.mkdirSync(path.join(home, 'handoff'), { recursive: true });

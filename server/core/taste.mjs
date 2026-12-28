@@ -1,4 +1,4 @@
-// 模型口味层（家族分六档；规划和检查默认自动认，前台/旁白出厂不补，显式选自动认或一家才启用）。
+// 模型口味层（规划和检查默认自动认，前台/旁白出厂不补，显式选自动认或一家才启用）。
 // 提示词＝通用底＋按这一环节此刻用的型号认出家族、在末尾补一小段口味。10/11 规划三家对比看到的：Claude 系缺"敢"（边界感强、剧情平淡），
 // Gemini 系缺"守"（越界、把格填成句子），DeepSeek 缺"新"（没新意）；前台 Gemini 3 要收着点、Gemini 4 偏软要有棱角。
 // 只补三到六句目标和口味（N-43～N-46），不复制整套提示词；认不出家族、面板关了、指定了"不补"，都只用通用底。
@@ -10,49 +10,67 @@ export const KINDS = ['plan', 'act', 'judge', 'camera'];
 export const DEFAULT_TASTE_CHOICES = Object.freeze({ plan: 'auto', act: 'off', judge: 'auto', camera: 'off' });
 // 面板上每类环节能选的（config.taste.<kind>）：auto 按型号认；off 不补；其余指定按哪一家补（指定到厂商就行，哪一代按型号再认）
 export const TASTE_CHOICES = ['auto', 'off', 'claude', 'gemini', 'deepseek', 'doubao'];
-export const CHOICE_LABELS = { auto: '自动认', off: '不补', claude: '按 Claude 系', gemini: '按 Gemini 系', deepseek: '按 DeepSeek', doubao: '按豆包' };
+const PLAN_TASTE_CHOICES = [...TASTE_CHOICES, 'gpt'];
+export const tasteChoicesFor = kind => kind === 'plan' ? PLAN_TASTE_CHOICES : TASTE_CHOICES;
+export const CHOICE_LABELS = { auto: '自动认', off: '不补', claude: '按 Claude 系', gemini: '按 Gemini 系', deepseek: '按 DeepSeek', doubao: '按豆包', gpt: '按 GPT 系' };
 
-// 型号 → 家族：claude｜gemini-<代>（gemini-3、gemini-4……）｜gemini（认不出哪一代）｜deepseek｜doubao｜other；空的给 null。
+// 规划认 GPT 文本型号的代号、规格、日期和渠道版本。
+const GPT_TEXT_MODEL = new RegExp([
+    /^(?:(?:chat)?gpt-[1-9]\d?(?:\.\d{1,2})*o?|gpt-oss-[1-9]\d{0,3}b)/.source,
+    /(?:-(?:mini|nano|pro|turbo|preview|latest|chat|codex|spark|max|instruct|thinking|instant|sol|astra|\d{1,3}k|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])))*/.source,
+    /(?:-\d{4}-\d{2}-\d{2})?/.source,
+    /(?:-\d+:\d+|:(?:free|nitro|floor|exacto|online|extended|thinking))?$/.source,
+].join(''));
+function isGptTextModel(bare) {
+    const model = bare.replace(/^(?:(?:us|eu|apac|global)\.)?openai\./, '');
+    return model === 'gpt' || GPT_TEXT_MODEL.test(model);
+}
+
+// 型号 → 家族：claude｜gemini-<代>（gemini-3、gemini-4……）｜gemini（认不出哪一代）｜deepseek｜doubao｜gpt｜other；空的给 null。
 // 认前缀：去掉厂商路径（google/、anthropic/、us.anthropic.），不分大小写
-export function familyOf(modelId) {
+export function familyOf(modelId, kind = 'plan') {
     const s = String(modelId ?? '').trim().toLowerCase();
     if (!s) return null;
     const bare = s.split('/').pop().replace(/^(?:us|eu|apac|global)\.anthropic\./, '');
     if (bare.includes('claude')) return 'claude';
     if (bare.includes('gemini')) { const m = bare.match(/gemini[-_ .]?(\d+)/); return m ? `gemini-${m[1]}` : 'gemini'; }
     if (bare.includes('deepseek')) return 'deepseek';
-    if (bare.includes('doubao') || s.includes('豆包')) return 'doubao';
-    return 'other';
+    if (bare.includes('doubao')) return 'doubao';
+    if (kind === 'plan' && isGptTextModel(bare)) return 'gpt';
+    return s.includes('豆包') ? 'doubao' : 'other';
 }
 // 厂商那一级：gemini-3 → gemini；claude → claude
 export const vendorOf = family => (typeof family === 'string' && family ? family.split('-')[0] : null);
 
-// 规划：【敢】在通用底里（D-212），三家各往自己缺的那一边推：Claude 再往前推一步，Gemini 守前后一致和说得通（不是不出事），DeepSeek、豆包要新但别靠阴谋
-const PLAN_CLAUDE = '【这一份的口味】你排的事容易稳妥、留余地，这一局要的是戏。冲突敢排到底，不替玩家先备好退路；坏结果也排，苦头照上面的规矩落。别把事都排成商量和陪着：有人翻脸、有人撂挑子、有人瞒着做。写意外只写它为什么此刻发生、落在谁身上，怎么化解留给前台。戏剧性在开局单的类别里面做足，不换类别。牵头的人对玩家的动作，写清事和动机就够，别排玩家拒绝后的反应（来不来随玩家、玩家一抽手就松、不说就不追第二遍），怎么回应玩家留给前台。';
-const PLAN_GEMINI = '【这一份的口味】你排的事容易越界、把格填成句子。这一份要你守的是前后一致和说得通：只用简报里写着的事实，每件事先对一遍时间、前提、谁知道，对不上的改到对得上再排。每一格照样例的样子填，用意只写那四个词之一，格里不写解说。不替玩家的角色拿主意，不越开局单划的界，不编新的大设定。守不等于保守：风险、转折、意外照样排，只要来路说得通。';
-const PLAN_NOVEL = '【这一份的口味】你排的事容易落在套路上，这一局要的是新：别用现成的开头（有人上门、来了条消息、街上偶遇），换一个这个世界才有的由头；每件事给一个具体的、看得见的细节，不写笼统的"起了冲突"。同一类事换角度：上回从谁那儿来，这回从别处来。新意在说得通里面找，意外也要有来路。新意别靠阴谋：意外和转折大多从人的性子、日子和局势里长出来，不是件件背后有黑手；幕后主使、连环布局一局至多一条，而且开局单或势力账里本来要有它的根。';
+// 五家规划口味（T292）。
+const PLAN_CLAUDE = '【这一份的口味】敢排戏。两个人想要的东西偏偏不能兼得时，别急着替他们找折中的办法。照各自的性子和手里的筹码，谁有本事抢先一步？他要是得手了，谁的打算就得变？别把冲突都写成商量，把已经能发生的事又写成预告。招来的祸可以真落下来，攒了许久的本事也可以让人赢得痛快。';
+const PLAN_GPT = '【这一份的口味】先把玩家可能给的答复放到一边。这个人自己想把事情办成什么样？哪怕旁人觉得吃亏、冒险，甚至荒唐，他也可能觉得值。哪一步他自己就有理由去做，哪一步确实需要别人答应？';
+const PLAN_GEMINI = '【这一份的口味】往后可以大胆想，往回要对得上。事情发生的那一刻，谁已经到场，谁已经知道了什么、从哪儿知道的，还有哪个条件没凑齐？把人物猜的、打算做的和已经做成的分开。要是某个后果取决于玩家还没做的事，把这个条件写清楚。每一格照样例的样子填，用意只写那四个词之一，格里不写解说。';
+const PLAN_DEEPSEEK = '【这一份的口味】把人名和地名换掉，这件事还能原样搬到别的故事里吗？找找这群人独有的经历、彼此欠下的人情，或这个地方特有的规矩。试着抽掉其中一条，看看谁就不会来，哪一步就办不成，事情又会落到谁头上。把真正起作用的那一条写进事情的来由。';
+const PLAN_DOUBAO = '【这一份的口味】这件事一来，眼前有什么变化？挑一处写具体，让人看得出谁手里多了什么，谁刚得知了什么，或者原先行得通的办法怎么突然不管用了。旧事再来，就从上一次的结果接着写，让人看见这回有了什么新走法。';
 // 要 JSON 的短活（转向检查、节点检查）：Gemini、DeepSeek 爱加解说、爱猜；Claude 系已稳，不补
 const JUDGE_STRICT = '【答法】只输出要求的 JSON，不加解说、不加前后缀、不复述材料；拿不准的格按要求留空或写"没有"，不猜。';
 // 前台演绎（第五块"纠偏"）：Claude 系放开；Gemini 3 收着点、别复读、别替玩家动；Gemini 4 偏软，要有棱角；DeepSeek、豆包待测，先不补
-const ACT_CLAUDE = '（演这个人时放开些：人物的立场、脾气和关系照角色卡与当前情境，不说教、不出戏解释，不替对方拿主意。亲密和冲突照这一局的口径写、写到为止，不用提醒对方分寸。）';
-const ACT_GEMINI = '（演这个人时：别照着上文的样子写，同一个比喻、同一句狠话、同一个开头不重复；对方没动、没说走，场面就留在原地，别替对方起身、出门、跳时间；别催剧情，没事就把这一刻横着过完。）';
-const ACT_GEMINI_4 = '（演这个人时：别照着上文的样子写，同一个比喻、同一句狠话、同一个开头不重复；对方没动、没说走，场面就留在原地，别替对方起身、出门、跳时间。人物的立场、脾气和亲疏照角色卡与当前关系；眼前这一句怎么接，由人物自己决定。）';
+const ACT_CLAUDE = '（人物各有自己的打算，彼此知道的事可能不同。）';
+const ACT_GEMINI = '（上文中已经用过的比喻和开头，不必沿用。）';
+const ACT_GEMINI_4 = '（上一段里已经说过的话、做过的事，都算在眼下的处境里。）';
 // 旁白卡补的一段
-const CAMERA_CLAUDE = '（镜头可以冷一点：环境不替人圆场，没卡的人有自己的脾气和打算，不围着玩家转，也不替玩家总结局面。）';
-const CAMERA_GEMINI = '（镜头只写看得见的：这地方、这会儿、眼前没卡的人；不替有卡的人写话和动作，不替玩家下决定，不往前跳时间；没卡的人一次一两句，不编有名有姓的新人和地址。）';
+const CAMERA_CLAUDE = '（镜头里是眼前可见的变化和没卡的人物。）';
+const CAMERA_GEMINI = '（镜头写眼前可见的变化和没卡的人物。有卡的角色由各自的卡出演。姓名和地址沿用已知材料。）';
 
 // 家族 → 各类环节的补丁。写了哪一代（gemini-4）的只盖那一格，别的格落回厂商那一级；空字符串＝这一家这一类不补
 export const PATCHES = {
     claude: { plan: PLAN_CLAUDE, act: ACT_CLAUDE, judge: '', camera: CAMERA_CLAUDE },
+    gpt: { plan: PLAN_GPT },
     gemini: { plan: PLAN_GEMINI, act: ACT_GEMINI, judge: JUDGE_STRICT, camera: CAMERA_GEMINI },
     'gemini-4': { act: ACT_GEMINI_4 },
-    deepseek: { plan: PLAN_NOVEL, act: '', judge: JUDGE_STRICT, camera: '' },
-    doubao: { plan: PLAN_NOVEL, act: '', judge: JUDGE_STRICT, camera: '' },
+    deepseek: { plan: PLAN_DEEPSEEK, act: '', judge: JUDGE_STRICT, camera: '' },
+    doubao: { plan: PLAN_DOUBAO, act: '', judge: JUDGE_STRICT, camera: '' },
 };
 
 // 这一家、这一类环节补什么；没有就空字符串
 registerPromptDefaults(Object.fromEntries(['plan', 'act', 'camera'].flatMap(kind =>
-    ['claude', 'gemini', 'deepseek', 'doubao', ...(kind === 'act' ? ['gemini-4'] : [])].map(family =>
+    ['claude', 'gemini', 'deepseek', 'doubao', ...(kind === 'plan' ? ['gpt'] : kind === 'act' ? ['gemini-4'] : [])].map(family =>
         [`taste.${kind}.${family}`, PATCHES[family]?.[kind] ?? PATCHES[vendorOf(family)]?.[kind] ?? '']))), {
     'taste.plan.gemini': ['每一格照样例的样子填，用意只写那四个词之一，格里不写解说。'],
 });
@@ -68,9 +86,9 @@ export function patchFor(kind, family, options = {}) {
 export function tasteFor({ kind, model = null, config = null, ...options } = {}) {
     const t = config?.taste ?? {};
     if (t.enabled === false) return null;
-    const choice = TASTE_CHOICES.includes(t[kind]) ? t[kind] : (DEFAULT_TASTE_CHOICES[kind] ?? 'auto');
+    const choice = tasteChoicesFor(kind).includes(t[kind]) ? t[kind] : (DEFAULT_TASTE_CHOICES[kind] ?? 'auto');
     if (choice === 'off') return null;
-    const family = choice === 'auto' ? familyOf(model) : choice;
+    const family = choice === 'auto' ? familyOf(model, kind) : choice;
     const text = patchFor(kind, family, { ...options, config });
     return text ? { family, text } : null;
 }

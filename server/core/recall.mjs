@@ -864,8 +864,8 @@ export function renderOpen({ name, open, when, who }, addGroup = null) {
         return block;
     };
     return [
-        ...group(mine, `${name}惦记着、想办的（挑一件眼下就能做或能问的；提不提、什么时候提由${personWord(name)}）：`),
-        ...group(asked, `${name}问过、要过对方，还没回音的（对方没接也是一种回答；要不要再提由${personWord(name)}，别一句句追着要）：`),
+        ...group(mine, `${name}惦记着、想办的：`),
+        ...group(asked, `${name}问过、要过，还没回音的：`),
     ];
 }
 

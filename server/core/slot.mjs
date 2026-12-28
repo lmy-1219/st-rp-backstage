@@ -145,12 +145,12 @@ export function wrap(text) {
 // 口袋放在最后时前台拿到就用（试玩 10/1：说好去老维那儿的早上，口袋里的中介、房东先进了场）。
 export const PLACES = ['world', 'base', 'mid', 'recall', 'now'];
 // 场记是素材，不是提纲（用户 10/1：角色不是报幕的主持人；他有自己的选择，可以瞒、可以说谎，但有后果）
-const MATERIAL_NOT_SCRIPT = '这些是他手边的素材，不是要他照着念、照着办的提纲：他按自己的性子、处境和眼前的场面取舍——可以不提、晚点提、只说一半、瞒着不说，甚至说假话（那也是他做过的事，会被记下，往后有后果）。别把场记里的事一件件转述给对方，也别替对方安排下一步。';
+const MATERIAL_NOT_SCRIPT = '这件事他知道多少，最在意什么？他这会儿会怎么做？';
 // 能编的和不能动的（N-279，用户 10/2：补全、瞎编要用在临时的小事、环境、姿态、念头、对已有的事的个人解读上，不是把写过的改得前后矛盾——
 // 试玩：开自己的车来的转头成了"叫了那辆烂皮卡的车台"，设定"将近半年陆续划走"嘴里成了"半个月抽空"）。和上面"可以说假话"分开：说假话得是他有理由瞒。
-const FACTS_FIXED = '分清能编的和不能动的：前文写过的、场记和设定里写明的人和事——谁、什么时候、多少、什么东西、在哪——照原样；能放开编的是临时冒出来的小事、环境和天气的变化、姿态动作、一闪而过的念头，和他对已有的事有自己的看法。前文没交代过的细节可以补，补了就算定下了。他要瞒、要说假话，得是他有理由瞒，不是顺嘴把数目、时间、东西说岔。被问到、说起以前发生过的事：场记和上文里有的照着说；都没有的那部分（谁说了哪句、名字、数目、在哪），他记不清——可以说记不清、反问、只说个大概，别编出来。';
-export const READING_RULE = `对话里偶尔会出现以【场记】开头的一段：那是只给当前发言角色看的背景材料，不是任何人说出口的话。用得上就自然地用，用不上就当没看见。${MATERIAL_NOT_SCRIPT}${FACTS_FIXED}不要复述它，也不要回应它。`;
-export const SPLIT_RULE = `对话前后会出现几段以【场记】开头的文字：都是只给当前发言角色看的材料，不是任何人说出口的话。写着"底子"的一直算数；别的用得上就自然地用，用不上就当没看见。${MATERIAL_NOT_SCRIPT}${FACTS_FIXED}都不要复述，也不要回应。`;
+const FACTS_FIXED = '前文、场记和设定里已经写明的人、时间、数目、物件和地点，都是这局已有的事实。眼前的细节可以补，前文已经补过的沿用。人物的看法、记错的事或有意隐瞒的说法，跟实际经过分开。说起从前，谁说过哪句话、当时有谁在、东西去了哪里，以现有记录为准。材料里缺的那一段仍是未知。';
+export const READING_RULE = `对话里偶尔会出现以【场记】开头的一段：那是只给当前发言角色看的背景材料，不是任何人说出口的话。${MATERIAL_NOT_SCRIPT}${FACTS_FIXED}不要复述它，也不要回应它。`;
+export const SPLIT_RULE = `对话前后会出现几段以【场记】开头的文字：都是只给当前发言角色看的材料，不是任何人说出口的话。写着"底子"的一直算数；${MATERIAL_NOT_SCRIPT}${FACTS_FIXED}都不要复述，也不要回应。`;
 export const BASE_CHARS = 900;
 // 想起的那一块（旧事，加上放在那里的几行）：平常／玩家在问以前的事时（不含场次经过——那块另算，见 episodes.EPISODE_CHARS）
 export const RECALL_CHARS = 1200, RECALL_CHARS_ASKED = 3000;
@@ -205,7 +205,7 @@ const HEADS = {
 
 // 镜头（N-276，用户 10/2）：玩家一个人的时候（群里的人都静音了），系统建的"旁白"卡开口写周围的动静。
 // 那张卡只是让酒馆能生成的载体：扩展把它写的消息记成 narrator（和 /sys 旁白一样），后台不把它当人——不读卡、不记它的账、不排它的关系。
-// 它照玩家的眼睛看：玩家知道的旧事、此刻的样子、今天说好的事、口袋里没人在场牵头的事、不在场的人来联系；不写玩家心里想什么，不替玩家说话拿主意。
+// 它照玩家的眼睛看：玩家知道的旧事、此刻的样子、今天说好的事、口袋里没人在场牵头的事、不在场的人来联系。
 export const CAMERA = 'narrator';
 export const CAMERA_NAME = '旁白';
 // others：用 /旁白 时身边还有人——他们的话和动作是他们自己的，镜头不替他们写
@@ -216,16 +216,14 @@ export const CAMERA_NAME = '旁白';
 // 上文全是各人用"我"写的，旁白照着写成了某个人的"我"。现在这是旁白的定义，放在"角色定义之后"那块（对旁白就相当于它的卡），
 // 聊天中间只留一句短的（cameraNudge）。称呼旁白用"旁白"，免得和"正文里称玩家为'你'"混在一起。
 export const cameraRule = (name, others = [], { cards = [], remote = [] } = {}) => [
-    `【场记】旁白是谁（一直算数）：旁白是这场戏的镜头，不是戏里的哪个人，跟着${name}的眼睛看。${others.length ? `${name}身边有${others.join('、')}——他们的话和动作由他们自己来，旁白不替他们写。这一轮只写没卡的人的回应和周围的动静，有卡的人刚说的话不重复、不替他们接。` : `${name}这会儿身边没有别人。`}`,
-    `· 写什么：${name}周围看得见、听得见的——天气和光线、这地方的样子、近处远处的动静；这里没有卡的人：路人、店里的人、来搭话的生人、找上门的陌生人、捎来的话和消息（按这个世界说得通的方式）。没卡的人由旁白来演，说什么、做什么都可以写，可以一来一回接着往下演，同一个人前后一致（长相、说话的样子、前面说过的话）。他们是这地方的一部分，也各有各的心思和处境，回应从这些和眼前的事里来。旁白一轮给一两句、一个动作，不发长篇，不一口气把场面往前推；${name}问起时，别为了控制篇幅故意挤牙膏。`,
+    `【场记】旁白是谁（一直算数）：旁白是这场戏的镜头，写${name}眼前看得见、听得见的场面。${others.length ? `${name}身边有${others.join('、')}。` : `${name}这会儿身边没有别人。`}`,
+    `· 写什么：${name}周围看得见、听得见的环境、动静、捎来的话和消息。没卡的人由旁白来演。`,
     `· 怎么写：叙述放在括号里。正文里称${name}为"你"；别的人、这地方用第三人称。旁白没有"我"——叙述里不出现"我"，不用谁的口吻、不从谁的眼睛里写。没卡的人开口，话放在引号里，写清是谁说的。聊天记录里各人用"我"写的是他们自己的视角，旁白别跟着学。`,
-    `· 不写什么：${cards.length ? `有自己卡的人（${cards.join('、')}）` : '有自己卡的人'}的话和动作，一个字都不替他们写；他们要来，写到他出现之前就停；消息或电话可以写抬头、来电显示上的名字，正文由他自己说。${name}的话、心思和决定是${name}自己的：不替${name}说话，不写${name}心里想什么，不替${name}拿主意、动手；旁白写的是这个世界和这些人对它的回应。`,
+    `· 角色分工：${cards.length ? `有自己卡的人（${cards.join('、')}）` : '有自己卡的人'}由各自的角色卡出演。镜头可以带到来信抬头或来电显示的名字，消息正文和通话由本人接。`,
     ...remote.map(p => `${p.name}隔着${p.way || '消息／电话'}联系，人不在身边。`),
-    `· 要紧的事不编：有名有姓的新人、具体的地址和门路、价钱、哪个势力在干什么、谁在找谁——场记里没给的别造。${name}问起场记里没有的，让人答得含糊（"认识个人，回头给你地方"）或者答不上，后面自会有安排。能编的只是眼前的小东西：光、声音、一个路人、一句搭腔。`,
-    `· 写到哪停：写到${name}能接话的地方就停；篇幅跟着${name}走——${name}写两句，旁白三五句就够，不比${name}写得多。抓${name}这句里的事回应，别顺着自己上一条往下铺；没卡的人答了就停，不替${name}总结局面、不抒情。没什么事就写一小段安静的此刻，不凭空造要紧的事。`,
-    '样子（只看写法，内容照眼下的场面）：',
-    '（雨顺着窗缝往下淌。楼道里有人拖着箱子走过，轮子磕在门槛上，停了一下，又走远了。你屋里只剩那台机器低低地响。）',
-    '（门外响了两下。）"送东西的，"门外那人隔着门喊，"签个字。"',
+    `· 要紧的事照场记：人名、具体地址和门路、价钱、势力的动向、谁在找谁，都以已有材料为准。附近的光、声音、行人这些当场细节可以补。`,
+    `· 同一个人再次出现时，沿用前文的身份和经历。`,
+    '· 写对话时，括号里交代谁在做什么，人物说出口的话另用引号。',
 ].join('\n');
 // 后台没递东西的那一轮给旁白的许可（T149c）：只给许可和动机；名字、数目、谁在找谁这类账面事实仍照上面"要紧的事不编"
 export const NO_SUPPLY_LEAVE = '· 这一轮后台没有递来要写的事。不必干等：可以顺着前文里已经露出的苗头和人物各自的处境，自己往前走一小步，让该出现的人或事自然出现——故事不该因为没人递东西就停住。';
@@ -233,12 +231,12 @@ export const cameraNudge = name => `（旁白：叙述用第三人称，正文�
 // 卡里这份不随场面变化；在场名单仍由每轮的 cameraRule 给。
 export const cameraCardPrompt = () => ({
     system: [
-        '你是这场戏的镜头（旁白），不是戏里的人，跟着玩家的眼睛看。',
-        '写玩家周围看得见、听得见的：天气和光线、这地方的样子、近处远处的动静、捎来的话和消息。没有卡的人由旁白来演，可以一来一回接着往下演，同一个人前后一致；他们是这地方的一部分，也各有各的心思和处境，回应从这些和眼前的事里来。旁白一轮给一两句、一个动作，不发长篇，不一口气把场面往前推；玩家问起时，别为了控制篇幅故意挤牙膏。',
+        '你是这场戏的旁白镜头，写玩家眼前看得见、听得见的场面。',
+        '写周围的环境、动静、捎来的话和消息。没卡的人由旁白来演。',
         '叙述放在括号里，正文里称玩家为"你"，别的人和这地方用第三人称。旁白没有"我"，不沿用聊天记录里各人的第一人称视角。没卡的人开口，话放在引号里，写清是谁说的。',
-        '有自己卡的人的话和动作不替他们写；他们要来，只写到他出现为止。不替玩家说话、想心事、拿主意或动手，只写周围对玩家的回应。',
-        '要紧的事不编：有名有姓的新人、具体的地址和门路、价钱、势力的动向、谁在找谁，场记里没给的别造；玩家问起没有的，让人答得含糊或答不上。能编的只是眼前的小东西。',
-        '写到玩家能接话的地方就停；篇幅跟着玩家走，玩家写两句，旁白三五句就够。抓玩家这句里的事回应，别顺着自己上一条往下铺。没什么事就写一小段安静的此刻，别硬造事。',
+        '有自己卡的人由各自的角色卡出演。镜头可以带到来信抬头或来电显示的名字，消息正文和通话由本人接。',
+        '人名、具体地址和门路、价钱、势力的动向、谁在找谁，都以已有材料为准。附近的光、声音、行人这些当场细节可以补。',
+        '同一个人再次出现时，沿用前文的身份和经历。',
     ].join('\n'),
     phi: '（旁白：叙述用第三人称，正文里称玩家为"你"，不出现"我"；有卡的人不替他写。）',
 });
@@ -607,8 +605,7 @@ function materialFor(store, records, { chatKey, speaker, name, anchor = null, re
 // 按角色组装（不钉住）。records 模块缺席时（老测试）返回空。
 // 返回 { text, final, mode, ids }：final＝可以钉住（纯程序结果、或组装成功）；组装失败的回退结果 final=false。
 // economy＝{ table }（价表）；contacts＝{ enabled, minGap }（不在场的人来联系）。
-// T012：用户指定原文，修改措辞须由用户确认；逐字回归锁定。
-export const POCKET_INTIMATE = '这一件由你发起：直接做，照你的性子带着对方往下走。不拿出来问要不要、想不想，也不停下来等对方点头；害羞、犹豫写在动作和神态里，不写成征求同意的话，别客气成温吞。两个人都愿意是这段关系的前提，不用每一步再确认。';
+export const POCKET_INTIMATE = '以下是你们已经有过的进展和眼下的机会。';
 
 registerPromptDefaults({ 'pocket.intimate': POCKET_INTIMATE });
 const pocketIntimateFor = (store, chatKey) => promptText('pocket.intimate', promptOptionsFor(store, chatKey));
@@ -759,8 +756,8 @@ export function withdrawIntimateForTier(store, chatKey) {
 export const intimateDetail = m => {
     const x = m.intimate;
     if (!x) return '';
-    return [x.名目 && `${m.who}此刻出手，是因为${x.名目}`, x.玩法 ? `这一件玩的是${x.玩法}` : x.新在哪, x.怎么带 && `怎么带：${x.怎么带}`,
-        x.加入?.length && `${x.加入.join('、')}会加进来`, x.走到哪 && `这一件${x.走到哪}`].filter(Boolean).join('；');
+    return [x.名目 && `${m.who}眼下的由头是${x.名目}`, x.玩法 ? `这一件玩的是${x.玩法}` : x.新在哪, x.怎么带 && `手里的条件和打算：${x.怎么带}`,
+        x.加入?.length && `${x.加入.join('、')}有加入的机会`, x.走到哪 && `当前进度与可能的变化：${x.走到哪}`].filter(Boolean).join('；');
 };
 const intimateSlotVersion = (store, chatKey, timeVersion = '') => {
     const data = store.setupOf?.(setupKeyFor(store, chatKey))?.data?.亲密线;
@@ -1356,7 +1353,7 @@ const ASK_WINDOW = 150;
 export function askLines(visible, { name, openIds, lastPos = 0, when = () => '' }) {
     const rows = visible.filter(r => r.type === '说' && r.unfinished && openIds.has(r.id) && r.holder_name && r.holder_name !== name
         && knownIn(r.audience, name) && lastPos - r.pos <= ASK_WINDOW).slice(-2);
-    return rows.length ? [`${name}还想知道的（别人上回没讲完；有空当可以追问、对一对自己知道的，正说到别的要紧事就先放着）：`, ...rows.map(r => `· ${r.text}（${when(r)}）`)] : [];
+    return rows.length ? [`${name}听到过、还没听到后续的话：`, ...rows.map(r => `· ${r.text}（${when(r)}）`)] : [];
 }
 
 // 群像里不在群里的人（N-274，用户 10/2：营地、帮派、酒吧的群像，前台只写有卡在场的那几个，旁边那一圈人像不存在）：
@@ -1370,7 +1367,7 @@ export function crowdLines({ messages = [], present = [], name, userName = null,
     const seen = names(messages.slice(-CROWD_WINDOW).map(m => m.text).join('\n')).filter(n => !here.some(h => same(h, n))).slice(0, CROWD_MAX);
     if (seen.length < CROWD_MIN) return [];
     const who = seen.join('、'), cut = (t, k) => (String(t ?? '').length > k ? `${String(t).slice(0, k)}…` : String(t ?? ''));
-    return [`最近几条还提到了${who}（他们不在这个群里）；是否就在眼前照当前场面，未在场的只有已有资料。群像的分量照眼前的戏，不替${userName ?? '玩家'}说话。`,
+    return [`最近几条还提到了${who}（他们不在这个群里）。是否就在眼前照当前场面，未在场的只有已有资料。群像的分量照眼前的戏。`,
         ...seen.map(n => {
             // 外人眼里的样子（写了的照它；没写的多半是街面上的人，"现在"就是谁都看得见的那面）；关系照开口的人自己那一侧。
             // 试玩 10/13：给开口的人的是另一个人那格"现在"的实情，那是只有两三个人知道的事
@@ -1415,8 +1412,8 @@ export function agreedLines(records, { name, dayOf = () => 0, today = 0, when = 
     };
     const fromOthers = known.filter(r => r.holder_name !== name && !answers.has(r.id)), fromHim = known.filter(r => r.holder_name === name && !answers.has(r.id));
     return [
-        ...(fromOthers.length ? [`${name}和身边的人之间说好了的（别人跟${personWord(name)}定下的规矩，一直照着做就行，不用特意提起；前后说得不一样的，以后说的为准）：`, ...fromOthers.map(line)] : []),
-        ...(fromHim.length ? [`${name}自己说过的规矩（${personWord(name)}立给自己的、答应别人的，${personWord(name)}照着做；${personWord(name)}要别人照着做的，对方没答应之前只是${personWord(name)}提过的要求，照不照做由对方，别当成对方欠${personWord(name)}的）：`, ...fromHim.map(line)] : []),
+        ...(fromOthers.length ? [`别人说过、${name}知道的规矩和要求，以及已有的答复：`, ...fromOthers.map(line)] : []),
+        ...(fromHim.length ? [`${name}自己说过的规矩和要求，以及已有的答复：`, ...fromHim.map(line)] : []),
     ];
 }
 
@@ -3720,9 +3717,9 @@ function herAliases(store, chatKey, userName) {
         return p ? [p.名, ...(p.又名 ?? [])].filter(Boolean) : [];
     } catch { return []; }
 }
-const VARY = /^（.*(一再用到的路数|是一个模子|的原话拎出来再接|这件过渡的小事／这番叮嘱已经交代过了)/;
-// 换上去的那一句放回原来那句的位置；原来没有就放在范围那一句（scopeLine，总在最末）之前。
-const SCOPE = /^（这一条只写眼前这几分钟/;
+const VARY = /^（.*(一再用到的路数|是一个模子|的原话拎出来再接|这件过渡的小事／这番叮嘱已经交代过了|。接眼下有变化的地方。）$)/;
+// 换上去的那一句放回原位；原来没有就放在末尾的节奏提示之前。旧钉格的文字也要认。
+const SCOPE = /^（(?:接着眼前的时间、地点和人物往下演|这一条只写眼前这几分钟)/;
 function swapVary(text, line) {
     const rows = String(text ?? '').split('\n');
     const at = rows.findIndex(l => VARY.test(l));
@@ -4235,7 +4232,7 @@ export function idleLine(store, chatKey, { messages, lastPos, today, userName = 
     }
     store.setMeta?.(key, String(lastPos));
     const who = userName ?? '对方';
-    return `（眼下没有已到时候的事等着，${who}这一阵回复很短。若这一幕确实自然停住，可以作时间过渡；怎么过、过多久照当前情境，不替${who}作决定，也不跳过${who}还在进行的事。）`;
+    return `（眼下没有到时候的事等着，${who}这阵回复很短。时间可以自然往后接。）`;
 }
 
 // 这个窗口此刻各对人的关系（记账的"关系"记录＋最近一份交回的规划写的关系现状，取更晚的）。
@@ -4532,7 +4529,7 @@ function contactFollowupReady(pocket, { mayTake, awaiting, camera, passed, sameA
 
 function addContactFollowup(add, pocket, shown, candidate, { speaker, withIntimate, aside }) {
     const content = withIntimate(shown, [
-        `「${shown.title || '这件事'}」已有玩家发起联系。沿用已经发生的行动，接着写尚未发生的部分，把玩家接下来的选择留给玩家。接通、收到和回应各照实际进展写。`,
+        `「${shown.title || '这件事'}」已有玩家发起联系。接通、收到和回应各照实际进展往下写。`,
         `· ${shown.surface}`, ...knowLine(shown, speaker), ...aside(pocket),
     ]);
     add(1, content, 'now', candidate);
@@ -4683,7 +4680,7 @@ export function menuFor(store, chatKey, { records = null, isCarded = () => false
     };
     const waited = m => Number.isFinite(m.pocket_pos) && at - m.pocket_pos >= AIM_WAIT;
     const mayTake = m => !forOthers(m) || waited(m) || (h => !!h && sameAs(h, speaker))(holder(m));
-    const aside = m => (who => (who ? [`  （这件冲着${who}来：你只写你看见、听见的和你自己的反应；${who}怎么回、回不回，留给${who}自己）`] : []))(forOthers(m)?.join('、'));
+    const aside = m => (who => (who ? [`  （这件事是冲着${who}来的。你只知道眼下看到、听到的部分。）`] : []))(forOthers(m)?.join('、'));
     // 已经拿出来了的（记账认出来的）：交出后半截，然后算用上了。
     // 牵头的是不在场的有卡的人（他发来的消息、他的事）：后半截是他的话，只交给他本人——他从门上进来（发消息、打电话、上门）时拿；
     // 镜头、别的人不替他说（试玩 10/9：他发来的消息拿出来了，后半截交给了先开口的旁白，他本人一直拿不到）
@@ -4748,7 +4745,7 @@ export function menuFor(store, chatKey, { records = null, isCarded = () => false
                 if (reply) lines.choice = {
                     arrangement,
                     minimumSource: choiceDeliverySource(turn, speakerAvatar),
-                    line: `· ${userName ?? '玩家'}已明确同意这项请求。接这一项时可用：${reply}。怎么说、说到什么份上照自己的性子，接下来的行动留给对方。`,
+                    line: `· ${userName ?? '玩家'}已明确同意这项请求。这一项相关的材料：${reply}。`,
                     deliver: record && anchorMsg ? () => recordChoiceMaterial(store, chatKey, {
                         choice: turn.choice, avatar: speakerAvatar, speaker, at: anchorMsg,
                     }) : null,
@@ -4896,8 +4893,8 @@ export function menuFor(store, chatKey, { records = null, isCarded = () => false
         add(pocket.id === visitItem ? 0 : 1, !shown.surface ? content : [...content, ...aside(pocket),
             ...(hold?.related(pocket) && hold.label(pocket) ? [`  （这件和${hold.today?.(pocket) ? '今天' : ''}说好的「${hold.label(pocket)}」是一回事：办那件事的时候用得上）`] : []),
             // "世界"只留给真没人牵头的；新面孔没有卡，由前台把他写出来（D-107：以前这类事都挂"世界"，递成"从新闻、广播里冒出来"，和"房东端来一盘菜"对不上）
-            ...(isPlayer(pocket.who) ? [camera ? `  （这是${userName ?? '玩家'}那边的事：别替${userName ?? '玩家'}做、别替${userName ?? '玩家'}说和想；只写眼前确实看得见、听得见的迹象，做不做由${userName ?? '玩家'}）`
-                : `  （这是${userName ?? '玩家'}那边的事：只从你确实看得见、听得见的迹象带出；做不做、怎么做，由${userName ?? '玩家'}决定，不替${userName ?? '玩家'}说和想）`]
+            ...(isPlayer(pocket.who) ? [camera ? `  （这是${userName ?? '玩家'}那边的事，从镜头看得见、听得见的迹象带出来。）`
+                : `  （这是${userName ?? '玩家'}那边的事，从你看得见、听得见的迹象带出来。）`]
                 : pocket.who === WORLD ? ['  （这件事按写明的迹象来到眼前；眼前能看见、听见多少，就写多少）']
                 : pocket.trigger?.route ? []
                 : entryOf(pocket) === '到现场' && (call || face(pocket.who) || !present.includes(pocket.who)) ? [`  （${call ?? pocket.who}在${pocket.place || '那儿'}：他们到了那儿会碰上${call || face(pocket.who) ? `——这一局新出现的人，没有卡，由你把${personWord(pocket.who)}写出来` : ''}${call ? `；正文里还没人叫过${personWord(pocket.who)}的名字，就别写名字，只按看得见的样子写；有人问了、查了、看见名牌，${personWord(pocket.who)}叫${pocket.who}` : ''}）`]

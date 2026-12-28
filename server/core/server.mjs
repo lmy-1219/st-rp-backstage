@@ -41,14 +41,12 @@ import { doorFor, capFresh, receiveDoorHandoff, narratorHandoff, syncDoorHandoff
 import { occasionOf, WHY as OCCASION_WHY } from './occasion.mjs';
 import { cameraShouldSpeak } from './camera-turn.mjs';
 import { promptOptionsFor, promptEnvironmentFor, allowedTiers, slotTable, setGlobalPromptPack, DEFAULT_PACK } from './prompt-slots.mjs';
-import { planSystem, withIntimate, intimatePair } from './planner.mjs';
-import { withTaste, tasteFor } from './taste.mjs';
-import { intimateSetup, paceFor, withdrawIntimateForTier, intimateProgressFor, supplyAtNow, pulsePanel } from './slot.mjs';
-import { paceCap } from './tempo.mjs';
+import { intimatePair } from './planner.mjs';
+import { tasteFor } from './taste.mjs';
+import { planSystemOf, withdrawIntimateForTier, intimateProgressFor, supplyAtNow, pulsePanel } from './slot.mjs';
 import { readRequestEvidence } from './request-evidence.mjs';
 import { recordRequestChoice, requestChoicesFor, requestChoiceSourcesBeforeSync, retireMissingRequestChoices } from './request-choice.mjs';
 import { numberedRequestSourcesBeforeSync, trackRequestSources } from './request-source.mjs';
-import { renderPronouns, playerContext } from './pronoun.mjs';
 import { setupKeyFor, setupKeyOfChat, metaSetupKey, progressKeyOfChat } from './setup-key.mjs';
 import { recordMissedCalls } from './offstage.mjs';
 
@@ -356,8 +354,15 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
             return { records: records.visible(chatKey, { status: b.rejected ? 'rejected' : 'ok', type: str(b.type, 'type', { optional: true }), all: true, includePrivate: true }) };
         },
         'POST /v1/content': b => {
-            const chatKey = str(b.chatKey, 'chatKey'), setupKey = setupKeyFor(store, chatKey);
-            const options = promptOptionsFor(store, chatKey), env = promptEnvironmentFor(store), packs = env?.packs;
+            const chatKey = str(b.chatKey, 'chatKey'), env = promptEnvironmentFor(store);
+            if (b.action === 'preview') {
+                const config = env?.getConfig() ?? {};
+                const stage = config.stages?.plan, provider = config.planner?.provider ?? 'api';
+                const toWindow = provider === 'queue' || (provider === 'api' && (!stage?.baseUrl || !stage?.apiKey));
+                const model = toWindow ? null : stage?.model ?? config.planner?.model ?? null;
+                return { system: planSystemOf(store, chatKey, model, config) };
+            }
+            const setupKey = setupKeyFor(store, chatKey), options = promptOptionsFor(store, chatKey), packs = env?.packs;
             if (b.action === 'progress') {
                 const rows = intimateRows(options.setup, { names: setupNames(setupKey) });
                 const line = Number.isInteger(b.index) ? rows[b.index] : null;
@@ -403,9 +408,6 @@ export function createRoutes(store, { log = () => {}, worker = null, records = n
                 if (b.action === 'copy' || b.select === true) store.setMeta(`prompt_pack:${setupKey}`, result.id);
                 settings().refreshPlanPackets?.();
                 return { ...contentView(chatKey), saved: result.id, warnings: result.warnings ?? [] };
-            } else if (b.action === 'preview') {
-                const config = options.config, model = config.stages?.plan?.model ?? config.planner?.model ?? null;
-                return { system: renderPronouns(withIntimate(withTaste(paceCap(planSystem({ ...options, accessContract: true }), paceFor(store, chatKey)), { ...options, kind: 'plan', model }), intimateSetup(store, chatKey), options), playerContext(store, chatKey)) };
             } else if (b.action && b.action !== 'view') bad('没有这个口味操作');
             if (b.action === 'settings' || b.action === 'select' || b.action === 'progress') settings().refreshPlanPackets?.();
             return contentView(chatKey);

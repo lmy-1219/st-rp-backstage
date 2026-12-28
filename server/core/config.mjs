@@ -61,7 +61,7 @@ import modelData from './models.json' with { type: 'json' };
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { KINDS as TASTE_KINDS, TASTE_CHOICES, DEFAULT_TASTE_CHOICES } from './taste.mjs';
+import { KINDS as TASTE_KINDS, tasteChoicesFor, DEFAULT_TASTE_CHOICES } from './taste.mjs';
 export const DEFAULT_STRIP = ['<#[0-9.]+#>', '\\([A-Za-z][A-Za-z ]{0,24}\\)'];
 export const CAST_PROMOTION_DEFAULTS = Object.freeze({ promoteRecords: 30, promoteWeight: 2 });
 
@@ -196,7 +196,7 @@ export function loadConfig(home) {
         pace: { enabled: raw.pace?.enabled !== false, shape: raw.pace?.shape !== false, scope: raw.pace?.scope !== false, lateral: raw.pace?.lateral !== false, holdDrop: raw.pace?.holdDrop === true },
         // 事后截一刀（用户 10/2）：玩家没动，他却换了地方、跳了时间——截到那之前。默认关，Q 上验过再开。
         // 模型口味层（core/taste.mjs，用户 10/15）：各环节的系统提示词按型号认家族、末尾补几句口味；每类环节 auto 按型号认、off 不补、或指定按哪一家补
-        taste: { enabled: raw.taste?.enabled !== false, ...Object.fromEntries(TASTE_KINDS.map(k => [k, TASTE_CHOICES.includes(raw.taste?.[k]) ? raw.taste[k] : DEFAULT_TASTE_CHOICES[k]])) },
+        taste: { enabled: raw.taste?.enabled !== false, ...Object.fromEntries(TASTE_KINDS.map(k => [k, tasteChoicesFor(k).includes(raw.taste?.[k]) ? raw.taste[k] : DEFAULT_TASTE_CHOICES[k]])) },
         content: { tiers: allowedTiers(raw), defaultTier: CONTENT_TIERS.includes(raw.content?.defaultTier) ? raw.content.defaultTier : DEFAULT_TIER,
             pack: typeof raw.content?.pack === 'string' ? raw.content.pack : 'default' },
         stay: { enabled: raw.stay?.enabled === true },

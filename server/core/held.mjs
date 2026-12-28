@@ -324,7 +324,7 @@ export function heldLines({ name, items = [] }) {
     const kept = [];
     for (const x of items) if (isHeld(x) && str(x.事) && !kept.some(k => overlap(k.事, x.事) >= 0.5)) kept.push(x);
     if (!kept.length) return [];
-    return [`${name}心里压着的事（${personWord(name)}知道，不等于会说；每条后面是眼下的倾向和为什么，当下改主意也行）：`,
+    return [`${name}心里压着的事（附眼下的心思和缘由）：`,
         ...kept.slice(0, HELD_MAX).map(heldLine)];
 }
 

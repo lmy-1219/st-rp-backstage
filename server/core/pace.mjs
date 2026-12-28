@@ -28,10 +28,9 @@ function tail(text) {
 }
 
 // 用户这阵只回一两个字：程序点出连续短回复和刚才是否有来有往，提醒从上次停点接续；怎样回应由角色与当下情境决定。
-// 这一条的范围（用户 10/2，横向生长）：模型闲下来就推剧情——起身、出门、换地方。给它一个能照做的边界，比"不用急"管用：
-// 只写眼前这几分钟，停在对方能接的地方；对方没动，场面不挪、时间不跳。肯定句，不写"别急"。
+// 这句提醒接续眼前的时间、地点和人物，节奏由场面决定。
 export function scopeLine({ userName = '对方' } = {}) {
-    return `（这一条只写眼前这几分钟，写到别人能接话的地方就停。${userName}没起身、没说走，就别替${userName}起身、换地方、跳时间；你自己想换地方、想往后走，可以开口提，跟不跟由${userName}。）`;
+    return `（接着眼前的时间、地点和人物往下演。）`;
 }
 
 export function onwardLine({ messages, speaker, name, userName = '对方' }) {
@@ -47,7 +46,7 @@ export function onwardLine({ messages, speaker, name, userName = '对方' }) {
     for (let i = users.length - 1; i >= 0 && acknowledgement(users[i].text); i--) streak++;
     const changed = users.slice(0, users.length - streak).slice(-2).some(m => plain(m.text).length > 20);
     const end = tail(mine.text);
-    return `（${userName}${streak >= 2 ? '这阵连着几句都只回一两个字' : '这句只回了一两个字'}${changed ? '，刚才还有来有往' : ''}。上一段演过的不用再演一遍${end ? `，从停下的地方（"${end}"）接` : ''}；这一句怎样回应，照${name}的性格和眼前的情境。）`;
+    return `（${userName}${streak >= 2 ? '这阵连着几句都只回一两个字' : '这句只回了一两个字'}${changed ? '，刚才还有来有往' : ''}。上一段演过的不用再演一遍${end ? `，从停下的地方（"${end}"）接` : ''}。）`;
 }
 
 // 他上一段问了谁话（带问号的那句里点了名），那人不在场、接不了话。names＝名册里的名字；present＝在场、能开口的。
@@ -396,7 +395,7 @@ export function choreLine({ name, userName = '对方', chores = [], rest = false
         chores?.length && `围绕「${chores.slice(0, 4).join('、')}」这件过渡的小事${who}已经连着交代了好几回`,
         rest && `催${userName}回屋、躺下、休息或别动这番叮嘱${who}也已经反复说过`,
     ].filter(Boolean).join('；');
-    return `（${what}：这件过渡的小事／这番叮嘱已经交代过了，这一条一笔带过（当作办完了、听见了），直接落到办完之后的一刻、接眼前新的事；${userName}没起身换地方，就还在原处往下接，别替${userName}跳时间、别替${userName}定去哪做什么。）`;
+    return `（${what}。接眼下有变化的地方。）`;
 }
 
 

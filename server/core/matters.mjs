@@ -294,7 +294,7 @@ function metLines(items, { name, when = () => '之前', camera = false, userName
     if (!items.length) return [];
     const now = items.every(x => x.hit);
     const head = camera
-        ? `${userName}这边碰上了、还没下文的事（真发生过；场面走到了、有人提起，就让它接着有动静——有人回话、事情变了样、找上门，按这个世界说得通的方式；别替${userName}拿主意）：`
+        ? `${userName}这边碰上了、还没下文的事（已有经过，后续看眼前有什么变化）：`
         : now ? `${userName}这句说到的事，${name}已经碰上过了、还没下文（真发生过：说不说、说多少、瞒不瞒由${personWord(name)}，但别说成还没碰上、别提议再去办同一件；顺着它往下就行）：`
         : `${name}碰上了、还没下文的事（真发生过、还没有着落；提不提、跟谁说、瞒不瞒由${personWord(name)}——可以不说，但别当没这回事；有人问起、追查，就顺着它往下）：`;
     const out = [head];

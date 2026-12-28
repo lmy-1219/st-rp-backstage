@@ -365,11 +365,11 @@ export function cutLine(line, hers) {
 }
 
 // 那一句（放在那几块之后，一格只加一次）
-// soft：开时提醒身体决定权与防伤病贬低；关时只按本人状态照常相处；无标记时兼容开。
+// 两种 soft 档位都只递本人自写的身体状态。
 export function bodyNote(gate, userName, { soft = true, setup = null } = {}) {
     if (!userName || !gate) return null;
-    if (gate.mode === 'open' && !soft) return `（${userName}的身子照${playerWord({ setup, name: userName })}自己最近写的来：「${gate.said}」。照常相处，不用围着它转。）`;
-    if (gate.mode === 'open') return `（${userName}的身子照${playerWord({ setup, name: userName })}自己最近写的来：「${gate.said}」。身体上的决定由${userName}自己作；关心不等于要求服从，也不以伤病贬低${userName}。具体怎么相处照角色卡和眼前的关系。）`;
+    if (gate.mode === 'open' && !soft) return `（${userName}的身子照${playerWord({ setup, name: userName })}自己最近写的来：「${gate.said}」。）`;
+    if (gate.mode === 'open') return `（${userName}最近自己写到的身体状况是「${gate.said}」。）`;
     if (gate.mode === 'healed') return `（${userName}自己说已经好了，身体状态按这次更新。）`;
     return null;
 }

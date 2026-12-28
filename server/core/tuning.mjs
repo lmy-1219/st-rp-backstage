@@ -4,14 +4,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from './config.mjs';
-import { KINDS as TASTE_KINDS, TASTE_CHOICES, CHOICE_LABELS } from './taste.mjs';
+import { KINDS as TASTE_KINDS, tasteChoicesFor, CHOICE_LABELS } from './taste.mjs';
 import { CONTENT_TIERS, allowedTiers } from './prompt-slots.mjs';
 import { CHAIN } from './director.mjs';
 import { RETRY_AUTO } from './planner.mjs';
 import { GUIDE } from './guide.mjs';
 
 // 模型口味（core/taste.mjs）：每类环节按哪一家补口味
-const TASTE_OPTIONS = TASTE_CHOICES.map(c => [c, CHOICE_LABELS[c]]);
 const TASTE_HELP = { plan: "调整规划口味，建议自动识别。",
     judge: "调整判定口味，建议自动识别。",
     act: "前台补丁默认关闭，建议按需开启。",
@@ -85,7 +84,7 @@ export const KNOBS = [
     { path: 'guide.stall', group: '剧情停住时', type: 'int', min: GUIDE.stall.min, max: GUIDE.stall.max, label: "连续没新事的条数达到几倍再检查", help: "以“连续发几条没新事”为基数，有可选事件也检查是否要补。" },
     // 模型口味：总开关默认开；规划/检查默认自动认，前台/旁白需另行启用。
     { path: 'taste.enabled', group: '模型口味', type: 'bool', label: "按模型补口味", help: "按模型调整演法，建议保持默认。" },
-    ...TASTE_KINDS.map(k => ({ path: `taste.${k}`, group: '模型口味', type: 'enum', options: TASTE_OPTIONS, label: TASTE_LABELS[k], help: TASTE_HELP[k] })),
+    ...TASTE_KINDS.map(k => ({ path: `taste.${k}`, group: '模型口味', type: 'enum', options: tasteChoicesFor(k).map(c => [c, CHOICE_LABELS[c]]), label: TASTE_LABELS[k], help: TASTE_HELP[k] })),
 ];
 
 const byPath = new Map([...KNOBS, ...FRESH_KNOBS].map(k => [k.path, k]));
